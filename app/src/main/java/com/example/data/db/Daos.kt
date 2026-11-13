@@ -1,0 +1,122 @@
+package com.example.data.db
+
+import androidx.room.*
+import com.example.data.model.*
+import kotlinx.coroutines.flow.Flow
+
+@Dao
+interface UserProfileDao {
+    @Query("SELECT * FROM user_profile WHERE id = 1 LIMIT 1")
+    fun getProfileFlow(): Flow<UserProfileEntity?>
+
+    @Query("SELECT * FROM user_profile WHERE id = 1 LIMIT 1")
+    suspend fun getProfile(): UserProfileEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertOrUpdate(profile: UserProfileEntity)
+}
+
+@Dao
+interface SubjectDao {
+    @Query("SELECT * FROM subjects")
+    fun getAllSubjects(): Flow<List<SubjectEntity>>
+
+    @Query("SELECT * FROM subjects WHERE id = :id LIMIT 1")
+    suspend fun getSubjectById(id: String): SubjectEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(subjects: List<SubjectEntity>)
+
+    @Update
+    suspend fun updateSubject(subject: SubjectEntity)
+}
+
+@Dao
+interface ChapterDao {
+    @Query("SELECT * FROM chapters WHERE subjectId = :subjectId")
+    fun getChaptersForSubject(subjectId: String): Flow<List<ChapterEntity>>
+
+    @Query("SELECT * FROM chapters")
+    fun getAllChapters(): Flow<List<ChapterEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(chapters: List<ChapterEntity>)
+
+    @Update
+    suspend fun updateChapter(chapter: ChapterEntity)
+}
+
+@Dao
+interface TaskDao {
+    @Query("SELECT * FROM tasks WHERE scheduledDate = :date ORDER BY scheduledStartTime ASC, id ASC")
+    fun getTasksForDate(date: String): Flow<List<TaskEntity>>
+
+    @Query("SELECT * FROM tasks ORDER BY scheduledDate DESC, id DESC")
+    fun getAllTasks(): Flow<List<TaskEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertTask(task: TaskEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertTasks(tasks: List<TaskEntity>): List<Long>
+
+    @Update
+    suspend fun updateTask(task: TaskEntity)
+
+    @Delete
+    suspend fun deleteTask(task: TaskEntity)
+}
+
+@Dao
+interface BacklogDao {
+    @Query("SELECT * FROM backlogs ORDER BY CASE urgency WHEN 'CRITICAL' THEN 1 WHEN 'HIGH' THEN 2 ELSE 3 END, createdAt DESC")
+    fun getAllBacklogs(): Flow<List<BacklogEntity>>
+
+    @Query("SELECT * FROM backlogs WHERE status != 'CLEARED'")
+    fun getActiveBacklogs(): Flow<List<BacklogEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertBacklog(backlog: BacklogEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(backlogs: List<BacklogEntity>)
+
+    @Update
+    suspend fun updateBacklog(backlog: BacklogEntity)
+
+    @Delete
+    suspend fun deleteBacklog(backlog: BacklogEntity)
+}
+
+@Dao
+interface StudyLogDao {
+    @Query("SELECT * FROM study_logs WHERE sessionDate = :date")
+    fun getLogsForDate(date: String): Flow<List<StudyLogEntity>>
+
+    @Query("SELECT * FROM study_logs ORDER BY timestamp DESC")
+    fun getAllLogs(): Flow<List<StudyLogEntity>>
+
+    @Query("SELECT * FROM study_logs ORDER BY timestamp DESC")
+    suspend fun getAllLogsSync(): List<StudyLogEntity>
+
+    @Query("SELECT * FROM study_logs WHERE taskId = :taskId")
+    suspend fun getLogsForTask(taskId: Long): List<StudyLogEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertLog(log: StudyLogEntity)
+
+    @Query("DELETE FROM study_logs WHERE taskId = :taskId")
+    suspend fun deleteLogsForTask(taskId: Long)
+}
+
+@Dao
+interface ChatDao {
+    @Query("SELECT * FROM chat_messages ORDER BY timestamp ASC")
+    fun getAllMessages(): Flow<List<ChatMessageEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertMessage(message: ChatMessageEntity)
+
+    @Query("DELETE FROM chat_messages")
+    suspend fun clearHistory()
+}
