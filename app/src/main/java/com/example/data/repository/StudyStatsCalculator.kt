@@ -1,12 +1,42 @@
 package com.example.data.repository
 
+import com.example.data.model.ChapterEntity
 import com.example.data.model.StudyLogEntity
 import com.example.data.model.TaskEntity
 import com.example.data.model.UserProfileEntity
 import java.time.LocalDate
+import java.time.format.TextStyle
 import java.time.temporal.ChronoUnit
+import java.util.Locale
+
+data class DailyStudyPoint(
+    val date: LocalDate,
+    val dayLabel: String,
+    val totalMinutes: Int
+) {
+    val hours: Float get() = totalMinutes / 60f
+}
+
+enum class MilestoneId {
+    FIRST_STUDY_SESSION,
+    FIVE_STUDY_SESSIONS,
+    TEN_COMPLETED_TASKS,
+    SEVEN_DAY_STREAK,
+    FIRST_MASTERED_CHAPTER,
+    TEN_HOURS_STUDY
+}
+
+data class MilestoneBadgeState(
+    val id: MilestoneId,
+    val title: String,
+    val description: String,
+    val isUnlocked: Boolean,
+    val progressLabel: String
+)
 
 object StudyStatsCalculator {
+
+    const val TEN_HOURS_MINUTES = 600
 
     /**
      * Computes total studied minutes without double-counting:
@@ -27,6 +57,118 @@ object StudyStatsCalculator {
                 minutes.coerceAtLeast(0)
             }
         return loggedMinutes + unloggedCompletedMinutes
+    }
+
+    /**
+     * Aggregates recorded [studyLogs] across the last 7 local calendar days ending on [today]
+     * (inclusive window: `[today.minusDays(6), today]`). Days with no sessions are included with 0 minutes.
+     */
+    fun calculateLast7DaysStudy(
+        studyLogs: List<StudyLogEntity>,
+        today: LocalDate = LocalDate.now(),
+        locale: Locale = Locale.getDefault()
+    ): List<DailyStudyPoint> {
+        val startDate = today.minusDays(6)
+        val minutesByDate = mutableMapOf<LocalDate, Int>()
+
+        for (log in studyLogs) {
+            val parsedDate = parseLocalDateOrNull(log.sessionDate) ?: continue
+            if (!parsedDate.isBefore(startDate) && !parsedDate.isAfter(today)) {
+                val safeMinutes = log.sessionMinutes.coerceAtLeast(0)
+                minutesByDate[parsedDate] = (minutesByDate[parsedDate] ?: 0) + safeMinutes
+            }
+        }
+
+        return (0L..6L).map { offset ->
+            val dayDate = startDate.plusDays(offset)
+            DailyStudyPoint(
+                date = dayDate,
+                dayLabel = dayDate.dayOfWeek.getDisplayName(TextStyle.SHORT, locale),
+                totalMinutes = minutesByDate[dayDate] ?: 0
+            )
+        }
+    }
+
+    /**
+     * Formats study minutes cleanly for compact chart labels (`0h`, `45m`, `1h`, `1.5h`).
+     */
+    fun formatCompactMinutes(minutes: Int): String {
+        val safe = minutes.coerceAtLeast(0)
+        return when {
+            safe == 0 -> "0h"
+            safe < 60 -> "${safe}m"
+            safe % 60 == 0 -> "${safe / 60}h"
+            else -> String.format(Locale.US, "%.1fh", safe / 60f)
+        }
+    }
+
+    /**
+     * Evaluates aspirant milestone badges strictly from persisted records.
+     * Reuses [calculateTotalStudyMinutes] and [calculateStreakFromLogs] to avoid double counting.
+     */
+    fun evaluateMilestones(
+        profile: UserProfileEntity?,
+        chapters: List<ChapterEntity>,
+        tasks: List<TaskEntity>,
+        studyLogs: List<StudyLogEntity>,
+        today: LocalDate = LocalDate.now()
+    ): List<MilestoneBadgeState> {
+        val completedSessions = studyLogs.count { it.sessionMinutes > 0 }
+        val completedTasks = tasks.count { it.status == "COMPLETED" }
+        val masteredChapters = chapters.count { it.status == "MASTERED" }
+        val totalStudyMinutes = calculateTotalStudyMinutes(tasks, studyLogs)
+        val (_, logLongestStreak) = calculateStreakFromLogs(studyLogs, today)
+        val bestStreak = maxOf(
+            logLongestStreak,
+            profile?.streakCurrent ?: 0,
+            profile?.streakLongest ?: 0
+        )
+        val totalHours = totalStudyMinutes / 60f
+
+        return listOf(
+            MilestoneBadgeState(
+                id = MilestoneId.FIRST_STUDY_SESSION,
+                title = "First Study Session",
+                description = "Complete 1 study session",
+                isUnlocked = completedSessions >= 1,
+                progressLabel = "${minOf(completedSessions, 1)}/1 session"
+            ),
+            MilestoneBadgeState(
+                id = MilestoneId.FIVE_STUDY_SESSIONS,
+                title = "5 Study Sessions",
+                description = "Log 5 focus sessions",
+                isUnlocked = completedSessions >= 5,
+                progressLabel = "${minOf(completedSessions, 5)}/5 sessions"
+            ),
+            MilestoneBadgeState(
+                id = MilestoneId.TEN_COMPLETED_TASKS,
+                title = "10 Completed Tasks",
+                description = "Finish 10 study tasks",
+                isUnlocked = completedTasks >= 10,
+                progressLabel = "${minOf(completedTasks, 10)}/10 tasks"
+            ),
+            MilestoneBadgeState(
+                id = MilestoneId.SEVEN_DAY_STREAK,
+                title = "7-Day Study Streak",
+                description = "Reach a 7-day best streak",
+                isUnlocked = bestStreak >= 7,
+                progressLabel = "Best: ${minOf(bestStreak, 7)}/7 days"
+            ),
+            MilestoneBadgeState(
+                id = MilestoneId.FIRST_MASTERED_CHAPTER,
+                title = "First Mastered Chapter",
+                description = "Master 1 syllabus chapter",
+                isUnlocked = masteredChapters >= 1,
+                progressLabel = "${minOf(masteredChapters, 1)}/1 chapter"
+            ),
+            MilestoneBadgeState(
+                id = MilestoneId.TEN_HOURS_STUDY,
+                title = "10 Hours Studied",
+                description = "Record 10h of study",
+                isUnlocked = totalStudyMinutes >= TEN_HOURS_MINUTES,
+                progressLabel = "${String.format(Locale.US, "%.1f", minOf(totalHours, 10f))}/10.0h"
+            )
+        )
     }
 
     /**

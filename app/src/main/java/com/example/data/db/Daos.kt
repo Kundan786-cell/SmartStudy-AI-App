@@ -51,7 +51,7 @@ interface TaskDao {
     @Query("SELECT * FROM tasks WHERE scheduledDate = :date ORDER BY scheduledStartTime ASC, id ASC")
     fun getTasksForDate(date: String): Flow<List<TaskEntity>>
 
-    @Query("SELECT * FROM tasks ORDER BY scheduledDate DESC, id DESC")
+    @Query("SELECT * FROM tasks ORDER BY scheduledDate DESC, scheduledStartTime ASC, id DESC")
     fun getAllTasks(): Flow<List<TaskEntity>>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)

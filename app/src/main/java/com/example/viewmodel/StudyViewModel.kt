@@ -2,17 +2,29 @@ package com.example.viewmodel
 
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.viewModelScope
 import com.example.data.db.AppDatabase
 import com.example.data.model.*
 import com.example.data.repository.BacklogPlanItem
 import com.example.data.repository.StudyRepository
+import com.example.data.repository.TaskPlannerManager
+import com.example.data.repository.TaskValidationResult
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.temporal.ChronoUnit
+
+data class TaskDialogState(
+    val initialDate: String,
+    val initialTime: String,
+    val editingTask: TaskEntity? = null
+)
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class StudyViewModel(application: Application) : AndroidViewModel(application) {
@@ -43,11 +55,18 @@ class StudyViewModel(application: Application) : AndroidViewModel(application) {
     private val _selectedDate = MutableStateFlow(LocalDate.now().toString())
     val selectedDate: StateFlow<String> = _selectedDate.asStateFlow()
 
+    private val _selectedSlotTime = MutableStateFlow(TaskPlannerManager.defaultDynamicTime())
+    val selectedSlotTime: StateFlow<String> = _selectedSlotTime.asStateFlow()
+
+    private val _taskDialogState = MutableStateFlow<TaskDialogState?>(null)
+    val taskDialogState: StateFlow<TaskDialogState?> = _taskDialogState.asStateFlow()
+
     val tasksForSelectedDate: StateFlow<List<TaskEntity>> = _selectedDate.flatMapLatest { date ->
         repository.getTasksForDate(date)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val allTasks: StateFlow<List<TaskEntity>> = repository.getAllTasks()
+        .map { TaskPlannerManager.sortTasksChronologically(it) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val backlogs: StateFlow<List<BacklogEntity>> = repository.getAllBacklogs()
@@ -87,10 +106,9 @@ class StudyViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun refreshTodayDate() {
-        val current = LocalDate.now()
+    fun refreshTodayDate(current: LocalDate = LocalDate.now()) {
         val currentStr = current.toString()
-        if (_todayDate.value != currentStr) {
+        if (shouldRefreshTodayDate(_todayDate.value, current)) {
             _todayDate.value = currentStr
             viewModelScope.launch {
                 repository.reconcileStreakForToday(current)
@@ -99,7 +117,57 @@ class StudyViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setSelectedDate(date: String) {
-        _selectedDate.value = date
+        if (runCatching { LocalDate.parse(date.trim()) }.isSuccess) {
+            _selectedDate.value = date.trim()
+        }
+    }
+
+    fun setSelectedSlotTime(time: String) {
+        TaskPlannerManager.normalizeTimeOrNull(time)?.let { normalized ->
+            _selectedSlotTime.value = normalized
+        }
+    }
+
+    fun openCreateTaskDialog(
+        date: String = _selectedDate.value,
+        time: String? = null
+    ) {
+        val state = resolveCreateDialogState(
+            currentSelectedDate = _selectedDate.value,
+            currentSelectedTime = _selectedSlotTime.value,
+            requestedDate = date,
+            requestedTime = time
+        )
+        _selectedDate.value = state.initialDate
+        _selectedSlotTime.value = state.initialTime
+        _taskDialogState.value = state
+    }
+
+    fun openEditTaskDialog(task: TaskEntity) {
+        _taskDialogState.value = resolveEditDialogState(
+            task = task,
+            fallbackDate = _selectedDate.value,
+            fallbackTime = _selectedSlotTime.value
+        )
+    }
+
+    fun dismissTaskDialog() {
+        _taskDialogState.value = null
+    }
+
+    fun saveTaskFromDialog(valid: TaskValidationResult.Valid) {
+        val currentEditing = _taskDialogState.value?.editingTask
+        _selectedDate.value = valid.scheduledDate
+        _selectedSlotTime.value = valid.scheduledStartTime
+        _taskDialogState.value = null
+
+        viewModelScope.launch {
+            if (currentEditing != null) {
+                repository.updateTask(TaskPlannerManager.applyTaskEdit(currentEditing, valid))
+            } else {
+                repository.addTask(TaskPlannerManager.buildNewTask(valid))
+            }
+        }
     }
 
     fun saveOnboarding(
@@ -374,6 +442,64 @@ class StudyViewModel(application: Application) : AndroidViewModel(application) {
         fun applyResetOnboarding(current: UserProfileEntity?): UserProfileEntity {
             val base = current ?: UserProfileEntity(id = 1L)
             return base.copy(onboardingCompleted = false)
+        }
+
+        fun resolveCreateDialogState(
+            currentSelectedDate: String,
+            currentSelectedTime: String,
+            requestedDate: String,
+            requestedTime: String?
+        ): TaskDialogState {
+            val resolvedDate = if (runCatching { LocalDate.parse(requestedDate.trim()) }.isSuccess) {
+                requestedDate.trim()
+            } else {
+                currentSelectedDate
+            }
+            val resolvedTime = TaskPlannerManager.normalizeTimeOrNull(requestedTime) ?: currentSelectedTime
+            return TaskDialogState(
+                initialDate = resolvedDate,
+                initialTime = resolvedTime,
+                editingTask = null
+            )
+        }
+
+        fun resolveEditDialogState(
+            task: TaskEntity,
+            fallbackDate: String,
+            fallbackTime: String
+        ): TaskDialogState {
+            val resolvedDate = if (runCatching { LocalDate.parse(task.scheduledDate.trim()) }.isSuccess) {
+                task.scheduledDate.trim()
+            } else {
+                fallbackDate
+            }
+            val resolvedTime = TaskPlannerManager.normalizeTimeOrDefault(
+                task.scheduledStartTime,
+                fallbackTime
+            )
+            return TaskDialogState(
+                initialDate = resolvedDate,
+                initialTime = resolvedTime,
+                editingTask = task
+            )
+        }
+
+        fun shouldRefreshTodayDate(storedDate: String, deviceToday: LocalDate): Boolean {
+            return storedDate != deviceToday.toString()
+        }
+
+        fun shouldRefreshOnLifecycleEvent(event: Lifecycle.Event): Boolean {
+            return event == Lifecycle.Event.ON_RESUME
+        }
+
+        fun millisUntilNextMidnight(
+            now: LocalDateTime = LocalDateTime.now(),
+            zoneId: ZoneId = ZoneId.systemDefault()
+        ): Long {
+            val nextMidnight = now.toLocalDate().plusDays(1).atStartOfDay()
+            val nowInstant = now.atZone(zoneId).toInstant()
+            val nextInstant = nextMidnight.atZone(zoneId).toInstant()
+            return ChronoUnit.MILLIS.between(nowInstant, nextInstant).coerceAtLeast(1L)
         }
     }
 }

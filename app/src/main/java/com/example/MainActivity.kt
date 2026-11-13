@@ -24,9 +24,16 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.model.TaskEntity
+import com.example.ui.components.TaskEditorDialog
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import com.example.ui.screens.*
 import com.example.ui.theme.CyanSecondary
 import com.example.ui.theme.IndigoPrimary
@@ -65,6 +72,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
     val subjects by viewModel.subjects.collectAsStateWithLifecycle()
     val chapters by viewModel.chapters.collectAsStateWithLifecycle()
     val selectedDate by viewModel.selectedDate.collectAsStateWithLifecycle()
+    val todayDate by viewModel.todayDate.collectAsStateWithLifecycle()
     val tasksForToday by viewModel.tasksForToday.collectAsStateWithLifecycle()
     val todayStudyLogs by viewModel.studyLogsForToday.collectAsStateWithLifecycle()
     val tasksForDate by viewModel.tasksForSelectedDate.collectAsStateWithLifecycle()
@@ -79,9 +87,37 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
     val pomodoroRemainingSeconds by viewModel.pomodoroRemainingSeconds.collectAsStateWithLifecycle()
     val pomodoroTotalSeconds by viewModel.pomodoroTotalSeconds.collectAsStateWithLifecycle()
     val isPomodoroRunning by viewModel.isPomodoroRunning.collectAsStateWithLifecycle()
+    val taskDialogState by viewModel.taskDialogState.collectAsStateWithLifecycle()
 
     var currentScreen by remember { mutableStateOf(ScreenTab.DASHBOARD) }
     var showPomodoroDialog by remember { mutableStateOf(false) }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    // Refresh todayDate & streaks whenever the app resumes (lifecycle-safe cleanup)
+    DisposableEffect(lifecycleOwner, viewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (StudyViewModel.shouldRefreshOnLifecycleEvent(event)) {
+                viewModel.refreshTodayDate()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    // Automatically refresh todayDate across midnight while app stays in foreground (cancellable on ON_STOP)
+    LaunchedEffect(lifecycleOwner, todayDate) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            viewModel.refreshTodayDate()
+            while (isActive) {
+                val waitMillis = StudyViewModel.millisUntilNextMidnight() + 100L
+                delay(waitMillis)
+                viewModel.refreshTodayDate()
+            }
+        }
+    }
 
     LaunchedEffect(currentScreen) {
         viewModel.refreshTodayDate()
@@ -350,7 +386,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                     onNavigateToBacklogs = { currentScreen = ScreenTab.BACKLOGS },
                     onNavigateToAiMentor = { currentScreen = ScreenTab.AI_MENTOR },
                     onNavigateToPlanner = { currentScreen = ScreenTab.PLANNER },
-                    onAddTaskClick = { currentScreen = ScreenTab.TASKS }
+                    onAddTaskClick = { viewModel.openCreateTaskDialog(date = todayDate) }
                 )
 
                 ScreenTab.PLANNER -> PlannerScreen(
@@ -362,7 +398,13 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                         viewModel.startPomodoroForTask(it, it?.estimatedMinutes ?: 25)
                         showPomodoroDialog = true
                     },
-                    onAddTaskClick = { currentScreen = ScreenTab.TASKS }
+                    onAddTaskClick = { viewModel.openCreateTaskDialog(date = selectedDate) },
+                    onAddTaskAtSlot = { date, time ->
+                        viewModel.openCreateTaskDialog(date = date, time = time)
+                    },
+                    onEditTask = { task ->
+                        viewModel.openEditTaskDialog(task)
+                    }
                 )
 
                 ScreenTab.TASKS -> TasksScreen(
@@ -374,8 +416,11 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                         viewModel.startPomodoroForTask(it, it?.estimatedMinutes ?: 25)
                         showPomodoroDialog = true
                     },
-                    onCreateTask = { sub, title, desc, type, prio, date, time, mins ->
-                        viewModel.createTask(sub, title, desc, type, prio, date, time, mins)
+                    onOpenCreateTask = {
+                        viewModel.openCreateTaskDialog(date = selectedDate)
+                    },
+                    onEditTask = { task ->
+                        viewModel.openEditTaskDialog(task)
                     }
                 )
 
@@ -415,7 +460,8 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                     subjects = subjects,
                     chapters = chapters,
                     tasks = allTasks,
-                    studyLogs = studyLogs
+                    studyLogs = studyLogs,
+                    todayDate = todayDate
                 )
 
                 ScreenTab.SETTINGS -> SettingsScreen(
@@ -433,6 +479,18 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                 )
             }
         }
+    }
+
+    // Task Create / Edit Dialog
+    taskDialogState?.let { dialogState ->
+        TaskEditorDialog(
+            subjects = subjects,
+            initialDate = dialogState.initialDate,
+            initialTime = dialogState.initialTime,
+            editingTask = dialogState.editingTask,
+            onDismiss = { viewModel.dismissTaskDialog() },
+            onConfirm = { valid -> viewModel.saveTaskFromDialog(valid) }
+        )
     }
 
     // Pomodoro Session Dialog

@@ -22,17 +22,20 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.model.TaskEntity
+import com.example.data.repository.TaskPlannerManager
 import com.example.ui.components.PriorityBadge
 import com.example.ui.components.SubjectBadge
 import com.example.ui.theme.CyanSecondary
 import com.example.ui.theme.IndigoPrimary
 import com.example.ui.theme.StatusSuccess
+import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
-import java.time.format.DateTimeFormatter
+import java.time.ZoneOffset
 import java.time.format.TextStyle
 import java.util.Locale
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PlannerScreen(
     selectedDate: String,
@@ -40,17 +43,28 @@ fun PlannerScreen(
     tasks: List<TaskEntity>,
     onToggleTask: (TaskEntity) -> Unit,
     onStartPomodoro: (TaskEntity?) -> Unit,
-    onAddTaskClick: () -> Unit
+    onAddTaskClick: () -> Unit,
+    onAddTaskAtSlot: (date: String, time: String) -> Unit = { _, _ -> onAddTaskClick() },
+    onEditTask: (TaskEntity) -> Unit = {}
 ) {
     val today = remember { LocalDate.now() }
     val currentHour = remember { LocalTime.now().hour }
     val isViewingToday = selectedDate == today.toString()
+    var showDatePicker by remember { mutableStateOf(false) }
 
-    // Generate 14-day strip (7 past, today, 7 future)
-    val dateStrip = remember {
-        (-3..10).map { offset ->
-            today.plusDays(offset.toLong())
+    // 14-day strip around today, plus selectedDate if outside range
+    val dateStrip = remember(today, selectedDate) {
+        val base = (-3..10).map { offset -> today.plusDays(offset.toLong()) }
+        val parsedSelected = runCatching { LocalDate.parse(selectedDate) }.getOrNull()
+        if (parsedSelected != null && parsedSelected !in base) {
+            (base + parsedSelected).sorted()
+        } else {
+            base
         }
+    }
+
+    val flexibleTasks = remember(tasks, selectedDate) {
+        TaskPlannerManager.tasksWithFlexibleTime(tasks, selectedDate)
     }
 
     Scaffold(
@@ -82,7 +96,7 @@ fun PlannerScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "Daily Study Timeline",
                         style = MaterialTheme.typography.titleLarge,
@@ -100,11 +114,26 @@ fun PlannerScreen(
                     )
                 }
 
-                FilledTonalButton(
-                    onClick = { onSelectDate(today.toString()) },
-                    shape = RoundedCornerShape(12.dp)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Today", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    IconButton(
+                        onClick = { showDatePicker = true },
+                        modifier = Modifier.testTag("planner_date_picker_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DateRange,
+                            contentDescription = "Pick Calendar Date",
+                            tint = IndigoPrimary
+                        )
+                    }
+                    FilledTonalButton(
+                        onClick = { onSelectDate(today.toString()) },
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("Today", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
                 }
             }
 
@@ -116,7 +145,7 @@ fun PlannerScreen(
                 contentPadding = PaddingValues(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(dateStrip) { date ->
+                items(dateStrip, key = { it.toString() }) { date ->
                     val dateStr = date.toString()
                     val isSelected = dateStr == selectedDate
                     val isCurrentDay = date == today
@@ -164,22 +193,45 @@ fun PlannerScreen(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // Time Slots List (06:00 to 23:00)
-            val timelineHours = (6..23).toList()
+            // Full 24-Hour Time Slots List (00:00 to 23:00, including Early Morning 00:00-05:59)
+            val timelineHours = (0..23).toList()
 
             LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 16.dp),
+                    .padding(horizontal = 16.dp)
+                    .testTag("planner_timeline_list"),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 contentPadding = PaddingValues(bottom = 80.dp)
             ) {
-                items(timelineHours) { hour ->
-                    val hourString = String.format("%02d:00", hour)
-                    val matchingTasks = tasks.filter { task ->
-                        val taskHour = task.scheduledStartTime?.substringBefore(":")?.toIntOrNull()
-                        taskHour == hour
+                if (flexibleTasks.isNotEmpty()) {
+                    item(key = "flexible_tasks_section") {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "Flexible Time",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            flexibleTasks.forEach { task ->
+                                PlannerTaskCard(
+                                    task = task,
+                                    onToggleTask = onToggleTask,
+                                    onEditTask = onEditTask,
+                                    onStartPomodoro = onStartPomodoro
+                                )
+                            }
+                        }
                     }
+                }
+
+                items(timelineHours, key = { it }) { hour ->
+                    val hourString = String.format("%02d:00", hour)
+                    val matchingTasks = TaskPlannerManager.tasksForHourSlot(
+                        tasks = tasks,
+                        date = selectedDate,
+                        hour = hour
+                    )
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -217,83 +269,148 @@ fun PlannerScreen(
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(36.dp)
+                                        .heightIn(min = 48.dp)
                                         .clip(RoundedCornerShape(8.dp))
                                         .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.2f))
                                         .border(0.5.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.15f), RoundedCornerShape(8.dp))
-                                        .clickable { onAddTaskClick() }
-                                        .padding(horizontal = 10.dp),
+                                        .clickable { onAddTaskAtSlot(selectedDate, hourString) }
+                                        .padding(horizontal = 10.dp)
+                                        .testTag("empty_slot_${String.format("%02d", hour)}"),
                                     contentAlignment = Alignment.CenterStart
                                 ) {
                                     Text(
-                                        text = "+ Available study slot",
+                                        text = "+ Available study slot ($hourString)",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
                                     )
                                 }
                             } else {
                                 matchingTasks.forEach { task ->
-                                    val isCompleted = task.status == "COMPLETED"
-                                    Card(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .testTag("timeline_task_${task.id}"),
-                                        shape = RoundedCornerShape(12.dp),
-                                        colors = CardDefaults.cardColors(
-                                            containerColor = if (isCompleted) MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f)
-                                            else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.8f)
-                                        ),
-                                        border = CardDefaults.outlinedCardBorder().copy(
-                                            brush = androidx.compose.ui.graphics.SolidColor(MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
-                                        )
-                                    ) {
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(10.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Checkbox(
-                                                checked = isCompleted,
-                                                onCheckedChange = { onToggleTask(task) },
-                                                colors = CheckboxDefaults.colors(checkedColor = StatusSuccess)
-                                            )
-                                            Spacer(modifier = Modifier.width(6.dp))
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Row(
-                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                                    verticalAlignment = Alignment.CenterVertically
-                                                ) {
-                                                    SubjectBadge(subjectId = task.subjectId)
-                                                    PriorityBadge(priority = task.priority)
-                                                }
-                                                Spacer(modifier = Modifier.height(2.dp))
-                                                Text(
-                                                    text = task.title,
-                                                    style = MaterialTheme.typography.bodyMedium,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    color = if (isCompleted) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
-                                                )
-                                                Text(
-                                                    text = "⏱️ ${task.estimatedMinutes} mins • ${task.taskType}",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
-                                            }
-
-                                            IconButton(onClick = { onStartPomodoro(task) }) {
-                                                Icon(
-                                                    imageVector = Icons.Default.PlayCircle,
-                                                    contentDescription = "Start Pomodoro",
-                                                    tint = IndigoPrimary
-                                                )
-                                            }
-                                        }
-                                    }
+                                    PlannerTaskCard(
+                                        task = task,
+                                        onToggleTask = onToggleTask,
+                                        onEditTask = onEditTask,
+                                        onStartPomodoro = onStartPomodoro
+                                    )
                                 }
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    if (showDatePicker) {
+        val initialMillis = remember(selectedDate) {
+            runCatching {
+                LocalDate.parse(selectedDate).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
+            }.getOrNull()
+        }
+        val datePickerState = rememberDatePickerState(initialSelectedDateMillis = initialMillis)
+        DatePickerDialog(
+            onDismissRequest = { showDatePicker = false },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        datePickerState.selectedDateMillis?.let { millis ->
+                            val picked = Instant.ofEpochMilli(millis)
+                                .atZone(ZoneOffset.UTC)
+                                .toLocalDate()
+                                .toString()
+                            onSelectDate(picked)
+                        }
+                        showDatePicker = false
+                    }
+                ) {
+                    Text("OK")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDatePicker = false }) {
+                    Text("Cancel")
+                }
+            }
+        ) {
+            DatePicker(state = datePickerState)
+        }
+    }
+}
+
+@Composable
+private fun PlannerTaskCard(
+    task: TaskEntity,
+    onToggleTask: (TaskEntity) -> Unit,
+    onEditTask: (TaskEntity) -> Unit,
+    onStartPomodoro: (TaskEntity?) -> Unit
+) {
+    val isCompleted = task.status == "COMPLETED"
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onEditTask(task) }
+            .testTag("timeline_task_${task.id}"),
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = if (isCompleted) MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f)
+            else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.8f)
+        ),
+        border = CardDefaults.outlinedCardBorder().copy(
+            brush = androidx.compose.ui.graphics.SolidColor(MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
+        )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Checkbox(
+                checked = isCompleted,
+                onCheckedChange = { onToggleTask(task) },
+                colors = CheckboxDefaults.colors(checkedColor = StatusSuccess)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    SubjectBadge(subjectId = task.subjectId)
+                    PriorityBadge(priority = task.priority)
+                }
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = task.title,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (isCompleted) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = "🕒 ${task.scheduledStartTime ?: "Flexible"} • ⏱️ ${task.estimatedMinutes} mins • ${task.taskType}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            IconButton(
+                onClick = { onEditTask(task) },
+                modifier = Modifier.testTag("planner_edit_task_button_${task.id}")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Edit,
+                    contentDescription = "Edit Task",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            if (!isCompleted) {
+                IconButton(onClick = { onStartPomodoro(task) }) {
+                    Icon(
+                        imageVector = Icons.Default.PlayCircle,
+                        contentDescription = "Start Pomodoro",
+                        tint = IndigoPrimary
+                    )
                 }
             }
         }
