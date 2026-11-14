@@ -31,10 +31,17 @@ data class TaskDialogState(
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
-class StudyViewModel(application: Application) : AndroidViewModel(application) {
+class StudyViewModel internal constructor(
+    application: Application,
+    private val repository: StudyRepository,
+    autoInitialize: Boolean = true
+) : AndroidViewModel(application) {
 
-    private val repository: StudyRepository =
-        StudyRepository(AppDatabase.getDatabase(application))
+    constructor(application: Application) : this(
+        application = application,
+        repository = StudyRepository(AppDatabase.getDatabase(application)),
+        autoInitialize = true
+    )
 
     val userProfile: StateFlow<UserProfileEntity?> = repository.getProfileFlow()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
@@ -101,6 +108,9 @@ class StudyViewModel(application: Application) : AndroidViewModel(application) {
     private val _activePomodoroTask = MutableStateFlow<TaskEntity?>(null)
     val activePomodoroTask: StateFlow<TaskEntity?> = _activePomodoroTask.asStateFlow()
 
+    private val _activePomodoroSubjectId = MutableStateFlow("general")
+    val activePomodoroSubjectId: StateFlow<String> = _activePomodoroSubjectId.asStateFlow()
+
     private val _pomodoroTotalSeconds = MutableStateFlow(25 * 60)
     val pomodoroTotalSeconds: StateFlow<Int> = _pomodoroTotalSeconds.asStateFlow()
 
@@ -113,10 +123,12 @@ class StudyViewModel(application: Application) : AndroidViewModel(application) {
     private var pomodoroJob: Job? = null
 
     init {
-        viewModelScope.launch {
-            repository.initializeDatabaseIfEmpty()
-            repository.reconcileSubjectCounts()
-            repository.reconcileStreakForToday()
+        if (autoInitialize) {
+            viewModelScope.launch {
+                repository.initializeDatabaseIfEmpty()
+                repository.reconcileSubjectCounts()
+                repository.reconcileStreakForToday()
+            }
         }
     }
 
@@ -265,6 +277,11 @@ class StudyViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteTask(task: TaskEntity) {
+        val activeTask = _activePomodoroTask.value
+        if (activeTask != null && activeTask.id == task.id) {
+            _activePomodoroSubjectId.value = activeTask.subjectId.ifBlank { "general" }
+            _activePomodoroTask.value = null
+        }
         viewModelScope.launch {
             repository.deleteTask(task)
         }
@@ -342,17 +359,21 @@ class StudyViewModel(application: Application) : AndroidViewModel(application) {
     fun applyRecoveryPlan(onCleanSuccess: () -> Unit = {}) {
         if (_isCommittingPlan.value) return
         val plan = _generatedRecoveryPlan.value ?: return
-        if (plan.scheduledItems.isEmpty()) return
+        if (plan.scheduledItems.isEmpty() && plan.missedTaskIdsByBacklog.isEmpty()) return
 
         viewModelScope.launch {
             _isCommittingPlan.value = true
             try {
                 val result = repository.commitBacklogPlanToTasks(plan)
                 _backlogCommitResult.value = result
-                if (!result.hasPartialFailure && (result.createdTasksCount > 0 || result.skippedDuplicatesCount > 0)) {
+                val hasChanges = result.createdTasksCount > 0 ||
+                    result.rescheduledTasksCount > 0 ||
+                    result.reconciledMissedTasksCount > 0 ||
+                    result.skippedDuplicatesCount > 0
+                if (!result.hasPartialFailure && hasChanges) {
                     _generatedRecoveryPlan.value = null
                 }
-                if (result.createdTasksCount > 0 && !result.hasPartialFailure) {
+                if ((result.createdTasksCount > 0 || result.rescheduledTasksCount > 0) && !result.hasPartialFailure) {
                     onCleanSuccess()
                 }
             } finally {
@@ -385,6 +406,7 @@ class StudyViewModel(application: Application) : AndroidViewModel(application) {
     // Pomodoro Timer Controls
     fun startPomodoroForTask(task: TaskEntity?, durationMinutes: Int = 25) {
         _activePomodoroTask.value = task
+        _activePomodoroSubjectId.value = task?.subjectId?.takeIf { it.isNotBlank() } ?: "general"
         _pomodoroTotalSeconds.value = durationMinutes * 60
         _pomodoroRemainingSeconds.value = durationMinutes * 60
         _isPomodoroRunning.value = true
@@ -432,12 +454,14 @@ class StudyViewModel(application: Application) : AndroidViewModel(application) {
         _isPomodoroRunning.value = false
         pomodoroJob?.cancel()
         val task = _activePomodoroTask.value
+        val subject = task?.subjectId?.takeIf { it.isNotBlank() }
+            ?: _activePomodoroSubjectId.value.ifBlank { "general" }
         val minutesStudied = (_pomodoroTotalSeconds.value - _pomodoroRemainingSeconds.value) / 60
         _pomodoroRemainingSeconds.value = _pomodoroTotalSeconds.value
         _activePomodoroTask.value = null
+        _activePomodoroSubjectId.value = "general"
         if (minutesStudied > 0) {
             viewModelScope.launch {
-                val subject = task?.subjectId ?: "general"
                 repository.recordStudySession(task?.id, subject, minutesStudied)
             }
         }
@@ -445,6 +469,7 @@ class StudyViewModel(application: Application) : AndroidViewModel(application) {
 
     fun dismissPomodoro() {
         _activePomodoroTask.value = null
+        _activePomodoroSubjectId.value = "general"
         _isPomodoroRunning.value = false
         pomodoroJob?.cancel()
     }

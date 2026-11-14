@@ -18,7 +18,8 @@ data class BacklogPlanItem(
     val allocatedMinutes: Int,
     val startTime: String,
     val recommendedSlot: String,
-    val priority: String
+    val priority: String,
+    val rescheduleTaskId: Long? = null
 )
 
 data class UnscheduledBacklogItem(
@@ -43,7 +44,9 @@ data class BacklogRecoveryPlanResult(
     val totalPlannedMinutes: Int = 0,
     val totalUnscheduledMinutes: Int = 0,
     val conflictSkippedSlotsCount: Int = 0,
-    val warningMessage: String? = null
+    val warningMessage: String? = null,
+    val missedTaskIdsByBacklog: Map<String, List<Long>> = emptyMap(),
+    val planningDate: String = LocalDate.now().toString()
 )
 
 sealed class BacklogValidationResult {
@@ -62,6 +65,8 @@ sealed class BacklogValidationResult {
 
 data class BacklogCommitResult(
     val createdTasksCount: Int = 0,
+    val rescheduledTasksCount: Int = 0,
+    val reconciledMissedTasksCount: Int = 0,
     val skippedDuplicatesCount: Int = 0,
     val failedItemsCount: Int = 0,
     val scheduledBacklogsCount: Int = 0,
@@ -75,6 +80,9 @@ interface BacklogCommitStore {
     suspend fun <T> withBacklogTransaction(block: suspend () -> T): T
     suspend fun getBacklogById(backlogId: String): BacklogEntity?
     suspend fun getTasksForBacklog(backlogId: String): List<TaskEntity>
+    suspend fun getTaskById(taskId: Long): TaskEntity?
+    suspend fun updateTask(task: TaskEntity)
+    suspend fun getLogsForTask(taskId: Long): List<StudyLogEntity>
     suspend fun insertTask(task: TaskEntity): Long
     suspend fun updateBacklog(backlog: BacklogEntity)
 }
@@ -252,19 +260,70 @@ object BacklogRecoveryManager {
         else -> 60
     }
 
+    private fun parseTaskDateOrNull(dateStr: String): LocalDate? =
+        runCatching { LocalDate.parse(dateStr.trim()) }.getOrNull()
+
+    fun isOverdueActiveBacklogTask(task: TaskEntity, startDate: LocalDate): Boolean {
+        if (task.backlogReferenceId.isNullOrBlank()) return false
+        if (task.status != "PENDING" && task.status != "IN_PROGRESS") return false
+        val parsedDate = parseTaskDateOrNull(task.scheduledDate) ?: return false
+        return parsedDate.isBefore(startDate)
+    }
+
+    fun shouldMarkOverduePendingAsMissed(
+        task: TaskEntity,
+        startDate: LocalDate,
+        taskIdsWithStudyLogs: Set<Long> = emptySet(),
+        loggedMinutesByTaskId: Map<Long, Int> = emptyMap()
+    ): Boolean {
+        if (!isOverdueActiveBacklogTask(task, startDate)) return false
+        if (task.status != "PENDING") return false
+        if (task.actualMinutesSpent > 0) return false
+        if (task.id in taskIdsWithStudyLogs) return false
+        if ((loggedMinutesByTaskId[task.id] ?: 0) > 0) return false
+        return true
+    }
+
+    private fun remainingTaskMinutesForSlot(
+        task: TaskEntity,
+        loggedMinutesByTaskId: Map<Long, Int>
+    ): Int {
+        val recorded = maxOf(
+            task.actualMinutesSpent.coerceAtLeast(0),
+            loggedMinutesByTaskId[task.id]?.coerceAtLeast(0) ?: 0
+        )
+        val remaining = (task.estimatedMinutes.coerceAtLeast(0) - recorded).coerceAtLeast(0)
+        return if (remaining > 0) remaining else MIN_CHUNK_MINUTES
+    }
+
     fun remainingUnscheduledMinutesForBacklog(
         backlog: BacklogEntity,
-        existingTasks: List<TaskEntity> = emptyList()
+        existingTasks: List<TaskEntity> = emptyList(),
+        startDate: LocalDate = LocalDate.now(),
+        taskIdsWithStudyLogs: Set<Long> = emptySet(),
+        loggedMinutesByTaskId: Map<Long, Int> = emptyMap()
     ): Int {
         if (backlog.status == "CLEARED") return 0
         val baseRemaining = remainingMinutesForBacklog(backlog)
         if (baseRemaining <= 0) return 0
         val alreadyScheduledPending = existingTasks
-            .filter {
-                it.backlogReferenceId == backlog.id &&
-                    (it.status == "PENDING" || it.status == "IN_PROGRESS")
+            .filter { task ->
+                task.backlogReferenceId == backlog.id &&
+                    (task.status == "PENDING" || task.status == "IN_PROGRESS") &&
+                    !shouldMarkOverduePendingAsMissed(
+                        task = task,
+                        startDate = startDate,
+                        taskIdsWithStudyLogs = taskIdsWithStudyLogs,
+                        loggedMinutesByTaskId = loggedMinutesByTaskId
+                    )
             }
-            .sumOf { it.estimatedMinutes.coerceAtLeast(0) }
+            .sumOf { task ->
+                maxOf(
+                    task.estimatedMinutes.coerceAtLeast(0),
+                    task.actualMinutesSpent.coerceAtLeast(0),
+                    loggedMinutesByTaskId[task.id]?.coerceAtLeast(0) ?: 0
+                )
+            }
         return (baseRemaining - alreadyScheduledPending).coerceAtLeast(0)
     }
 
@@ -272,6 +331,12 @@ object BacklogRecoveryManager {
      * Generates a realistic backlog recovery plan prioritizing urgency & difficulty,
      * respecting [dailyBufferHours], [productiveTimeSlotsCsv], and [existingTasks] slot conflicts,
      * without truncating at 10 days or inventing student availability.
+     *
+     * Overdue recovery tasks (`scheduledDate < startDate`):
+     * - `PENDING` tasks with 0 actual minutes and no study logs are queued in [BacklogRecoveryPlanResult.missedTaskIdsByBacklog]
+     *   to be marked `MISSED` only when the plan is committed (never mutated during preview).
+     * - `IN_PROGRESS` tasks or tasks with recorded study time (`actualMinutesSpent > 0` or historical logs)
+     *   are scheduled via `rescheduleTaskId` so their ID, `actualMinutesSpent`, and logs are preserved without duplication.
      */
     fun generateRecoveryPlan(
         backlogs: List<BacklogEntity>,
@@ -279,11 +344,65 @@ object BacklogRecoveryManager {
         productiveTimeSlotsCsv: String = DEFAULT_PRODUCTIVE_SLOTS,
         existingTasks: List<TaskEntity> = emptyList(),
         startDate: LocalDate = LocalDate.now(),
-        maxPlanningDays: Int = DEFAULT_MAX_PLANNING_DAYS
+        maxPlanningDays: Int = DEFAULT_MAX_PLANNING_DAYS,
+        taskIdsWithStudyLogs: Set<Long> = emptySet(),
+        loggedMinutesByTaskId: Map<Long, Int> = emptyMap()
     ): BacklogRecoveryPlanResult {
-        val remainingByBacklogId = backlogs.associate { it.id to remainingUnscheduledMinutesForBacklog(it, existingTasks) }
+        val missedTaskIdsByBacklog = mutableMapOf<String, List<Long>>()
+        val rescheduleTasksByBacklog = mutableMapOf<String, List<TaskEntity>>()
+
+        for (backlog in backlogs) {
+            if (backlog.status == "CLEARED") continue
+            val missedForBacklog = existingTasks
+                .filter { task ->
+                    task.backlogReferenceId == backlog.id &&
+                        shouldMarkOverduePendingAsMissed(
+                            task = task,
+                            startDate = startDate,
+                            taskIdsWithStudyLogs = taskIdsWithStudyLogs,
+                            loggedMinutesByTaskId = loggedMinutesByTaskId
+                        )
+                }
+                .map { it.id }
+            if (missedForBacklog.isNotEmpty()) {
+                missedTaskIdsByBacklog[backlog.id] = missedForBacklog
+            }
+
+            if (remainingMinutesForBacklog(backlog) > 0) {
+                val toReschedule = existingTasks
+                    .filter { task ->
+                        task.backlogReferenceId == backlog.id &&
+                            isOverdueActiveBacklogTask(task, startDate) &&
+                            !shouldMarkOverduePendingAsMissed(
+                                task = task,
+                                startDate = startDate,
+                                taskIdsWithStudyLogs = taskIdsWithStudyLogs,
+                                loggedMinutesByTaskId = loggedMinutesByTaskId
+                            )
+                    }
+                    .sortedWith(compareBy<TaskEntity> { it.scheduledDate }.thenBy { it.id })
+                if (toReschedule.isNotEmpty()) {
+                    rescheduleTasksByBacklog[backlog.id] = toReschedule
+                }
+            }
+        }
+
+        val remainingByBacklogId = backlogs.associate { backlog ->
+            backlog.id to remainingUnscheduledMinutesForBacklog(
+                backlog = backlog,
+                existingTasks = existingTasks,
+                startDate = startDate,
+                taskIdsWithStudyLogs = taskIdsWithStudyLogs,
+                loggedMinutesByTaskId = loggedMinutesByTaskId
+            )
+        }
         val activeBacklogs = backlogs
-            .filter { it.status != "CLEARED" && (remainingByBacklogId[it.id] ?: 0) > 0 }
+            .filter { backlog ->
+                backlog.status != "CLEARED" &&
+                    remainingMinutesForBacklog(backlog) > 0 &&
+                    ((remainingByBacklogId[backlog.id] ?: 0) > 0 ||
+                        rescheduleTasksByBacklog[backlog.id].orEmpty().isNotEmpty())
+            }
             .sortedWith(
                 compareBy<BacklogEntity>(
                     { urgencyRank(it.urgency) },
@@ -294,7 +413,10 @@ object BacklogRecoveryManager {
             )
 
         if (activeBacklogs.isEmpty()) {
-            return BacklogRecoveryPlanResult()
+            return BacklogRecoveryPlanResult(
+                missedTaskIdsByBacklog = missedTaskIdsByBacklog,
+                planningDate = startDate.toString()
+            )
         }
 
         val dailyBufferMinutes = if (dailyBufferHours.isNaN() || dailyBufferHours <= 0f) {
@@ -303,13 +425,21 @@ object BacklogRecoveryManager {
             (dailyBufferHours * 60f).roundToInt()
         }
 
+        fun totalNeededMinutesForBacklog(backlogId: String): Int {
+            val newMinutes = remainingByBacklogId[backlogId] ?: 0
+            val rescheduleMinutes = rescheduleTasksByBacklog[backlogId]
+                .orEmpty()
+                .sumOf { remainingTaskMinutesForSlot(it, loggedMinutesByTaskId) }
+            return newMinutes + rescheduleMinutes
+        }
+
         if (dailyBufferMinutes < MIN_CHUNK_MINUTES) {
             val unscheduled = activeBacklogs.map { backlog ->
                 UnscheduledBacklogItem(
                     backlogId = backlog.id,
                     subjectId = backlog.subjectId,
                     topicTitle = "${backlog.chapterName}: ${backlog.topicTitle}",
-                    unscheduledMinutes = remainingByBacklogId[backlog.id] ?: 0,
+                    unscheduledMinutes = totalNeededMinutesForBacklog(backlog.id),
                     reason = "Daily recovery buffer is 0h (increase buffer to at least 0.5h/day)."
                 )
             }
@@ -317,7 +447,9 @@ object BacklogRecoveryManager {
                 scheduledItems = emptyList(),
                 unscheduledItems = unscheduled,
                 totalUnscheduledMinutes = unscheduled.sumOf { it.unscheduledMinutes },
-                warningMessage = "No recovery sessions could be scheduled because daily buffer hours are set to 0."
+                warningMessage = "No recovery sessions could be scheduled because daily buffer hours are set to 0.",
+                missedTaskIdsByBacklog = missedTaskIdsByBacklog,
+                planningDate = startDate.toString()
             )
         }
 
@@ -335,7 +467,7 @@ object BacklogRecoveryManager {
                     backlogId = backlog.id,
                     subjectId = backlog.subjectId,
                     topicTitle = "${backlog.chapterName}: ${backlog.topicTitle}",
-                    unscheduledMinutes = remainingByBacklogId[backlog.id] ?: 0,
+                    unscheduledMinutes = totalNeededMinutesForBacklog(backlog.id),
                     reason = "No valid productive time slots are configured."
                 )
             }
@@ -343,7 +475,9 @@ object BacklogRecoveryManager {
                 scheduledItems = emptyList(),
                 unscheduledItems = unscheduled,
                 totalUnscheduledMinutes = unscheduled.sumOf { it.unscheduledMinutes },
-                warningMessage = "No productive study slots configured; unable to place sessions."
+                warningMessage = "No productive study slots configured; unable to place sessions.",
+                missedTaskIdsByBacklog = missedTaskIdsByBacklog,
+                planningDate = startDate.toString()
             )
         }
 
@@ -353,7 +487,7 @@ object BacklogRecoveryManager {
                     backlogId = backlog.id,
                     subjectId = backlog.subjectId,
                     topicTitle = "${backlog.chapterName}: ${backlog.topicTitle}",
-                    unscheduledMinutes = remainingByBacklogId[backlog.id] ?: 0,
+                    unscheduledMinutes = totalNeededMinutesForBacklog(backlog.id),
                     reason = "No planning days available in scheduling horizon."
                 )
             }
@@ -361,7 +495,9 @@ object BacklogRecoveryManager {
                 scheduledItems = emptyList(),
                 unscheduledItems = unscheduled,
                 totalUnscheduledMinutes = unscheduled.sumOf { it.unscheduledMinutes },
-                warningMessage = "Planning horizon has 0 available days."
+                warningMessage = "Planning horizon has 0 available days.",
+                missedTaskIdsByBacklog = missedTaskIdsByBacklog,
+                planningDate = startDate.toString()
             )
         }
 
@@ -369,6 +505,7 @@ object BacklogRecoveryManager {
         val occupiedByDate = mutableMapOf<String, MutableList<IntRange>>()
         for (task in existingTasks) {
             if (task.status == "MISSED") continue
+            if (isOverdueActiveBacklogTask(task, startDate)) continue
             val (h, m) = TaskPlannerManager.parseTimeComponents(task.scheduledStartTime) ?: continue
             val duration = task.estimatedMinutes.coerceAtLeast(15)
             val startMin = h * 60 + m
@@ -382,10 +519,73 @@ object BacklogRecoveryManager {
         var conflictSkippedCount = 0
 
         for (backlog in activeBacklogs) {
-            var remainingMinutes = remainingByBacklogId[backlog.id] ?: 0
-            val maxChunk = preferredSessionChunkMinutes(backlog.difficulty)
             val topicDisplay = "${backlog.chapterName}: ${backlog.topicTitle}"
             val taskPriority = mapUrgencyToTaskPriority(backlog.urgency)
+            var unscheduledForBacklog = 0
+
+            // 1. First reschedule existing overdue partial-progress / IN_PROGRESS tasks in-place
+            val tasksToReschedule = rescheduleTasksByBacklog[backlog.id].orEmpty()
+            for (overdueTask in tasksToReschedule) {
+                val targetMinutes = remainingTaskMinutesForSlot(overdueTask, loggedMinutesByTaskId)
+                var placed = false
+                var dayOffset = 1
+                while (dayOffset <= maxPlanningDays && !placed) {
+                    val dayBufferLeft = remainingBufferByDayOffset.getOrPut(dayOffset) { dailyBufferMinutes }
+                    val canFitDay = if (targetMinutes <= dailyBufferMinutes) {
+                        dayBufferLeft >= targetMinutes
+                    } else {
+                        dayBufferLeft == dailyBufferMinutes
+                    }
+                    if (!canFitDay) {
+                        dayOffset++
+                        continue
+                    }
+
+                    val targetDate = startDate.plusDays(dayOffset.toLong()).format(DateTimeFormatter.ISO_LOCAL_DATE)
+                    val dayOccupied = occupiedByDate.getOrPut(targetDate) { mutableListOf() }
+
+                    for (candidate in slotCandidates) {
+                        val candStart = candidate.startMinutesFromMidnight
+                        val candEnd = candStart + targetMinutes
+                        if (candEnd > 24 * 60) continue
+
+                        val overlapsExisting = dayOccupied.any { existing ->
+                            candStart < existing.last + 1 && existing.first < candEnd
+                        }
+                        if (overlapsExisting) {
+                            conflictSkippedCount++
+                            continue
+                        }
+
+                        dayOccupied.add(candStart until candEnd)
+                        remainingBufferByDayOffset[dayOffset] = (dayBufferLeft - targetMinutes).coerceAtLeast(0)
+                        scheduledItems.add(
+                            BacklogPlanItem(
+                                backlogId = backlog.id,
+                                dayOffset = dayOffset,
+                                dateString = targetDate,
+                                subjectId = backlog.subjectId,
+                                topicTitle = topicDisplay,
+                                allocatedMinutes = targetMinutes,
+                                startTime = candidate.startTime,
+                                recommendedSlot = "${candidate.startTime} - ${candidate.displayName}",
+                                priority = taskPriority,
+                                rescheduleTaskId = overdueTask.id
+                            )
+                        )
+                        placed = true
+                        break
+                    }
+                    dayOffset++
+                }
+                if (!placed) {
+                    unscheduledForBacklog += targetMinutes
+                }
+            }
+
+            // 2. Schedule any uncovered remaining minutes as new recovery chunks
+            var remainingMinutes = remainingByBacklogId[backlog.id] ?: 0
+            val maxChunk = preferredSessionChunkMinutes(backlog.difficulty)
 
             var dayOffset = 1
             while (remainingMinutes > 0 && dayOffset <= maxPlanningDays) {
@@ -430,7 +630,8 @@ object BacklogRecoveryManager {
                             allocatedMinutes = chunkMinutes,
                             startTime = candidate.startTime,
                             recommendedSlot = "${candidate.startTime} - ${candidate.displayName}",
-                            priority = taskPriority
+                            priority = taskPriority,
+                            rescheduleTaskId = null
                         )
                     )
                 }
@@ -438,18 +639,19 @@ object BacklogRecoveryManager {
                 dayOffset++
             }
 
-            if (remainingMinutes > 0) {
+            val totalRemainingUnscheduled = remainingMinutes + unscheduledForBacklog
+            if (totalRemainingUnscheduled > 0) {
                 val reason = if (conflictSkippedCount > 0) {
-                    "Insufficient free capacity in $maxPlanningDays-day window (${remainingMinutes}m left; existing slot conflicts & ${dailyBufferHours}h/day buffer cap)."
+                    "Insufficient free capacity in $maxPlanningDays-day window (${totalRemainingUnscheduled}m left; existing slot conflicts & ${dailyBufferHours}h/day buffer cap)."
                 } else {
-                    "Exceeds $maxPlanningDays-day planning capacity at ${dailyBufferHours}h/day (${remainingMinutes}m unscheduled)."
+                    "Exceeds $maxPlanningDays-day planning capacity at ${dailyBufferHours}h/day (${totalRemainingUnscheduled}m unscheduled)."
                 }
                 unscheduledItems.add(
                     UnscheduledBacklogItem(
                         backlogId = backlog.id,
                         subjectId = backlog.subjectId,
                         topicTitle = topicDisplay,
-                        unscheduledMinutes = remainingMinutes,
+                        unscheduledMinutes = totalRemainingUnscheduled,
                         reason = reason
                     )
                 )
@@ -486,7 +688,9 @@ object BacklogRecoveryManager {
             totalPlannedMinutes = totalPlanned,
             totalUnscheduledMinutes = totalUnscheduled,
             conflictSkippedSlotsCount = conflictSkippedCount,
-            warningMessage = warning
+            warningMessage = warning,
+            missedTaskIdsByBacklog = missedTaskIdsByBacklog,
+            planningDate = startDate.toString()
         )
     }
 
@@ -676,11 +880,13 @@ object BacklogRecoveryManager {
         if (minutes <= 0) return
         store.withTransaction {
             val currentTask = taskId?.let { store.getTaskById(it) }
-            val resolvedSubject = currentTask?.subjectId ?: subjectId
+            val resolvedTaskId = currentTask?.id
+            val resolvedSubject = currentTask?.subjectId?.takeIf { it.isNotBlank() }
+                ?: subjectId.ifBlank { "general" }
 
             store.insertLog(
                 StudyLogEntity(
-                    taskId = taskId,
+                    taskId = resolvedTaskId,
                     subjectId = resolvedSubject,
                     sessionMinutes = minutes,
                     sessionDate = today.toString()
@@ -783,27 +989,34 @@ object BacklogRecoveryManager {
 
     private data class SingleBacklogOutcome(
         val createdCount: Int,
+        val rescheduledCount: Int,
+        val missedReconciledCount: Int,
         val duplicateCount: Int,
         val statusApplied: String?
     )
 
     /**
-     * Converts [planItems] into Tasks using [store]:
+     * Converts [planItems] and overdue reconciliation targets into Tasks using [store]:
      * - Isolates each backlog inside its own [BacklogCommitStore.withBacklogTransaction] boundary:
-     *   if ANY task insertion for a backlog fails, that backlog's transaction throws & rolls back
-     *   all its inserted tasks and keeps its status consistent, while other backlogs still commit.
-     * - Saves [TaskEntity.backlogReferenceId] on every created task.
-     * - Skips duplicate tasks matching `(backlogReferenceId, scheduledDate, scheduledStartTime)`.
-     * - Marks a backlog `"SCHEDULED"` only when all its planned tasks succeed and none are unscheduled.
+     *   if ANY overdue reconciliation, task reschedule, task insertion, or backlog update fails,
+     *   that backlog's transaction throws & rolls back ALL task and backlog changes for that backlog.
+     * - Marks eligible overdue `PENDING` tasks (0 actual minutes, 0 study logs) as `"MISSED"`.
+     * - Reschedules existing partial-progress (`IN_PROGRESS` or recorded study time) tasks in-place,
+     *   preserving their task ID, `actualMinutesSpent`, and `StudyLogEntity` history.
+     * - Saves [TaskEntity.backlogReferenceId] on every created task and skips duplicate slots.
      */
     suspend fun commitPlan(
         planItems: List<BacklogPlanItem>,
         unscheduledBacklogIds: Set<String> = emptySet(),
-        store: BacklogCommitStore
+        store: BacklogCommitStore,
+        missedTaskIdsByBacklog: Map<String, List<Long>> = emptyMap(),
+        referenceDate: LocalDate = LocalDate.now()
     ): BacklogCommitResult {
-        if (planItems.isEmpty()) return BacklogCommitResult()
+        if (planItems.isEmpty() && missedTaskIdsByBacklog.isEmpty()) return BacklogCommitResult()
 
         var createdCount = 0
+        var rescheduledCount = 0
+        var missedReconciledCount = 0
         var duplicateCount = 0
         var failedCount = 0
         var scheduledBacklogsCount = 0
@@ -811,8 +1024,13 @@ object BacklogRecoveryManager {
         val errors = mutableListOf<String>()
 
         val itemsByBacklog = planItems.groupBy { it.backlogId }
+        val allBacklogIds = (itemsByBacklog.keys + missedTaskIdsByBacklog.keys).distinct()
 
-        for ((backlogId, items) in itemsByBacklog) {
+        for (backlogId in allBacklogIds) {
+            val items = itemsByBacklog[backlogId].orEmpty()
+            val missedTaskIds = missedTaskIdsByBacklog[backlogId].orEmpty()
+            if (items.isEmpty() && missedTaskIds.isEmpty()) continue
+
             try {
                 val outcome = store.withBacklogTransaction {
                     val backlog = store.getBacklogById(backlogId)
@@ -820,14 +1038,70 @@ object BacklogRecoveryManager {
 
                     val existingTasks = store.getTasksForBacklog(backlogId).toMutableList()
                     var backlogCreated = 0
+                    var backlogRescheduled = 0
+                    var backlogMissedReconciled = 0
                     var backlogDuplicates = 0
-                    var earliestDate: String? = null
 
+                    // 1. Reconcile overdue PENDING tasks with zero study history to MISSED atomically
+                    for (missedId in missedTaskIds) {
+                        val idx = existingTasks.indexOfFirst { it.id == missedId }
+                        if (idx < 0) continue
+                        val candidate = existingTasks[idx]
+                        val candidateLogs = store.getLogsForTask(candidate.id)
+                        val isEligibleMissed = candidate.backlogReferenceId == backlogId &&
+                            candidate.status == "PENDING" &&
+                            candidate.actualMinutesSpent == 0 &&
+                            candidateLogs.isEmpty() &&
+                            (parseTaskDateOrNull(candidate.scheduledDate)?.isBefore(referenceDate) == true)
+                        if (isEligibleMissed) {
+                            val markedMissed = candidate.copy(status = "MISSED")
+                            store.updateTask(markedMissed)
+                            existingTasks[idx] = markedMissed
+                            backlogMissedReconciled++
+                        }
+                    }
+
+                    // 2. Reschedule overdue partial-progress tasks in-place or insert new replacement tasks
                     for (item in items) {
-                        val parsedDate = runCatching { LocalDate.parse(item.dateString.trim()) }.getOrNull()
+                        val parsedDate = parseTaskDateOrNull(item.dateString)
                         val normalizedStart = TaskPlannerManager.normalizeTimeOrNull(item.startTime)
                         if (parsedDate == null || normalizedStart == null || item.allocatedMinutes <= 0) {
                             throw IllegalStateException("Invalid schedule data for '${item.topicTitle}'.")
+                        }
+
+                        val rescheduleId = item.rescheduleTaskId
+                        if (rescheduleId != null) {
+                            val existingIdx = existingTasks.indexOfFirst { it.id == rescheduleId }
+                            val existingTask = if (existingIdx >= 0) {
+                                existingTasks[existingIdx]
+                            } else {
+                                store.getTaskById(rescheduleId)
+                            }
+                            if (existingTask == null ||
+                                existingTask.backlogReferenceId != backlogId ||
+                                existingTask.status == "COMPLETED" ||
+                                existingTask.status == "MISSED"
+                            ) {
+                                throw IllegalStateException("Recovery task #$rescheduleId for '${item.topicTitle}' is no longer eligible.")
+                            }
+
+                            val currentStart = TaskPlannerManager.normalizeTimeOrNull(existingTask.scheduledStartTime)
+                            if (existingTask.scheduledDate == item.dateString && currentStart == normalizedStart) {
+                                backlogDuplicates++
+                            } else {
+                                val rescheduledTask = existingTask.copy(
+                                    scheduledDate = item.dateString,
+                                    scheduledStartTime = normalizedStart
+                                )
+                                store.updateTask(rescheduledTask)
+                                if (existingIdx >= 0) {
+                                    existingTasks[existingIdx] = rescheduledTask
+                                } else {
+                                    existingTasks.add(rescheduledTask)
+                                }
+                                backlogRescheduled++
+                            }
+                            continue
                         }
 
                         val isDuplicate = existingTasks.any { existing ->
@@ -839,9 +1113,6 @@ object BacklogRecoveryManager {
 
                         if (isDuplicate) {
                             backlogDuplicates++
-                            if (earliestDate == null || item.dateString < earliestDate) {
-                                earliestDate = item.dateString
-                            }
                             continue
                         }
 
@@ -852,18 +1123,32 @@ object BacklogRecoveryManager {
                         }
                         backlogCreated++
                         existingTasks.add(taskToInsert.copy(id = insertedId))
-                        if (earliestDate == null || item.dateString < earliestDate) {
-                            earliestDate = item.dateString
-                        }
                     }
 
-                    val hasSuccessfulCoverage = backlogCreated > 0 || backlogDuplicates > 0
+                    // 3. Recompute earliest active recovery date & backlog status cleanly inside the same transaction
+                    val activeTasks = existingTasks.filter {
+                        it.status == "PENDING" || it.status == "IN_PROGRESS"
+                    }
+                    val earliestActiveDate = activeTasks
+                        .mapNotNull { candidate -> parseTaskDateOrNull(candidate.scheduledDate)?.toString() }
+                        .minOrNull()
+
+                    val hasSuccessfulCoverage = backlogCreated > 0 ||
+                        backlogRescheduled > 0 ||
+                        backlogDuplicates > 0 ||
+                        backlogMissedReconciled > 0
+
                     var statusApplied: String? = null
-                    if (hasSuccessfulCoverage) {
-                        val nextStatus = if (backlogId in unscheduledBacklogIds) "PARTIALLY_RECOVERED" else "SCHEDULED"
+                    if (hasSuccessfulCoverage && backlog.status != "CLEARED") {
+                        val nextStatus = when {
+                            backlogId in unscheduledBacklogIds -> "PARTIALLY_RECOVERED"
+                            activeTasks.isNotEmpty() -> "SCHEDULED"
+                            backlog.recoveredHours > 0.001f -> "PARTIALLY_RECOVERED"
+                            else -> "UNRESOLVED"
+                        }
                         val updatedBacklog = backlog.copy(
                             status = nextStatus,
-                            scheduledRecoveryDate = earliestDate ?: backlog.scheduledRecoveryDate
+                            scheduledRecoveryDate = earliestActiveDate ?: backlog.scheduledRecoveryDate
                         )
                         if (updatedBacklog != backlog) {
                             store.updateBacklog(updatedBacklog)
@@ -873,12 +1158,16 @@ object BacklogRecoveryManager {
 
                     SingleBacklogOutcome(
                         createdCount = backlogCreated,
+                        rescheduledCount = backlogRescheduled,
+                        missedReconciledCount = backlogMissedReconciled,
                         duplicateCount = backlogDuplicates,
                         statusApplied = statusApplied
                     )
                 }
 
                 createdCount += outcome.createdCount
+                rescheduledCount += outcome.rescheduledCount
+                missedReconciledCount += outcome.missedReconciledCount
                 duplicateCount += outcome.duplicateCount
                 when (outcome.statusApplied) {
                     "SCHEDULED" -> scheduledBacklogsCount++
@@ -887,13 +1176,15 @@ object BacklogRecoveryManager {
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
-                failedCount += items.size
+                failedCount += maxOf(items.size, 1)
                 errors.add(t.message ?: "Could not commit recovery tasks for backlog '$backlogId'.")
             }
         }
 
         return BacklogCommitResult(
             createdTasksCount = createdCount,
+            rescheduledTasksCount = rescheduledCount,
+            reconciledMissedTasksCount = missedReconciledCount,
             skippedDuplicatesCount = duplicateCount,
             failedItemsCount = failedCount,
             scheduledBacklogsCount = scheduledBacklogsCount,

@@ -78,6 +78,9 @@ interface TaskDao {
     @Query("SELECT * FROM tasks WHERE scheduledDate >= :startDate ORDER BY scheduledDate ASC, scheduledStartTime ASC, id ASC")
     suspend fun getTasksFromDateSync(startDate: String): List<TaskEntity>
 
+    @Query("SELECT * FROM tasks WHERE scheduledDate < :todayDate AND backlogReferenceId IS NOT NULL AND status IN ('PENDING', 'IN_PROGRESS') ORDER BY scheduledDate ASC, scheduledStartTime ASC, id ASC")
+    suspend fun getOverdueActiveBacklogTasksSync(todayDate: String): List<TaskEntity>
+
     @Query("SELECT * FROM tasks WHERE backlogReferenceId = :backlogId")
     suspend fun getTasksForBacklogSync(backlogId: String): List<TaskEntity>
 
@@ -122,6 +125,9 @@ interface StudyLogDao {
 
     @Query("SELECT * FROM study_logs WHERE taskId = :taskId")
     suspend fun getLogsForTask(taskId: Long): List<StudyLogEntity>
+
+    @Query("SELECT * FROM study_logs WHERE taskId IN (:taskIds)")
+    suspend fun getLogsForTaskIds(taskIds: List<Long>): List<StudyLogEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertLog(log: StudyLogEntity)

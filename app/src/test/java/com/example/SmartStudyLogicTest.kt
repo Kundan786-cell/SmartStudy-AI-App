@@ -1070,16 +1070,20 @@ class SmartStudyLogicTest {
     private class FakeBacklogCommitStore(
         initialBacklogs: List<BacklogEntity>,
         initialTasks: List<TaskEntity> = emptyList(),
+        initialLogs: List<StudyLogEntity> = emptyList(),
         var failPredicate: (TaskEntity) -> Boolean = { false },
-        var throwPredicate: (TaskEntity) -> Boolean = { false }
+        var throwPredicate: (TaskEntity) -> Boolean = { false },
+        var updateFailPredicate: (TaskEntity) -> Boolean = { false }
     ) : BacklogCommitStore {
         val backlogsMap = initialBacklogs.associateBy { it.id }.toMutableMap()
         val tasksList = initialTasks.toMutableList()
+        val logsList = initialLogs.toMutableList()
         private var nextTaskId = (initialTasks.maxOfOrNull { it.id } ?: 0L) + 1L
 
         override suspend fun <T> withBacklogTransaction(block: suspend () -> T): T {
             val backlogsSnapshot = backlogsMap.toMap()
             val tasksSnapshot = tasksList.toList()
+            val logsSnapshot = logsList.toList()
             val nextIdSnapshot = nextTaskId
             return try {
                 block()
@@ -1088,6 +1092,8 @@ class SmartStudyLogicTest {
                 backlogsMap.putAll(backlogsSnapshot)
                 tasksList.clear()
                 tasksList.addAll(tasksSnapshot)
+                logsList.clear()
+                logsList.addAll(logsSnapshot)
                 nextTaskId = nextIdSnapshot
                 throw t
             }
@@ -1097,6 +1103,22 @@ class SmartStudyLogicTest {
 
         override suspend fun getTasksForBacklog(backlogId: String): List<TaskEntity> =
             tasksList.filter { it.backlogReferenceId == backlogId }
+
+        override suspend fun getTaskById(taskId: Long): TaskEntity? =
+            tasksList.firstOrNull { it.id == taskId }
+
+        override suspend fun updateTask(task: TaskEntity) {
+            if (updateFailPredicate(task)) {
+                throw IllegalStateException("Simulated updateTask error")
+            }
+            val idx = tasksList.indexOfFirst { it.id == task.id }
+            if (idx >= 0) {
+                tasksList[idx] = task
+            }
+        }
+
+        override suspend fun getLogsForTask(taskId: Long): List<StudyLogEntity> =
+            logsList.filter { it.taskId == taskId }
 
         override suspend fun insertTask(task: TaskEntity): Long {
             if (throwPredicate(task)) {
@@ -2246,5 +2268,245 @@ class SmartStudyLogicTest {
         assertNull(store.logsList[0].taskId)
         assertEquals(25, store.logsList[0].sessionMinutes)
         assertEquals("2026-03-10", store.logsList[0].sessionDate)
+    }
+
+    @Test
+    fun testOverduePendingZeroStudyBacklogTaskReconcilesToMissedOnlyOnCommitWithoutDuplicateWork() = runBlocking {
+        val today = LocalDate.of(2026, 3, 10)
+        val backlog = BacklogEntity(
+            id = "bl_overdue_pending",
+            subjectId = "physics",
+            chapterName = "Rotational Motion",
+            topicTitle = "Torque",
+            estimatedHoursToClear = 1.0f, // 60m
+            recoveredHours = 0f,
+            status = "SCHEDULED",
+            scheduledRecoveryDate = "2026-03-09"
+        )
+        val overdueTask = TaskEntity(
+            id = 701L,
+            subjectId = "physics",
+            title = "Backlog Recovery: Rotational Motion: Torque",
+            status = "PENDING",
+            scheduledDate = "2026-03-09",
+            scheduledStartTime = "06:00",
+            estimatedMinutes = 60,
+            actualMinutesSpent = 0,
+            isBacklog = true,
+            backlogReferenceId = backlog.id
+        )
+
+        val plan = BacklogRecoveryManager.generateRecoveryPlan(
+            backlogs = listOf(backlog),
+            dailyBufferHours = 1.5f,
+            productiveTimeSlotsCsv = "EARLY_MORNING",
+            existingTasks = listOf(overdueTask),
+            startDate = today
+        )
+
+        // Preview generates 60m replacement and queues overdue task for MISSED reconciliation without mutating yet
+        assertEquals(1, plan.scheduledItems.size)
+        assertNull(plan.scheduledItems[0].rescheduleTaskId)
+        assertEquals(60, plan.totalPlannedMinutes)
+        assertEquals(listOf(701L), plan.missedTaskIdsByBacklog[backlog.id])
+
+        val store = FakeBacklogCommitStore(
+            initialBacklogs = listOf(backlog),
+            initialTasks = listOf(overdueTask)
+        )
+        val commitResult = BacklogRecoveryManager.commitPlan(
+            planItems = plan.scheduledItems,
+            unscheduledBacklogIds = emptySet(),
+            store = store,
+            missedTaskIdsByBacklog = plan.missedTaskIdsByBacklog,
+            referenceDate = today
+        )
+
+        assertFalse(commitResult.hasPartialFailure)
+        assertEquals(1, commitResult.createdTasksCount)
+        assertEquals(1, commitResult.reconciledMissedTasksCount)
+
+        val oldTaskAfterCommit = store.tasksList.first { it.id == 701L }
+        val newTasksAfterCommit = store.tasksList.filter { it.id != 701L }
+        assertEquals("MISSED", oldTaskAfterCommit.status)
+        assertEquals(1, newTasksAfterCommit.size)
+        assertEquals("2026-03-11", newTasksAfterCommit[0].scheduledDate)
+        assertEquals(60, newTasksAfterCommit[0].estimatedMinutes)
+        assertEquals("2026-03-11", store.backlogsMap.getValue(backlog.id).scheduledRecoveryDate)
+
+        // Replanning after commit finds zero remaining unscheduled work (no duplicate task)
+        val secondPlan = BacklogRecoveryManager.generateRecoveryPlan(
+            backlogs = listOf(store.backlogsMap.getValue(backlog.id)),
+            dailyBufferHours = 1.5f,
+            productiveTimeSlotsCsv = "EARLY_MORNING",
+            existingTasks = store.tasksList,
+            startDate = today
+        )
+        assertTrue(secondPlan.scheduledItems.isEmpty())
+        assertTrue(secondPlan.missedTaskIdsByBacklog.isEmpty())
+    }
+
+    @Test
+    fun testOverduePartialAndInProgressTasksRescheduleInPlacePreservingProgressAndPreventingDoubleCount() = runBlocking {
+        val today = LocalDate.of(2026, 3, 10)
+        val backlog = BacklogEntity(
+            id = "bl_overdue_partial",
+            subjectId = "chemistry",
+            chapterName = "Thermodynamics",
+            topicTitle = "Entropy",
+            estimatedHoursToClear = 2.0f, // 120m total
+            recoveredHours = 0f,
+            status = "SCHEDULED",
+            scheduledRecoveryDate = "2026-03-09"
+        )
+        val overdueInProgressTask = TaskEntity(
+            id = 801L,
+            subjectId = "chemistry",
+            title = "Backlog Recovery: Thermodynamics: Entropy",
+            status = "IN_PROGRESS",
+            scheduledDate = "2026-03-09",
+            scheduledStartTime = "06:00",
+            estimatedMinutes = 60,
+            actualMinutesSpent = 25,
+            isBacklog = true,
+            backlogReferenceId = backlog.id
+        )
+        val partialLog = StudyLogEntity(
+            id = 950L,
+            taskId = 801L,
+            subjectId = "chemistry",
+            sessionMinutes = 25,
+            sessionDate = "2026-03-09"
+        )
+
+        val plan = BacklogRecoveryManager.generateRecoveryPlan(
+            backlogs = listOf(backlog),
+            dailyBufferHours = 2.0f,
+            productiveTimeSlotsCsv = "EARLY_MORNING",
+            existingTasks = listOf(overdueInProgressTask),
+            startDate = today,
+            taskIdsWithStudyLogs = setOf(801L),
+            loggedMinutesByTaskId = mapOf(801L to 25)
+        )
+
+        // Task 801 rescheduled (35m remaining) + 60m new task for uncovered 2nd hour = 95m
+        assertTrue(plan.missedTaskIdsByBacklog.isEmpty())
+        assertEquals(2, plan.scheduledItems.size)
+        val rescheduledItem = plan.scheduledItems.first { it.rescheduleTaskId == 801L }
+        val newItem = plan.scheduledItems.first { it.rescheduleTaskId == null }
+        assertEquals(35, rescheduledItem.allocatedMinutes)
+        assertEquals(60, newItem.allocatedMinutes)
+        assertEquals(95, plan.totalPlannedMinutes)
+
+        val store = FakeBacklogCommitStore(
+            initialBacklogs = listOf(backlog),
+            initialTasks = listOf(overdueInProgressTask),
+            initialLogs = listOf(partialLog)
+        )
+        val commitResult = BacklogRecoveryManager.commitPlan(
+            planItems = plan.scheduledItems,
+            unscheduledBacklogIds = emptySet(),
+            store = store,
+            missedTaskIdsByBacklog = plan.missedTaskIdsByBacklog,
+            referenceDate = today
+        )
+
+        assertEquals(1, commitResult.rescheduledTasksCount)
+        assertEquals(1, commitResult.createdTasksCount)
+        assertEquals(2, store.tasksList.size)
+
+        val preservedTask = store.tasksList.first { it.id == 801L }
+        assertEquals("IN_PROGRESS", preservedTask.status)
+        assertEquals(25, preservedTask.actualMinutesSpent)
+        assertEquals("2026-03-11", preservedTask.scheduledDate)
+        assertEquals(1, store.logsList.count { it.taskId == 801L })
+    }
+
+    @Test
+    fun testFailedCommitRollsBackMissedReconciliationAndRescheduledTasksAtomically() = runBlocking {
+        val today = LocalDate.of(2026, 3, 10)
+        val failingBacklog = BacklogEntity(
+            id = "bl_rollback",
+            subjectId = "physics",
+            chapterName = "Optics",
+            topicTitle = "Lens Maker Formula",
+            estimatedHoursToClear = 1.0f,
+            status = "SCHEDULED",
+            scheduledRecoveryDate = "2026-03-09"
+        )
+        val overduePending = TaskEntity(
+            id = 851L,
+            subjectId = "physics",
+            title = "Old Missed Attempt",
+            status = "PENDING",
+            scheduledDate = "2026-03-09",
+            scheduledStartTime = "06:00",
+            estimatedMinutes = 60,
+            actualMinutesSpent = 0,
+            isBacklog = true,
+            backlogReferenceId = failingBacklog.id
+        )
+
+        val plan = BacklogRecoveryManager.generateRecoveryPlan(
+            backlogs = listOf(failingBacklog),
+            dailyBufferHours = 1.5f,
+            productiveTimeSlotsCsv = "EARLY_MORNING",
+            existingTasks = listOf(overduePending),
+            startDate = today
+        )
+
+        val store = FakeBacklogCommitStore(
+            initialBacklogs = listOf(failingBacklog),
+            initialTasks = listOf(overduePending),
+            throwPredicate = { it.backlogReferenceId == failingBacklog.id }
+        )
+
+        val result = BacklogRecoveryManager.commitPlan(
+            planItems = plan.scheduledItems,
+            unscheduledBacklogIds = emptySet(),
+            store = store,
+            missedTaskIdsByBacklog = plan.missedTaskIdsByBacklog,
+            referenceDate = today
+        )
+
+        assertTrue(result.hasPartialFailure)
+        assertEquals(0, result.createdTasksCount)
+        assertEquals(0, result.reconciledMissedTasksCount)
+        // Old task MUST remain PENDING (not partially marked MISSED) and backlog unchanged
+        assertEquals("PENDING", store.tasksList.single().status)
+        assertEquals("SCHEDULED", store.backlogsMap.getValue(failingBacklog.id).status)
+        assertEquals("2026-03-09", store.backlogsMap.getValue(failingBacklog.id).scheduledRecoveryDate)
+    }
+
+    @Test
+    fun testRecordStudySessionClearsDanglingTaskIdWhilePreservingSubjectMinutesAndStreak() = runBlocking {
+        val today = LocalDate.of(2026, 3, 10)
+        val store = FakeStudyTaskSyncStore(
+            initialTasks = emptyList(), // Task was deleted concurrently or earlier
+            initialProfile = UserProfileEntity(
+                id = 1L,
+                streakCurrent = 2,
+                streakLongest = 4,
+                lastActiveDate = "2026-03-09"
+            )
+        )
+
+        BacklogRecoveryManager.recordStudySession(
+            store = store,
+            taskId = 9999L, // Non-existent task ID
+            subjectId = "physics",
+            minutes = 25,
+            today = today
+        )
+
+        assertEquals(1, store.logsList.size)
+        val savedLog = store.logsList.single()
+        assertNull("Non-existent taskId must be cleared to null", savedLog.taskId)
+        assertEquals("physics", savedLog.subjectId)
+        assertEquals(25, savedLog.sessionMinutes)
+        assertEquals(today.toString(), savedLog.sessionDate)
+        assertEquals(3, store.currentProfile?.streakCurrent)
+        assertEquals(4, store.currentProfile?.streakLongest)
+        assertEquals(today.toString(), store.currentProfile?.lastActiveDate)
     }
 }

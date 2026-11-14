@@ -329,7 +329,22 @@ class StudyRepository(private val database: AppDatabase) {
     ): BacklogRecoveryPlanResult = withContext(Dispatchers.IO) {
         val profile = userProfileDao.getProfile()
         val slotsCsv = profile?.productiveTimeSlots ?: BacklogRecoveryManager.DEFAULT_PRODUCTIVE_SLOTS
-        val existingTasks = taskDao.getTasksFromDateSync(today.toString())
+        val todayStr = today.toString()
+        val futureAndTodayTasks = taskDao.getTasksFromDateSync(todayStr)
+        val overdueBacklogTasks = taskDao.getOverdueActiveBacklogTasksSync(todayStr)
+        val existingTasks = (futureAndTodayTasks + overdueBacklogTasks).distinctBy { it.id }
+
+        val overdueTaskIds = overdueBacklogTasks.map { it.id }.filter { it > 0L }
+        val overdueLogs = if (overdueTaskIds.isNotEmpty()) {
+            studyLogDao.getLogsForTaskIds(overdueTaskIds)
+        } else {
+            emptyList()
+        }
+        val taskIdsWithStudyLogs = overdueLogs.mapNotNull { it.taskId }.toHashSet()
+        val loggedMinutesByTaskId = overdueLogs
+            .filter { it.taskId != null }
+            .groupBy { it.taskId!! }
+            .mapValues { (_, logs) -> logs.sumOf { it.sessionMinutes.coerceAtLeast(0) } }
 
         BacklogRecoveryManager.generateRecoveryPlan(
             backlogs = backlogs,
@@ -337,16 +352,23 @@ class StudyRepository(private val database: AppDatabase) {
             productiveTimeSlotsCsv = slotsCsv,
             existingTasks = existingTasks,
             startDate = today,
-            maxPlanningDays = maxPlanningDays
+            maxPlanningDays = maxPlanningDays,
+            taskIdsWithStudyLogs = taskIdsWithStudyLogs,
+            loggedMinutesByTaskId = loggedMinutesByTaskId
         )
     }
 
     suspend fun commitBacklogPlanToTasks(
         planResult: BacklogRecoveryPlanResult
     ): BacklogCommitResult = withContext(Dispatchers.IO) {
-        if (planResult.scheduledItems.isEmpty()) return@withContext BacklogCommitResult()
+        if (planResult.scheduledItems.isEmpty() && planResult.missedTaskIdsByBacklog.isEmpty()) {
+            return@withContext BacklogCommitResult()
+        }
 
         val unscheduledIds = planResult.unscheduledItems.map { it.backlogId }.toSet()
+        val referenceDate = runCatching { LocalDate.parse(planResult.planningDate.trim()) }
+            .getOrElse { LocalDate.now() }
+
         val store = object : BacklogCommitStore {
             override suspend fun <T> withBacklogTransaction(block: suspend () -> T): T =
                 database.withTransaction { block() }
@@ -356,6 +378,15 @@ class StudyRepository(private val database: AppDatabase) {
 
             override suspend fun getTasksForBacklog(backlogId: String): List<TaskEntity> =
                 taskDao.getTasksForBacklogSync(backlogId)
+
+            override suspend fun getTaskById(taskId: Long): TaskEntity? =
+                taskDao.getTaskById(taskId)
+
+            override suspend fun updateTask(task: TaskEntity) =
+                taskDao.updateTask(task)
+
+            override suspend fun getLogsForTask(taskId: Long): List<StudyLogEntity> =
+                studyLogDao.getLogsForTask(taskId)
 
             override suspend fun insertTask(task: TaskEntity): Long =
                 taskDao.insertTask(task)
@@ -367,7 +398,9 @@ class StudyRepository(private val database: AppDatabase) {
         BacklogRecoveryManager.commitPlan(
             planItems = planResult.scheduledItems,
             unscheduledBacklogIds = unscheduledIds,
-            store = store
+            store = store,
+            missedTaskIdsByBacklog = planResult.missedTaskIdsByBacklog,
+            referenceDate = referenceDate
         )
     }
 }

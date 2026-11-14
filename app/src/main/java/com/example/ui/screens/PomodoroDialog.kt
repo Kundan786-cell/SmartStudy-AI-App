@@ -29,6 +29,7 @@ import com.example.ui.theme.StatusSuccess
 @Composable
 fun PomodoroDialog(
     task: TaskEntity?,
+    activeSubjectId: String = "general",
     remainingSeconds: Int,
     totalSeconds: Int,
     isRunning: Boolean,
@@ -89,6 +90,14 @@ fun PomodoroDialog(
                         textAlign = TextAlign.Center,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 2
+                    )
+                } else if (activeSubjectId != "general") {
+                    SubjectBadge(subjectId = activeSubjectId)
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Subject Focus Session",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 } else {
                     Text(

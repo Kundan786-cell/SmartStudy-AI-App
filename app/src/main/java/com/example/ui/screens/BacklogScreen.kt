@@ -596,7 +596,7 @@ private fun RecoveryPlanSummaryHeaderCard(
 
                 Button(
                     onClick = onApplyPlan,
-                    enabled = plan.scheduledItems.isNotEmpty() && !isCommittingPlan,
+                    enabled = (plan.scheduledItems.isNotEmpty() || plan.missedTaskIdsByBacklog.isNotEmpty()) && !isCommittingPlan,
                     shape = RoundedCornerShape(12.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = CyanSecondary),
                     modifier = Modifier
@@ -662,7 +662,11 @@ private fun ScheduledPlanItemRow(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "Day ${item.dayOffset} (${item.dateString}) • ${item.recommendedSlot}",
+                    text = if (item.rescheduleTaskId != null) {
+                        "Reschedule -> Day ${item.dayOffset} (${item.dateString}) • ${item.recommendedSlot}"
+                    } else {
+                        "Day ${item.dayOffset} (${item.dateString}) • ${item.recommendedSlot}"
+                    },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -734,6 +738,12 @@ private fun CommitFeedbackCard(
     val summary = buildString {
         if (commitResult.createdTasksCount > 0) {
             append("Added ${commitResult.createdTasksCount} recovery task(s) to Planner & Tasks. ")
+        }
+        if (commitResult.rescheduledTasksCount > 0) {
+            append("Rescheduled ${commitResult.rescheduledTasksCount} in-progress task(s). ")
+        }
+        if (commitResult.reconciledMissedTasksCount > 0) {
+            append("Marked ${commitResult.reconciledMissedTasksCount} overdue untouched task(s) as missed. ")
         }
         if (commitResult.skippedDuplicatesCount > 0) {
             append("Skipped ${commitResult.skippedDuplicatesCount} duplicate slot(s). ")

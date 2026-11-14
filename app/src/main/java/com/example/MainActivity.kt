@@ -87,6 +87,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
     val backlogCommitResult by viewModel.backlogCommitResult.collectAsStateWithLifecycle()
 
     val activePomodoroTask by viewModel.activePomodoroTask.collectAsStateWithLifecycle()
+    val activePomodoroSubjectId by viewModel.activePomodoroSubjectId.collectAsStateWithLifecycle()
     val pomodoroRemainingSeconds by viewModel.pomodoroRemainingSeconds.collectAsStateWithLifecycle()
     val pomodoroTotalSeconds by viewModel.pomodoroTotalSeconds.collectAsStateWithLifecycle()
     val isPomodoroRunning by viewModel.isPomodoroRunning.collectAsStateWithLifecycle()
@@ -204,7 +205,10 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                 },
                 actions = {
                     // Active Pomodoro Quick Indicator Pill
-                    if (isPomodoroRunning || activePomodoroTask != null) {
+                    val hasInProgressSession = isPomodoroRunning ||
+                        activePomodoroTask != null ||
+                        (pomodoroRemainingSeconds in 1 until pomodoroTotalSeconds)
+                    if (hasInProgressSession) {
                         val minutes = pomodoroRemainingSeconds / 60
                         val seconds = pomodoroRemainingSeconds % 60
                         Surface(
@@ -512,6 +516,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
     if (showPomodoroDialog) {
         PomodoroDialog(
             task = activePomodoroTask,
+            activeSubjectId = activePomodoroSubjectId,
             remainingSeconds = pomodoroRemainingSeconds,
             totalSeconds = pomodoroTotalSeconds,
             isRunning = isPomodoroRunning,
