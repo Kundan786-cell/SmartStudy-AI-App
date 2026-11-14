@@ -8,16 +8,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
-import java.time.format.DateTimeFormatter
-
-data class BacklogPlanItem(
-    val dayOffset: Int,
-    val dateString: String,
-    val subjectId: String,
-    val topicTitle: String,
-    val allocatedMinutes: Int,
-    val recommendedSlot: String
-)
 
 data class SyllabusSubjectStats(
     val subject: SubjectEntity,
@@ -113,55 +103,51 @@ class StudyRepository(private val database: AppDatabase) {
         taskDao.updateTask(task)
     }
 
+    private val taskSyncStore: StudyTaskSyncStore by lazy {
+        object : StudyTaskSyncStore {
+            override suspend fun <T> withTransaction(block: suspend () -> T): T =
+                database.withTransaction { block() }
+
+            override suspend fun getTaskById(taskId: Long): TaskEntity? =
+                taskDao.getTaskById(taskId)
+
+            override suspend fun updateTask(task: TaskEntity) =
+                taskDao.updateTask(task)
+
+            override suspend fun getLogsForTask(taskId: Long): List<StudyLogEntity> =
+                studyLogDao.getLogsForTask(taskId)
+
+            override suspend fun getAllLogs(): List<StudyLogEntity> =
+                studyLogDao.getAllLogsSync()
+
+            override suspend fun insertLog(log: StudyLogEntity) =
+                studyLogDao.insertLog(log)
+
+            override suspend fun deleteLogsForTask(taskId: Long) =
+                studyLogDao.deleteLogsForTask(taskId)
+
+            override suspend fun getProfile(): UserProfileEntity? =
+                userProfileDao.getProfile()
+
+            override suspend fun saveProfile(profile: UserProfileEntity) =
+                userProfileDao.insertOrUpdate(profile)
+
+            override suspend fun getBacklogById(backlogId: String): BacklogEntity? =
+                backlogDao.getBacklogById(backlogId)
+
+            override suspend fun getTasksForBacklog(backlogId: String): List<TaskEntity> =
+                taskDao.getTasksForBacklogSync(backlogId)
+
+            override suspend fun updateBacklog(backlog: BacklogEntity) =
+                backlogDao.updateBacklog(backlog)
+        }
+    }
+
     suspend fun toggleTaskCompletion(
         task: TaskEntity,
         today: LocalDate = LocalDate.now()
     ) = withContext(Dispatchers.IO) {
-        val markingCompleted = task.status != "COMPLETED"
-        val newStatus = if (markingCompleted) "COMPLETED" else "PENDING"
-        val completedTime = if (markingCompleted) System.currentTimeMillis() else null
-        val updatedTask = task.copy(status = newStatus, completedAt = completedTime)
-
-        database.withTransaction {
-            taskDao.updateTask(updatedTask)
-
-            if (markingCompleted) {
-                val existingLogs = studyLogDao.getLogsForTask(task.id)
-                if (existingLogs.isEmpty()) {
-                    val minutes = if (task.actualMinutesSpent > 0) task.actualMinutesSpent else task.estimatedMinutes
-                    if (minutes > 0) {
-                        studyLogDao.insertLog(
-                            StudyLogEntity(
-                                taskId = task.id,
-                                subjectId = task.subjectId,
-                                sessionMinutes = minutes,
-                                sessionDate = today.toString()
-                            )
-                        )
-                        val profile = userProfileDao.getProfile()
-                        if (profile != null) {
-                            val allLogs = studyLogDao.getAllLogsSync()
-                            userProfileDao.insertOrUpdate(
-                                StudyStatsCalculator.applyStreakOnStudyRecorded(profile, allLogs, today)
-                            )
-                        }
-                    }
-                }
-            } else if (task.actualMinutesSpent == 0) {
-                // Revert task-completion-only study log when task is unchecked (preserve real Pomodoro sessions)
-                val existingLogs = studyLogDao.getLogsForTask(task.id)
-                if (existingLogs.isNotEmpty()) {
-                    studyLogDao.deleteLogsForTask(task.id)
-                    val profile = userProfileDao.getProfile()
-                    if (profile != null) {
-                        val remainingLogs = studyLogDao.getAllLogsSync()
-                        userProfileDao.insertOrUpdate(
-                            StudyStatsCalculator.applyStreakAfterLogRemoval(profile, remainingLogs, today)
-                        )
-                    }
-                }
-            }
-        }
+        BacklogRecoveryManager.toggleTaskCompletion(taskSyncStore, task, today)
     }
 
     suspend fun deleteTask(task: TaskEntity) = withContext(Dispatchers.IO) {
@@ -190,24 +176,7 @@ class StudyRepository(private val database: AppDatabase) {
         minutes: Int,
         today: LocalDate = LocalDate.now()
     ) = withContext(Dispatchers.IO) {
-        if (minutes <= 0) return@withContext
-        database.withTransaction {
-            studyLogDao.insertLog(
-                StudyLogEntity(
-                    taskId = taskId,
-                    subjectId = subjectId,
-                    sessionMinutes = minutes,
-                    sessionDate = today.toString()
-                )
-            )
-            val profile = userProfileDao.getProfile()
-            if (profile != null) {
-                val allLogs = studyLogDao.getAllLogsSync()
-                userProfileDao.insertOrUpdate(
-                    StudyStatsCalculator.applyStreakOnStudyRecorded(profile, allLogs, today)
-                )
-            }
-        }
+        BacklogRecoveryManager.recordStudySession(taskSyncStore, taskId, subjectId, minutes, today)
     }
 
     fun getLogsForDate(date: String): Flow<List<StudyLogEntity>> = studyLogDao.getLogsForDate(date)
@@ -311,59 +280,52 @@ class StudyRepository(private val database: AppDatabase) {
 
     suspend fun generateBacklogRecoveryPlan(
         backlogs: List<BacklogEntity>,
-        dailyBufferHours: Float = 1.5f
-    ): List<BacklogPlanItem> = withContext(Dispatchers.Default) {
-        if (backlogs.isEmpty()) return@withContext emptyList()
+        dailyBufferHours: Float = 1.5f,
+        today: LocalDate = LocalDate.now(),
+        maxPlanningDays: Int = BacklogRecoveryManager.DEFAULT_MAX_PLANNING_DAYS
+    ): BacklogRecoveryPlanResult = withContext(Dispatchers.IO) {
+        val profile = userProfileDao.getProfile()
+        val slotsCsv = profile?.productiveTimeSlots ?: BacklogRecoveryManager.DEFAULT_PRODUCTIVE_SLOTS
+        val earliestPlanDate = today.plusDays(1).toString()
+        val existingTasks = taskDao.getTasksFromDateSync(earliestPlanDate)
 
-        val planItems = mutableListOf<BacklogPlanItem>()
-        val today = LocalDate.now()
-        val slots = listOf("06:30 - Early Focus", "14:30 - Buffer Slot", "21:30 - Night Catch-up")
-
-        var dayOffset = 1
-        for (backlog in backlogs) {
-            val totalMinutesNeeded = (backlog.estimatedHoursToClear * 60).toInt()
-            var remainingMinutes = totalMinutesNeeded
-            val sessionChunk = 60 // 1 hour per session to avoid cognitive overload
-
-            while (remainingMinutes > 0 && dayOffset <= 10) {
-                val currentChunk = minOf(remainingMinutes, sessionChunk)
-                val targetDate = today.plusDays(dayOffset.toLong()).format(DateTimeFormatter.ISO_LOCAL_DATE)
-                val slot = slots[(dayOffset - 1) % slots.size]
-
-                planItems.add(
-                    BacklogPlanItem(
-                        dayOffset = dayOffset,
-                        dateString = targetDate,
-                        subjectId = backlog.subjectId,
-                        topicTitle = "${backlog.chapterName}: ${backlog.topicTitle}",
-                        allocatedMinutes = currentChunk,
-                        recommendedSlot = slot
-                    )
-                )
-
-                remainingMinutes -= currentChunk
-                dayOffset++
-            }
-        }
-
-        planItems
+        BacklogRecoveryManager.generateRecoveryPlan(
+            backlogs = backlogs,
+            dailyBufferHours = dailyBufferHours,
+            productiveTimeSlotsCsv = slotsCsv,
+            existingTasks = existingTasks,
+            startDate = today,
+            maxPlanningDays = maxPlanningDays
+        )
     }
 
-    suspend fun commitBacklogPlanToTasks(planItems: List<BacklogPlanItem>) = withContext(Dispatchers.IO) {
-        val tasks = planItems.map { item ->
-            TaskEntity(
-                subjectId = item.subjectId,
-                title = "Backlog Recovery: ${item.topicTitle}",
-                description = "Allocated catch-up slot (${item.recommendedSlot}). Target: clear concepts and 10 PYQs.",
-                taskType = "REVISION",
-                priority = "HIGH",
-                status = "PENDING",
-                scheduledDate = item.dateString,
-                scheduledStartTime = item.recommendedSlot.substringBefore(" -"),
-                estimatedMinutes = item.allocatedMinutes,
-                isBacklog = true
-            )
+    suspend fun commitBacklogPlanToTasks(
+        planResult: BacklogRecoveryPlanResult
+    ): BacklogCommitResult = withContext(Dispatchers.IO) {
+        if (planResult.scheduledItems.isEmpty()) return@withContext BacklogCommitResult()
+
+        val unscheduledIds = planResult.unscheduledItems.map { it.backlogId }.toSet()
+        val store = object : BacklogCommitStore {
+            override suspend fun <T> withBacklogTransaction(block: suspend () -> T): T =
+                database.withTransaction { block() }
+
+            override suspend fun getBacklogById(backlogId: String): BacklogEntity? =
+                backlogDao.getBacklogById(backlogId)
+
+            override suspend fun getTasksForBacklog(backlogId: String): List<TaskEntity> =
+                taskDao.getTasksForBacklogSync(backlogId)
+
+            override suspend fun insertTask(task: TaskEntity): Long =
+                taskDao.insertTask(task)
+
+            override suspend fun updateBacklog(backlog: BacklogEntity) =
+                backlogDao.updateBacklog(backlog)
         }
-        taskDao.insertTasks(tasks)
+
+        BacklogRecoveryManager.commitPlan(
+            planItems = planResult.scheduledItems,
+            unscheduledBacklogIds = unscheduledIds,
+            store = store
+        )
     }
 }

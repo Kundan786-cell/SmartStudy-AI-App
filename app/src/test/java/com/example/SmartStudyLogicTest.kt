@@ -1,19 +1,27 @@
 package com.example
 
 import androidx.lifecycle.Lifecycle
+import com.example.data.model.BacklogEntity
 import com.example.data.model.ChapterEntity
 import com.example.data.model.StudyLogEntity
 import com.example.data.model.TaskEntity
 import com.example.data.model.UserProfileEntity
+import com.example.data.repository.BacklogCommitStore
+import com.example.data.repository.BacklogPlanItem
+import com.example.data.repository.BacklogRecoveryManager
+import com.example.data.repository.BacklogValidationResult
 import com.example.data.repository.MilestoneId
 import com.example.data.repository.StudyStatsCalculator
+import com.example.data.repository.StudyTaskSyncStore
 import com.example.data.repository.SyllabusData
 import com.example.data.repository.TaskPlannerManager
 import com.example.data.repository.TaskValidationResult
 import com.example.viewmodel.StudyViewModel
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.LocalDate
@@ -1055,5 +1063,975 @@ class SmartStudyLogicTest {
         val completedTask = sorted.first { it.id == 1L }
         assertEquals("COMPLETED", completedTask.status)
         assertEquals(45, completedTask.actualMinutesSpent)
+    }
+
+    // ==================== PHASE 1, TASK 5: BACKLOG RECOVERY CENTER TESTS ====================
+
+    private class FakeBacklogCommitStore(
+        initialBacklogs: List<BacklogEntity>,
+        initialTasks: List<TaskEntity> = emptyList(),
+        var failPredicate: (TaskEntity) -> Boolean = { false },
+        var throwPredicate: (TaskEntity) -> Boolean = { false }
+    ) : BacklogCommitStore {
+        val backlogsMap = initialBacklogs.associateBy { it.id }.toMutableMap()
+        val tasksList = initialTasks.toMutableList()
+        private var nextTaskId = (initialTasks.maxOfOrNull { it.id } ?: 0L) + 1L
+
+        override suspend fun <T> withBacklogTransaction(block: suspend () -> T): T {
+            val backlogsSnapshot = backlogsMap.toMap()
+            val tasksSnapshot = tasksList.toList()
+            val nextIdSnapshot = nextTaskId
+            return try {
+                block()
+            } catch (t: Throwable) {
+                backlogsMap.clear()
+                backlogsMap.putAll(backlogsSnapshot)
+                tasksList.clear()
+                tasksList.addAll(tasksSnapshot)
+                nextTaskId = nextIdSnapshot
+                throw t
+            }
+        }
+
+        override suspend fun getBacklogById(backlogId: String): BacklogEntity? = backlogsMap[backlogId]
+
+        override suspend fun getTasksForBacklog(backlogId: String): List<TaskEntity> =
+            tasksList.filter { it.backlogReferenceId == backlogId }
+
+        override suspend fun insertTask(task: TaskEntity): Long {
+            if (throwPredicate(task)) {
+                throw IllegalStateException("Simulated database write error")
+            }
+            if (failPredicate(task)) {
+                return -1L
+            }
+            val assignedId = nextTaskId++
+            tasksList.add(task.copy(id = assignedId))
+            return assignedId
+        }
+
+        override suspend fun updateBacklog(backlog: BacklogEntity) {
+            backlogsMap[backlog.id] = backlog
+        }
+    }
+
+    @Test
+    fun testBacklogValidationRejectsInvalidInputsAndPreservesUserSelections() {
+        val blankChapter = BacklogRecoveryManager.validateBacklogInput(
+            subjectId = "physics",
+            chapterName = "   ",
+            topicTitle = "Rolling Motion",
+            urgency = "CRITICAL",
+            difficulty = "HARD",
+            estimatedHours = 2.0f,
+            createdReason = "UNATTENDED_COACHING"
+        )
+        assertTrue(blankChapter is BacklogValidationResult.Invalid)
+
+        val blankTopic = BacklogRecoveryManager.validateBacklogInput(
+            subjectId = "physics",
+            chapterName = "Rotational Dynamics",
+            topicTitle = "",
+            urgency = "MODERATE",
+            difficulty = "EASY",
+            estimatedHours = 1.5f,
+            createdReason = "MANUAL_ENTRY"
+        )
+        assertTrue(blankTopic is BacklogValidationResult.Invalid)
+
+        val invalidEnumsAndHours = BacklogRecoveryManager.validateBacklogInput(
+            subjectId = "chemistry",
+            chapterName = "Electrochemistry",
+            topicTitle = "Nernst Equation",
+            urgency = "SUPER_HIGH",
+            difficulty = "IMPOSSIBLE",
+            estimatedHours = 0.0f,
+            createdReason = "UNKNOWN"
+        )
+        assertTrue(invalidEnumsAndHours is BacklogValidationResult.Invalid)
+        assertEquals(4, (invalidEnumsAndHours as BacklogValidationResult.Invalid).errors.size)
+
+        val valid = BacklogRecoveryManager.validateBacklogInput(
+            subjectId = "chemistry",
+            chapterName = "  Electrochemistry  ",
+            topicTitle = "  Nernst Equation & Conductance  ",
+            urgency = "CRITICAL",
+            difficulty = "HARD",
+            estimatedHours = 3.5f,
+            createdReason = "UNATTENDED_COACHING"
+        )
+        assertTrue(valid is BacklogValidationResult.Valid)
+        val built = BacklogRecoveryManager.buildBacklogEntity(valid as BacklogValidationResult.Valid, id = "bl_custom_1")
+        assertEquals("chemistry", built.subjectId)
+        assertEquals("Electrochemistry", built.chapterName)
+        assertEquals("Nernst Equation & Conductance", built.topicTitle)
+        assertEquals("CRITICAL", built.urgency)
+        assertEquals("HARD", built.difficulty)
+        assertEquals(3.5f, built.estimatedHoursToClear, 0.001f)
+        assertEquals("UNATTENDED_COACHING", built.createdReason)
+        assertEquals("UNRESOLVED", built.status)
+    }
+
+    @Test
+    fun testBacklogPlannerPrioritizesUrgencyAndDifficulty() {
+        val startDate = LocalDate.of(2026, 3, 10)
+        val backlogs = listOf(
+            BacklogEntity(id = "bl_mod_easy", subjectId = "biology", chapterName = "Ch1", topicTitle = "Moderate Easy", urgency = "MODERATE", difficulty = "EASY", estimatedHoursToClear = 1.0f, createdAt = 1L),
+            BacklogEntity(id = "bl_crit_mod", subjectId = "chemistry", chapterName = "Ch2", topicTitle = "Critical Moderate", urgency = "CRITICAL", difficulty = "MODERATE", estimatedHoursToClear = 1.0f, createdAt = 2L),
+            BacklogEntity(id = "bl_crit_hard", subjectId = "physics", chapterName = "Ch3", topicTitle = "Critical Hard", urgency = "CRITICAL", difficulty = "HARD", estimatedHoursToClear = 1.5f, createdAt = 3L),
+            BacklogEntity(id = "bl_high_hard", subjectId = "mathematics", chapterName = "Ch4", topicTitle = "High Hard", urgency = "HIGH", difficulty = "HARD", estimatedHoursToClear = 1.0f, createdAt = 4L)
+        )
+
+        val plan = BacklogRecoveryManager.generateRecoveryPlan(
+            backlogs = backlogs,
+            dailyBufferHours = 2.0f,
+            productiveTimeSlotsCsv = "EARLY_MORNING,EVENING",
+            startDate = startDate
+        )
+
+        val backlogOrder = plan.scheduledItems.map { it.backlogId }.distinct()
+        assertEquals(
+            listOf("bl_crit_hard", "bl_crit_mod", "bl_high_hard", "bl_mod_easy"),
+            backlogOrder
+        )
+        // HARD backlog uses <= 45m sessions and CRITICAL priority
+        val firstHardItem = plan.scheduledItems.first { it.backlogId == "bl_crit_hard" }
+        assertEquals(45, firstHardItem.allocatedMinutes)
+        assertEquals("CRITICAL", firstHardItem.priority)
+        // MODERATE urgency maps to MEDIUM task priority
+        val modEasyItem = plan.scheduledItems.first { it.backlogId == "bl_mod_easy" }
+        assertEquals("MEDIUM", modEasyItem.priority)
+    }
+
+    @Test
+    fun testBacklogPlannerRespectsDailyBufferAndCalculatesDailyWorkloadTotals() {
+        val startDate = LocalDate.of(2026, 3, 10)
+        val backlogs = listOf(
+            BacklogEntity(id = "bl_1", subjectId = "physics", chapterName = "Optics", topicTitle = "Ray Optics", urgency = "HIGH", difficulty = "MODERATE", estimatedHoursToClear = 3.5f)
+        )
+
+        val plan = BacklogRecoveryManager.generateRecoveryPlan(
+            backlogs = backlogs,
+            dailyBufferHours = 1.5f, // max 90m/day
+            productiveTimeSlotsCsv = "EARLY_MORNING,EVENING,LATE_NIGHT",
+            startDate = startDate
+        )
+
+        assertTrue(plan.unscheduledItems.isEmpty())
+        assertEquals(210, plan.totalPlannedMinutes) // 3.5h = 210m
+        assertEquals(plan.scheduledItems.sumOf { it.allocatedMinutes }, plan.totalPlannedMinutes)
+        assertTrue(
+            "Every day's planned minutes must respect the 90m daily buffer cap",
+            plan.dailyWorkloads.all { it.plannedMinutes <= 90 }
+        )
+        assertEquals(listOf(90, 90, 30), plan.dailyWorkloads.map { it.plannedMinutes })
+    }
+
+    @Test
+    fun testBacklogPlannerUsesConfiguredProductiveSlotsAndAvoidsExistingTaskConflicts() {
+        val startDate = LocalDate.of(2026, 3, 10)
+        val day1 = "2026-03-11"
+        val backlog = BacklogEntity(
+            id = "bl_slots",
+            subjectId = "mathematics",
+            chapterName = "Vectors",
+            topicTitle = "3D Lines",
+            urgency = "HIGH",
+            difficulty = "MODERATE",
+            estimatedHoursToClear = 2.0f
+        )
+
+        // Student only studies MORNING (09:00, 10:00, 11:00) and LATE_NIGHT (21:00, 22:00, 23:00).
+        // Existing active task occupies 09:00-10:00; MISSED task at 10:00 should NOT block 10:00.
+        val existingTasks = listOf(
+            TaskEntity(id = 1L, subjectId = "physics", title = "Mock Test", scheduledDate = day1, scheduledStartTime = "09:00", estimatedMinutes = 60, status = "PENDING"),
+            TaskEntity(id = 2L, subjectId = "chemistry", title = "Skipped Old Task", scheduledDate = day1, scheduledStartTime = "10:00", estimatedMinutes = 60, status = "MISSED")
+        )
+
+        val plan = BacklogRecoveryManager.generateRecoveryPlan(
+            backlogs = listOf(backlog),
+            dailyBufferHours = 2.0f,
+            productiveTimeSlotsCsv = "MORNING,LATE_NIGHT",
+            existingTasks = existingTasks,
+            startDate = startDate
+        )
+
+        assertEquals(2, plan.scheduledItems.size)
+        assertEquals(1, plan.conflictSkippedSlotsCount)
+        assertTrue(plan.warningMessage?.contains("Shifted around 1 conflicting") == true)
+        assertEquals("10:00", plan.scheduledItems[0].startTime)
+        assertEquals("11:00", plan.scheduledItems[1].startTime)
+        assertTrue(plan.scheduledItems.all { it.startTime in setOf("09:00", "10:00", "11:00", "21:00", "22:00", "23:00") })
+    }
+
+    @Test
+    fun testBacklogPlannerSubtractsRecoveredHours() {
+        val startDate = LocalDate.of(2026, 3, 10)
+        val backlog = BacklogEntity(
+            id = "bl_partial",
+            subjectId = "physics",
+            chapterName = "Rotational",
+            topicTitle = "Torque & Angular Momentum",
+            urgency = "HIGH",
+            difficulty = "MODERATE",
+            estimatedHoursToClear = 4.0f,
+            recoveredHours = 2.5f // only 1.5h = 90m left
+        )
+
+        val plan = BacklogRecoveryManager.generateRecoveryPlan(
+            backlogs = listOf(backlog),
+            dailyBufferHours = 2.0f,
+            startDate = startDate
+        )
+
+        assertEquals(90, plan.totalPlannedMinutes)
+        assertTrue(plan.unscheduledItems.isEmpty())
+    }
+
+    @Test
+    fun testBacklogPlannerSchedulesBeyondTenDaysWithoutTruncation() {
+        val startDate = LocalDate.of(2026, 3, 10)
+        val backlogs = listOf(
+            BacklogEntity(id = "bl_big_1", subjectId = "physics", chapterName = "Mechanics", topicTitle = "Full Revision", urgency = "CRITICAL", difficulty = "MODERATE", estimatedHoursToClear = 8.0f),
+            BacklogEntity(id = "bl_big_2", subjectId = "chemistry", chapterName = "Organic", topicTitle = "Mechanisms", urgency = "HIGH", difficulty = "MODERATE", estimatedHoursToClear = 7.0f)
+        )
+
+        // Total = 15.0h at 1.0h/day => requires 15 days (> 10 days!)
+        val plan = BacklogRecoveryManager.generateRecoveryPlan(
+            backlogs = backlogs,
+            dailyBufferHours = 1.0f,
+            startDate = startDate
+        )
+
+        assertEquals(900, plan.totalPlannedMinutes)
+        assertTrue(plan.unscheduledItems.isEmpty())
+        assertEquals(15, plan.scheduledItems.maxOf { it.dayOffset })
+        assertEquals(15, plan.dailyWorkloads.size)
+    }
+
+    @Test
+    fun testZeroDailyBufferReportsUnscheduledItemsAndWarningWithoutInventingSlots() {
+        val backlogs = listOf(
+            BacklogEntity(id = "bl_1", subjectId = "physics", chapterName = "Waves", topicTitle = "Doppler Effect", urgency = "HIGH", difficulty = "MODERATE", estimatedHoursToClear = 2.0f)
+        )
+
+        val plan = BacklogRecoveryManager.generateRecoveryPlan(
+            backlogs = backlogs,
+            dailyBufferHours = 0.0f
+        )
+
+        assertTrue(plan.scheduledItems.isEmpty())
+        assertEquals(0, plan.totalPlannedMinutes)
+        assertEquals(1, plan.unscheduledItems.size)
+        assertEquals(120, plan.unscheduledItems[0].unscheduledMinutes)
+        assertTrue(plan.unscheduledItems[0].reason.contains("0h"))
+        assertNotNull(plan.warningMessage)
+    }
+
+    @Test
+    fun testInsufficientCapacityReportsUnscheduledRemainderAndReasons() {
+        val startDate = LocalDate.of(2026, 3, 10)
+        val backlogs = listOf(
+            BacklogEntity(id = "bl_huge", subjectId = "mathematics", chapterName = "Calculus", topicTitle = "Integration Mega Backlog", urgency = "HIGH", difficulty = "MODERATE", estimatedHoursToClear = 10.0f)
+        )
+
+        // 5 planning days * 1.0h/day = 5.0h capacity => 5.0h scheduled, 5.0h unscheduled
+        val plan = BacklogRecoveryManager.generateRecoveryPlan(
+            backlogs = backlogs,
+            dailyBufferHours = 1.0f,
+            startDate = startDate,
+            maxPlanningDays = 5
+        )
+
+        assertEquals(300, plan.totalPlannedMinutes)
+        assertEquals(300, plan.totalUnscheduledMinutes)
+        assertEquals(1, plan.unscheduledItems.size)
+        assertEquals("bl_huge", plan.unscheduledItems[0].backlogId)
+        assertEquals(300, plan.unscheduledItems[0].unscheduledMinutes)
+        assertTrue(plan.unscheduledItems[0].reason.contains("5-day"))
+        assertNotNull(plan.warningMessage)
+    }
+
+    @Test
+    fun testEmptyOrClearedBacklogsProduceEmptyRecoveryPlan() {
+        val clearedOnly = listOf(
+            BacklogEntity(id = "bl_done", subjectId = "biology", chapterName = "Genetics", topicTitle = "Mendel Laws", status = "CLEARED", estimatedHoursToClear = 3.0f, recoveredHours = 3.0f)
+        )
+
+        val emptyPlan = BacklogRecoveryManager.generateRecoveryPlan(emptyList(), dailyBufferHours = 1.5f)
+        assertTrue(emptyPlan.scheduledItems.isEmpty())
+        assertTrue(emptyPlan.unscheduledItems.isEmpty())
+        assertEquals(0, emptyPlan.totalPlannedMinutes)
+        assertNull(emptyPlan.warningMessage)
+
+        val clearedPlan = BacklogRecoveryManager.generateRecoveryPlan(clearedOnly, dailyBufferHours = 1.5f)
+        assertTrue(clearedPlan.scheduledItems.isEmpty())
+        assertTrue(clearedPlan.unscheduledItems.isEmpty())
+        assertEquals(0, clearedPlan.totalPlannedMinutes)
+    }
+
+    @Test
+    fun testCommitPlanSetsBacklogReferenceIdUpdatesStatusAndPreservesExistingData() = runBlocking {
+        val startDate = LocalDate.of(2026, 3, 10)
+        val existingTask = TaskEntity(
+            id = 99L,
+            subjectId = "physics",
+            title = "Existing Student Task",
+            status = "COMPLETED",
+            scheduledDate = "2026-03-10",
+            scheduledStartTime = "08:00",
+            estimatedMinutes = 45,
+            actualMinutesSpent = 45
+        )
+        val backlogFull = BacklogEntity(
+            id = "bl_full",
+            subjectId = "chemistry",
+            chapterName = "Aldehydes",
+            topicTitle = "Aldol Condensation",
+            urgency = "CRITICAL",
+            difficulty = "MODERATE",
+            estimatedHoursToClear = 2.0f,
+            createdReason = "UNATTENDED_COACHING"
+        )
+        val backlogPartial = BacklogEntity(
+            id = "bl_part",
+            subjectId = "mathematics",
+            chapterName = "Matrices",
+            topicTitle = "Eigen & Adjoint",
+            urgency = "HIGH",
+            difficulty = "MODERATE",
+            estimatedHoursToClear = 4.0f
+        )
+
+        val plan = BacklogRecoveryManager.generateRecoveryPlan(
+            backlogs = listOf(backlogFull, backlogPartial),
+            dailyBufferHours = 2.0f,
+            startDate = startDate,
+            maxPlanningDays = 2 // 4.0h max capacity => bl_full (2h) completes, bl_part (4h) only gets 2h
+        )
+        assertEquals(1, plan.unscheduledItems.size)
+        assertEquals("bl_part", plan.unscheduledItems[0].backlogId)
+
+        val store = FakeBacklogCommitStore(
+            initialBacklogs = listOf(backlogFull, backlogPartial),
+            initialTasks = listOf(existingTask)
+        )
+        val result = BacklogRecoveryManager.commitPlan(
+            planItems = plan.scheduledItems,
+            unscheduledBacklogIds = plan.unscheduledItems.map { it.backlogId }.toSet(),
+            store = store
+        )
+
+        assertFalse(result.hasPartialFailure)
+        assertEquals(4, result.createdTasksCount)
+        assertEquals(1, result.scheduledBacklogsCount)
+        assertEquals(1, result.partiallyConvertedBacklogsCount)
+
+        // Original backlog fields preserved; status updated cleanly
+        val savedFull = store.backlogsMap.getValue("bl_full")
+        assertEquals("SCHEDULED", savedFull.status)
+        assertEquals("2026-03-11", savedFull.scheduledRecoveryDate)
+        assertEquals("UNATTENDED_COACHING", savedFull.createdReason)
+        assertEquals(2.0f, savedFull.estimatedHoursToClear, 0.001f)
+
+        val savedPart = store.backlogsMap.getValue("bl_part")
+        assertEquals("PARTIALLY_RECOVERED", savedPart.status)
+        assertEquals("2026-03-12", savedPart.scheduledRecoveryDate)
+
+        // All newly created tasks reference their parent backlogId
+        val createdTasks = store.tasksList.filter { it.id != 99L }
+        assertEquals(4, createdTasks.size)
+        assertTrue(createdTasks.all { it.isBacklog && !it.backlogReferenceId.isNullOrBlank() })
+
+        // Pre-existing completed task untouched
+        val preserved = store.tasksList.first { it.id == 99L }
+        assertEquals("COMPLETED", preserved.status)
+        assertEquals(45, preserved.actualMinutesSpent)
+    }
+
+    @Test
+    fun testCommitPlanPreventsDuplicatesOnDoubleCommit() = runBlocking {
+        val backlog = BacklogEntity(
+            id = "bl_dup",
+            subjectId = "physics",
+            chapterName = "SHM",
+            topicTitle = "Spring Block Systems",
+            urgency = "HIGH",
+            difficulty = "MODERATE",
+            estimatedHoursToClear = 2.0f
+        )
+        val plan = BacklogRecoveryManager.generateRecoveryPlan(
+            backlogs = listOf(backlog),
+            dailyBufferHours = 1.0f,
+            startDate = LocalDate.of(2026, 3, 10)
+        )
+
+        val store = FakeBacklogCommitStore(initialBacklogs = listOf(backlog))
+        val first = BacklogRecoveryManager.commitPlan(plan.scheduledItems, emptySet(), store)
+        val second = BacklogRecoveryManager.commitPlan(plan.scheduledItems, emptySet(), store)
+
+        assertEquals(2, first.createdTasksCount)
+        assertEquals(0, first.skippedDuplicatesCount)
+        assertEquals(0, second.createdTasksCount)
+        assertEquals(2, second.skippedDuplicatesCount)
+        assertEquals(2, store.tasksList.size)
+    }
+
+    @Test
+    fun testCommitPlanPartialFailureDoesNotMarkFailingBacklogAsScheduled() = runBlocking {
+        val failingBacklog = BacklogEntity(
+            id = "bl_fail",
+            subjectId = "physics",
+            chapterName = "Waves",
+            topicTitle = "Organ Pipes",
+            urgency = "CRITICAL",
+            difficulty = "MODERATE",
+            estimatedHoursToClear = 2.0f
+        )
+        val healthyBacklog = BacklogEntity(
+            id = "bl_ok",
+            subjectId = "chemistry",
+            chapterName = "Solutions",
+            topicTitle = "Raoult's Law",
+            urgency = "MODERATE",
+            difficulty = "MODERATE",
+            estimatedHoursToClear = 1.0f
+        )
+        val planItems = listOf(
+            BacklogPlanItem("bl_fail", 1, "2026-03-11", "physics", "Waves: Organ Pipes", 60, "06:00", "06:00 - Early Morning", "CRITICAL"),
+            BacklogPlanItem("bl_fail", 2, "2026-03-12", "physics", "Waves: Organ Pipes", 60, "06:00", "06:00 - Early Morning", "CRITICAL"),
+            BacklogPlanItem("bl_ok", 3, "2026-03-13", "chemistry", "Solutions: Raoult's Law", 60, "06:00", "06:00 - Early Morning", "MEDIUM")
+        )
+
+        // Fail ONLY the second chunk of bl_fail -> transaction rolls back ALL tasks & status for bl_fail,
+        // while bl_ok commits atomically in its own isolated transaction.
+        val store = FakeBacklogCommitStore(
+            initialBacklogs = listOf(failingBacklog, healthyBacklog),
+            failPredicate = { it.backlogReferenceId == "bl_fail" && it.scheduledDate == "2026-03-12" }
+        )
+
+        val result = BacklogRecoveryManager.commitPlan(planItems, emptySet(), store)
+
+        assertTrue(result.hasPartialFailure)
+        assertEquals(1, result.createdTasksCount) // only bl_ok committed
+        assertEquals(2, result.failedItemsCount) // both items of failing backlog rolled back
+        assertEquals("UNRESOLVED", store.backlogsMap.getValue("bl_fail").status)
+        assertEquals(0, store.tasksList.count { it.backlogReferenceId == "bl_fail" })
+        assertEquals("SCHEDULED", store.backlogsMap.getValue("bl_ok").status)
+        assertEquals(1, store.tasksList.count { it.backlogReferenceId == "bl_ok" })
+
+        // Retrying the exact same plan once transient DB issue clears creates bl_fail cleanly without duplicating bl_ok
+        store.failPredicate = { false }
+        val retryResult = BacklogRecoveryManager.commitPlan(planItems, emptySet(), store)
+        assertFalse(retryResult.hasPartialFailure)
+        assertEquals(2, retryResult.createdTasksCount)
+        assertEquals(1, retryResult.skippedDuplicatesCount)
+        assertEquals("SCHEDULED", store.backlogsMap.getValue("bl_fail").status)
+        assertEquals("SCHEDULED", store.backlogsMap.getValue("bl_ok").status)
+        assertEquals(3, store.tasksList.size)
+    }
+
+    @Test
+    fun testRegeneratingPlanExcludesAlreadyPendingScheduledBacklogsButReschedulesMissedSlots() {
+        val startDate = LocalDate.of(2026, 3, 10)
+        val scheduledBacklog = BacklogEntity(
+            id = "bl_sched",
+            subjectId = "physics",
+            chapterName = "Kinematics",
+            topicTitle = "Projectile Motion",
+            urgency = "HIGH",
+            difficulty = "MODERATE",
+            estimatedHoursToClear = 2.0f,
+            status = "SCHEDULED"
+        )
+        val unresolvedBacklog = BacklogEntity(
+            id = "bl_new",
+            subjectId = "chemistry",
+            chapterName = "Thermodynamics",
+            topicTitle = "Entropy",
+            urgency = "HIGH",
+            difficulty = "MODERATE",
+            estimatedHoursToClear = 1.0f,
+            status = "UNRESOLVED"
+        )
+        val tasks = listOf(
+            TaskEntity(id = 1L, subjectId = "physics", title = "Recovery 1", scheduledDate = "2026-03-11", scheduledStartTime = "06:00", estimatedMinutes = 60, status = "PENDING", isBacklog = true, backlogReferenceId = "bl_sched"),
+            TaskEntity(id = 2L, subjectId = "physics", title = "Recovery 2", scheduledDate = "2026-03-12", scheduledStartTime = "06:00", estimatedMinutes = 60, status = "MISSED", isBacklog = true, backlogReferenceId = "bl_sched")
+        )
+
+        // bl_sched has 120m total, 60m PENDING, 60m MISSED -> 60m needs rescheduling; bl_new needs 60m
+        val plan = BacklogRecoveryManager.generateRecoveryPlan(
+            backlogs = listOf(scheduledBacklog, unresolvedBacklog),
+            dailyBufferHours = 2.0f,
+            productiveTimeSlotsCsv = "EARLY_MORNING",
+            existingTasks = tasks,
+            startDate = startDate
+        )
+
+        assertEquals(120, plan.totalPlannedMinutes)
+        assertEquals(2, plan.scheduledItems.size)
+        // Avoids occupied 06:00 on 2026-03-11 (which is PENDING), schedules around it cleanly
+        assertFalse(plan.scheduledItems.any { it.dateString == "2026-03-11" && it.startTime == "06:00" })
+    }
+
+    @Test
+    fun testCompletingSingleRecoveredTaskUpdatesRecoveredHoursUsingActualDuration() {
+        val scheduledBacklog = BacklogEntity(
+            id = "bl_comp_1",
+            subjectId = "physics",
+            chapterName = "Rotational Motion",
+            topicTitle = "Rolling Dynamics",
+            urgency = "CRITICAL",
+            difficulty = "HARD",
+            estimatedHoursToClear = 3.0f,
+            recoveredHours = 0f,
+            status = "SCHEDULED"
+        )
+
+        // Task with actualMinutesSpent > 0 (e.g. Pomodoro 45m) must use actual 45m (0.75h), NOT estimated 60m
+        val pomodoroTask = TaskEntity(
+            id = 10L,
+            subjectId = "physics",
+            title = "Backlog Recovery: Rolling Dynamics",
+            status = "PENDING",
+            scheduledDate = "2026-03-11",
+            scheduledStartTime = "06:00",
+            estimatedMinutes = 60,
+            actualMinutesSpent = 45,
+            isBacklog = true,
+            backlogReferenceId = "bl_comp_1"
+        )
+        val afterFirst = BacklogRecoveryManager.applyTaskCompletionToBacklog(
+            backlog = scheduledBacklog,
+            task = pomodoroTask,
+            markingCompleted = true,
+            remainingActiveTasksCount = 2
+        )
+        assertEquals(0.75f, afterFirst.recoveredHours, 0.001f)
+        assertEquals("PARTIALLY_RECOVERED", afterFirst.status)
+
+        // Task with actualMinutesSpent == 0 must fall back to estimatedMinutes (60m = 1.0h)
+        val estimatedOnlyTask = TaskEntity(
+            id = 11L,
+            subjectId = "physics",
+            title = "Backlog Recovery: Rolling Dynamics",
+            status = "PENDING",
+            scheduledDate = "2026-03-12",
+            scheduledStartTime = "06:00",
+            estimatedMinutes = 60,
+            actualMinutesSpent = 0,
+            isBacklog = true,
+            backlogReferenceId = "bl_comp_1"
+        )
+        val afterSecond = BacklogRecoveryManager.applyTaskCompletionToBacklog(
+            backlog = afterFirst,
+            task = estimatedOnlyTask,
+            markingCompleted = true,
+            remainingActiveTasksCount = 1
+        )
+        assertEquals(1.75f, afterSecond.recoveredHours, 0.001f)
+        assertEquals("PARTIALLY_RECOVERED", afterSecond.status)
+    }
+
+    @Test
+    fun testCompletingMultipleRecoveryTasksPreventsDoubleCountingAndClearsBacklog() {
+        var backlog = BacklogEntity(
+            id = "bl_multi_clear",
+            subjectId = "chemistry",
+            chapterName = "Aldehydes",
+            topicTitle = "Cannizzaro & Aldol",
+            urgency = "HIGH",
+            difficulty = "MODERATE",
+            estimatedHoursToClear = 2.0f,
+            recoveredHours = 0f,
+            status = "SCHEDULED"
+        )
+        val task1 = TaskEntity(
+            id = 21L,
+            subjectId = "chemistry",
+            title = "Session 1",
+            status = "PENDING",
+            scheduledDate = "2026-03-11",
+            scheduledStartTime = "06:00",
+            estimatedMinutes = 60,
+            actualMinutesSpent = 60,
+            isBacklog = true,
+            backlogReferenceId = backlog.id
+        )
+        val task2 = TaskEntity(
+            id = 22L,
+            subjectId = "chemistry",
+            title = "Session 2",
+            status = "PENDING",
+            scheduledDate = "2026-03-12",
+            scheduledStartTime = "06:00",
+            estimatedMinutes = 60,
+            actualMinutesSpent = 0,
+            isBacklog = true,
+            backlogReferenceId = backlog.id
+        )
+
+        // Complete task1 -> 1.0h recovered, PARTIALLY_RECOVERED
+        backlog = BacklogRecoveryManager.applyTaskCompletionToBacklog(backlog, task1, markingCompleted = true, remainingActiveTasksCount = 1)
+        assertEquals(1.0f, backlog.recoveredHours, 0.001f)
+        assertEquals("PARTIALLY_RECOVERED", backlog.status)
+
+        // Toggle task1 back to PENDING then re-complete -> no double counting (still 1.0h)
+        backlog = BacklogRecoveryManager.applyTaskCompletionToBacklog(backlog, task1.copy(status = "COMPLETED"), markingCompleted = false, remainingActiveTasksCount = 2)
+        assertEquals(0.0f, backlog.recoveredHours, 0.001f)
+        assertEquals("SCHEDULED", backlog.status)
+
+        backlog = BacklogRecoveryManager.applyTaskCompletionToBacklog(backlog, task1, markingCompleted = true, remainingActiveTasksCount = 1)
+        assertEquals(1.0f, backlog.recoveredHours, 0.001f)
+
+        // Analytics study log check: 1 log for task1 = 60m (no double counting with task.actualMinutesSpent)
+        val logs = listOf(StudyLogEntity(id = 1L, taskId = 21L, subjectId = "chemistry", sessionMinutes = 60, sessionDate = "2026-03-11"))
+        assertEquals(60, StudyStatsCalculator.calculateTotalStudyMinutes(listOf(task1.copy(status = "COMPLETED")), logs))
+
+        // Complete task2 -> 2.0h recovered -> status automatically becomes CLEARED
+        backlog = BacklogRecoveryManager.applyTaskCompletionToBacklog(backlog, task2, markingCompleted = true, remainingActiveTasksCount = 0)
+        assertEquals(2.0f, backlog.recoveredHours, 0.001f)
+        assertEquals("CLEARED", backlog.status)
+    }
+
+    @Test
+    fun testCompletedRecoveryWorkIsNeverScheduledAgainOnRegeneration() {
+        val startDate = LocalDate.of(2026, 3, 10)
+        val backlogBefore = BacklogEntity(
+            id = "bl_no_repeat",
+            subjectId = "physics",
+            chapterName = "Optics",
+            topicTitle = "Wave Optics YDSE",
+            urgency = "HIGH",
+            difficulty = "MODERATE",
+            estimatedHoursToClear = 2.0f,
+            recoveredHours = 0f,
+            status = "SCHEDULED"
+        )
+        val completedTask = TaskEntity(
+            id = 31L,
+            subjectId = "physics",
+            title = "Session 1",
+            status = "COMPLETED",
+            scheduledDate = "2026-03-11",
+            scheduledStartTime = "06:00",
+            estimatedMinutes = 60,
+            actualMinutesSpent = 60,
+            isBacklog = true,
+            backlogReferenceId = backlogBefore.id
+        )
+        val remainingPendingTask = TaskEntity(
+            id = 32L,
+            subjectId = "physics",
+            title = "Session 2",
+            status = "PENDING",
+            scheduledDate = "2026-03-12",
+            scheduledStartTime = "06:00",
+            estimatedMinutes = 60,
+            isBacklog = true,
+            backlogReferenceId = backlogBefore.id
+        )
+
+        // Case A: Task 1 completed, Task 2 still PENDING -> 0m unscheduled, nothing re-scheduled
+        val partialBacklog = BacklogRecoveryManager.applyTaskCompletionToBacklog(
+            backlog = backlogBefore,
+            task = completedTask,
+            markingCompleted = true,
+            remainingActiveTasksCount = 1
+        )
+        val planWithPending = BacklogRecoveryManager.generateRecoveryPlan(
+            backlogs = listOf(partialBacklog),
+            dailyBufferHours = 1.5f,
+            existingTasks = listOf(completedTask, remainingPendingTask),
+            startDate = startDate
+        )
+        assertTrue("Completed + pending work covering all hours must not schedule duplicates", planWithPending.scheduledItems.isEmpty())
+
+        // Case B: Task 2 also completed -> backlog CLEARED -> 0m scheduled forever
+        val clearedBacklog = BacklogRecoveryManager.applyTaskCompletionToBacklog(
+            backlog = partialBacklog,
+            task = remainingPendingTask,
+            markingCompleted = true,
+            remainingActiveTasksCount = 0
+        )
+        assertEquals("CLEARED", clearedBacklog.status)
+        val planAfterCleared = BacklogRecoveryManager.generateRecoveryPlan(
+            backlogs = listOf(clearedBacklog),
+            dailyBufferHours = 1.5f,
+            existingTasks = listOf(completedTask, remainingPendingTask.copy(status = "COMPLETED")),
+            startDate = startDate
+        )
+        assertTrue(planAfterCleared.scheduledItems.isEmpty())
+        assertTrue(planAfterCleared.unscheduledItems.isEmpty())
+    }
+
+    @Test
+    fun testSixtyDayPlanningHorizonPreservesUnscheduledMinutesAndIdentifiesLimitInWarning() {
+        val startDate = LocalDate.of(2026, 3, 10)
+        // 70 hours of backlog at 1.0h/day exceeds DEFAULT_MAX_PLANNING_DAYS (60 days = 60h capacity)
+        val hugeBacklog = BacklogEntity(
+            id = "bl_70h",
+            subjectId = "mathematics",
+            chapterName = "Full Calculus & Algebra",
+            topicTitle = "Complete Backlog Catch-up",
+            urgency = "CRITICAL",
+            difficulty = "MODERATE",
+            estimatedHoursToClear = 70.0f
+        )
+
+        val plan = BacklogRecoveryManager.generateRecoveryPlan(
+            backlogs = listOf(hugeBacklog),
+            dailyBufferHours = 1.0f,
+            startDate = startDate
+        )
+
+        assertEquals(BacklogRecoveryManager.DEFAULT_MAX_PLANNING_DAYS, 60)
+        assertEquals(60 * 60, plan.totalPlannedMinutes) // 3600m fitted in 60 days
+        assertEquals(10 * 60, plan.totalUnscheduledMinutes) // 600m preserved as unscheduled
+        assertEquals(1, plan.unscheduledItems.size)
+        assertEquals("bl_70h", plan.unscheduledItems[0].backlogId)
+        assertEquals(600, plan.unscheduledItems[0].unscheduledMinutes)
+        assertTrue(plan.unscheduledItems[0].reason.contains("60-day"))
+        assertTrue(plan.warningMessage?.contains("60-day planning horizon") == true)
+    }
+
+    private class FakeStudyTaskSyncStore(
+        initialTasks: List<TaskEntity> = emptyList(),
+        initialBacklogs: List<BacklogEntity> = emptyList(),
+        initialLogs: List<StudyLogEntity> = emptyList(),
+        initialProfile: UserProfileEntity? = UserProfileEntity(id = 1L, lastActiveDate = "2026-03-10")
+    ) : StudyTaskSyncStore {
+        val tasksMap = initialTasks.associateBy { it.id }.toMutableMap()
+        val backlogsMap = initialBacklogs.associateBy { it.id }.toMutableMap()
+        val logsList = initialLogs.toMutableList()
+        var currentProfile: UserProfileEntity? = initialProfile
+        private var nextLogId = (initialLogs.maxOfOrNull { it.id } ?: 0L) + 1L
+
+        override suspend fun <T> withTransaction(block: suspend () -> T): T {
+            val tasksSnap = tasksMap.toMap()
+            val backlogsSnap = backlogsMap.toMap()
+            val logsSnap = logsList.toList()
+            val profileSnap = currentProfile
+            val logIdSnap = nextLogId
+            return try {
+                block()
+            } catch (t: Throwable) {
+                tasksMap.clear(); tasksMap.putAll(tasksSnap)
+                backlogsMap.clear(); backlogsMap.putAll(backlogsSnap)
+                logsList.clear(); logsList.addAll(logsSnap)
+                currentProfile = profileSnap
+                nextLogId = logIdSnap
+                throw t
+            }
+        }
+
+        override suspend fun getTaskById(taskId: Long): TaskEntity? = tasksMap[taskId]
+
+        override suspend fun updateTask(task: TaskEntity) {
+            tasksMap[task.id] = task
+        }
+
+        override suspend fun getLogsForTask(taskId: Long): List<StudyLogEntity> =
+            logsList.filter { it.taskId == taskId }
+
+        override suspend fun getAllLogs(): List<StudyLogEntity> = logsList.toList()
+
+        override suspend fun insertLog(log: StudyLogEntity) {
+            val id = if (log.id == 0L) nextLogId++ else log.id
+            logsList.add(log.copy(id = id))
+        }
+
+        override suspend fun deleteLogsForTask(taskId: Long) {
+            logsList.removeAll { it.taskId == taskId }
+        }
+
+        override suspend fun getProfile(): UserProfileEntity? = currentProfile
+
+        override suspend fun saveProfile(profile: UserProfileEntity) {
+            currentProfile = profile
+        }
+
+        override suspend fun getBacklogById(backlogId: String): BacklogEntity? = backlogsMap[backlogId]
+
+        override suspend fun getTasksForBacklog(backlogId: String): List<TaskEntity> =
+            tasksMap.values.filter { it.backlogReferenceId == backlogId }
+
+        override suspend fun updateBacklog(backlog: BacklogEntity) {
+            backlogsMap[backlog.id] = backlog
+        }
+    }
+
+    @Test
+    fun testCompletedBacklogTaskAdditionalPomodoroAddsFiftyMinutesTotalAndClearsBacklog() = runBlocking {
+        val today = LocalDate.of(2026, 3, 10)
+        // Backlog requires 50 minutes (50/60f hours) so two 25m sessions clear it completely
+        val backlog = BacklogEntity(
+            id = "bl_pom_clear",
+            subjectId = "physics",
+            chapterName = "Kinematics",
+            topicTitle = "Graphs & Relative Motion",
+            urgency = "HIGH",
+            difficulty = "MODERATE",
+            estimatedHoursToClear = 50f / 60f,
+            recoveredHours = 0f,
+            status = "SCHEDULED"
+        )
+        val task = TaskEntity(
+            id = 101L,
+            subjectId = "physics",
+            title = "Backlog Recovery: Kinematics",
+            status = "PENDING",
+            scheduledDate = today.toString(),
+            scheduledStartTime = "06:00",
+            estimatedMinutes = 25,
+            actualMinutesSpent = 0,
+            isBacklog = true,
+            backlogReferenceId = backlog.id
+        )
+        val store = FakeStudyTaskSyncStore(
+            initialTasks = listOf(task),
+            initialBacklogs = listOf(backlog)
+        )
+
+        // Step 1: Complete the backlog task with 25 minutes
+        BacklogRecoveryManager.toggleTaskCompletion(store, task, today)
+
+        val afterCompleteBacklog = store.backlogsMap.getValue(backlog.id)
+        assertEquals(25f / 60f, afterCompleteBacklog.recoveredHours, 0.001f)
+        assertEquals("PARTIALLY_RECOVERED", afterCompleteBacklog.status)
+        assertEquals(1, store.logsList.size)
+        assertEquals(25, store.logsList[0].sessionMinutes)
+
+        // Step 2: Record another 25-minute Pomodoro session against the already-COMPLETED task
+        BacklogRecoveryManager.recordStudySession(store, task.id, "physics", 25, today)
+
+        val afterPomodoroTask = store.tasksMap.getValue(task.id)
+        val afterPomodoroBacklog = store.backlogsMap.getValue(backlog.id)
+
+        // Must be 50 minutes (not 25m and not 75m), study logs contain both 25m sessions once, and backlog is CLEARED
+        assertEquals("COMPLETED", afterPomodoroTask.status)
+        assertEquals(25, afterPomodoroTask.actualMinutesSpent)
+        assertEquals(50f / 60f, afterPomodoroBacklog.recoveredHours, 0.001f)
+        assertEquals("CLEARED", afterPomodoroBacklog.status)
+        assertEquals(2, store.logsList.size)
+        assertEquals(listOf(25, 25), store.logsList.map { it.sessionMinutes })
+        assertEquals(50, StudyStatsCalculator.calculateTotalStudyMinutes(listOf(afterPomodoroTask), store.logsList))
+    }
+
+    @Test
+    fun testCompletedBacklogTaskUncompletionAndRecompletionDoNotDoubleCountAdditionalPomodoro() = runBlocking {
+        val today = LocalDate.of(2026, 3, 10)
+        // Part A: Pomodoro 25m -> Complete (25m) -> Additional Pomodoro 25m (50m total) -> Uncomplete -> Recomplete
+        val backlogA = BacklogEntity(
+            id = "bl_roundtrip_a",
+            subjectId = "chemistry",
+            chapterName = "Equilibrium",
+            topicTitle = "Ionic pH Curves",
+            estimatedHoursToClear = 2.0f, // 120m
+            recoveredHours = 0f,
+            status = "SCHEDULED"
+        )
+        val taskA = TaskEntity(
+            id = 201L,
+            subjectId = "chemistry",
+            title = "Backlog Recovery: Equilibrium",
+            status = "PENDING",
+            scheduledDate = today.toString(),
+            scheduledStartTime = "06:00",
+            estimatedMinutes = 25,
+            actualMinutesSpent = 0,
+            isBacklog = true,
+            backlogReferenceId = backlogA.id
+        )
+        val storeA = FakeStudyTaskSyncStore(
+            initialTasks = listOf(taskA),
+            initialBacklogs = listOf(backlogA)
+        )
+
+        // 1. First 25m Pomodoro before completion -> actualMinutesSpent = 25, 1 study log
+        BacklogRecoveryManager.recordStudySession(storeA, taskA.id, "chemistry", 25, today)
+        assertEquals(0f, storeA.backlogsMap.getValue(backlogA.id).recoveredHours, 0.001f)
+
+        // 2. Complete task -> 25m credited to backlog, still 1 study log
+        BacklogRecoveryManager.toggleTaskCompletion(storeA, storeA.tasksMap.getValue(taskA.id), today)
+        assertEquals(25f / 60f, storeA.backlogsMap.getValue(backlogA.id).recoveredHours, 0.001f)
+        assertEquals(1, storeA.logsList.size)
+
+        // 3. Second 25m Pomodoro while COMPLETED -> ONLY +25m added (total 50m, NOT +50m = 75m!)
+        BacklogRecoveryManager.recordStudySession(storeA, taskA.id, "chemistry", 25, today)
+        assertEquals(50, storeA.tasksMap.getValue(taskA.id).actualMinutesSpent)
+        assertEquals(50f / 60f, storeA.backlogsMap.getValue(backlogA.id).recoveredHours, 0.001f)
+        assertEquals("PARTIALLY_RECOVERED", storeA.backlogsMap.getValue(backlogA.id).status)
+        assertEquals(listOf(25, 25), storeA.logsList.map { it.sessionMinutes })
+
+        // 4. Uncomplete then re-complete -> both study logs preserved, recoveredHours stays 50m (never 75m or 100m!)
+        BacklogRecoveryManager.toggleTaskCompletion(storeA, storeA.tasksMap.getValue(taskA.id), today)
+        assertEquals("PENDING", storeA.tasksMap.getValue(taskA.id).status)
+        assertEquals(0f, storeA.backlogsMap.getValue(backlogA.id).recoveredHours, 0.001f)
+        assertEquals(2, storeA.logsList.size)
+
+        BacklogRecoveryManager.toggleTaskCompletion(storeA, storeA.tasksMap.getValue(taskA.id), today)
+        assertEquals("COMPLETED", storeA.tasksMap.getValue(taskA.id).status)
+        assertEquals(50f / 60f, storeA.backlogsMap.getValue(backlogA.id).recoveredHours, 0.001f)
+        assertEquals(2, storeA.logsList.size)
+        assertEquals(50, StudyStatsCalculator.calculateTotalStudyMinutes(listOf(storeA.tasksMap.getValue(taskA.id)), storeA.logsList))
+
+        // Part B: Completed directly at 25m (no prior Pomodoro) -> 25m Pomodoro while COMPLETED -> Uncomplete -> Recomplete
+        val backlogB = backlogA.copy(id = "bl_roundtrip_b")
+        val taskB = taskA.copy(id = 202L, backlogReferenceId = backlogB.id)
+        val storeB = FakeStudyTaskSyncStore(
+            initialTasks = listOf(taskB),
+            initialBacklogs = listOf(backlogB)
+        )
+        BacklogRecoveryManager.toggleTaskCompletion(storeB, taskB, today)
+        BacklogRecoveryManager.recordStudySession(storeB, taskB.id, "chemistry", 25, today)
+        assertEquals(50f / 60f, storeB.backlogsMap.getValue(backlogB.id).recoveredHours, 0.001f)
+
+        BacklogRecoveryManager.toggleTaskCompletion(storeB, storeB.tasksMap.getValue(taskB.id), today)
+        BacklogRecoveryManager.toggleTaskCompletion(storeB, storeB.tasksMap.getValue(taskB.id), today)
+        assertEquals(50f / 60f, storeB.backlogsMap.getValue(backlogB.id).recoveredHours, 0.001f)
+        assertEquals(listOf(25, 25), storeB.logsList.map { it.sessionMinutes })
+    }
+
+    @Test
+    fun testOrdinaryNonBacklogTaskPomodoroAfterCompletionDoesNotTouchBacklogs() = runBlocking {
+        val today = LocalDate.of(2026, 3, 10)
+        val existingBacklog = BacklogEntity(
+            id = "bl_unrelated",
+            subjectId = "physics",
+            chapterName = "Waves",
+            topicTitle = "Beats",
+            estimatedHoursToClear = 2.0f,
+            recoveredHours = 0.5f,
+            status = "PARTIALLY_RECOVERED"
+        )
+        val normalTask = TaskEntity(
+            id = 301L,
+            subjectId = "mathematics",
+            title = "Regular Definite Integral Drill",
+            status = "PENDING",
+            scheduledDate = today.toString(),
+            scheduledStartTime = "09:00",
+            estimatedMinutes = 25,
+            actualMinutesSpent = 0,
+            isBacklog = false,
+            backlogReferenceId = null
+        )
+        val store = FakeStudyTaskSyncStore(
+            initialTasks = listOf(normalTask),
+            initialBacklogs = listOf(existingBacklog)
+        )
+
+        BacklogRecoveryManager.toggleTaskCompletion(store, normalTask, today)
+        BacklogRecoveryManager.recordStudySession(store, normalTask.id, "mathematics", 25, today)
+
+        val updatedTask = store.tasksMap.getValue(normalTask.id)
+        val unchangedBacklog = store.backlogsMap.getValue(existingBacklog.id)
+
+        assertEquals("COMPLETED", updatedTask.status)
+        assertEquals(25, updatedTask.actualMinutesSpent)
+        assertEquals(listOf(25, 25), store.logsList.map { it.sessionMinutes })
+        assertEquals(0.5f, unchangedBacklog.recoveredHours, 0.001f)
+        assertEquals("PARTIALLY_RECOVERED", unchangedBacklog.status)
     }
 }

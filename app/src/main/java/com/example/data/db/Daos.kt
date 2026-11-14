@@ -63,6 +63,15 @@ interface TaskDao {
     @Update
     suspend fun updateTask(task: TaskEntity)
 
+    @Query("SELECT * FROM tasks WHERE id = :id LIMIT 1")
+    suspend fun getTaskById(id: Long): TaskEntity?
+
+    @Query("SELECT * FROM tasks WHERE scheduledDate >= :startDate ORDER BY scheduledDate ASC, scheduledStartTime ASC, id ASC")
+    suspend fun getTasksFromDateSync(startDate: String): List<TaskEntity>
+
+    @Query("SELECT * FROM tasks WHERE backlogReferenceId = :backlogId")
+    suspend fun getTasksForBacklogSync(backlogId: String): List<TaskEntity>
+
     @Delete
     suspend fun deleteTask(task: TaskEntity)
 }
@@ -74,6 +83,9 @@ interface BacklogDao {
 
     @Query("SELECT * FROM backlogs WHERE status != 'CLEARED'")
     fun getActiveBacklogs(): Flow<List<BacklogEntity>>
+
+    @Query("SELECT * FROM backlogs WHERE id = :id LIMIT 1")
+    suspend fun getBacklogById(id: String): BacklogEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertBacklog(backlog: BacklogEntity)

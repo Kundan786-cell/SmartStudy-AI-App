@@ -82,6 +82,9 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
     val chatMessages by viewModel.chatMessages.collectAsStateWithLifecycle()
     val isAiLoading by viewModel.isAiLoading.collectAsStateWithLifecycle()
     val generatedRecoveryPlan by viewModel.generatedRecoveryPlan.collectAsStateWithLifecycle()
+    val backlogDailyBufferHours by viewModel.backlogDailyBufferHours.collectAsStateWithLifecycle()
+    val isCommittingPlan by viewModel.isCommittingPlan.collectAsStateWithLifecycle()
+    val backlogCommitResult by viewModel.backlogCommitResult.collectAsStateWithLifecycle()
 
     val activePomodoroTask by viewModel.activePomodoroTask.collectAsStateWithLifecycle()
     val pomodoroRemainingSeconds by viewModel.pomodoroRemainingSeconds.collectAsStateWithLifecycle()
@@ -435,12 +438,20 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                 ScreenTab.BACKLOGS -> BacklogScreen(
                     backlogs = backlogs,
                     subjects = subjects,
+                    productiveTimeSlotsCsv = profile?.productiveTimeSlots.orEmpty(),
+                    dailyBufferHours = backlogDailyBufferHours,
+                    onDailyBufferHoursChange = { viewModel.setBacklogDailyBufferHours(it) },
                     generatedPlan = generatedRecoveryPlan,
                     isAiLoading = isAiLoading,
+                    isCommittingPlan = isCommittingPlan,
+                    commitResult = backlogCommitResult,
                     onGeneratePlan = { viewModel.generateBacklogRecoveryPlan() },
+                    onDismissPlan = { viewModel.dismissRecoveryPlan() },
+                    onDismissCommitFeedback = { viewModel.dismissBacklogCommitFeedback() },
                     onApplyPlan = {
-                        viewModel.applyRecoveryPlan()
-                        currentScreen = ScreenTab.PLANNER
+                        viewModel.applyRecoveryPlan {
+                            currentScreen = ScreenTab.PLANNER
+                        }
                     },
                     onClearBacklog = { viewModel.markBacklogCleared(it) },
                     onAddBacklog = { sub, ch, topic, urg, diff, hrs, reason ->

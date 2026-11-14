@@ -6,10 +6,14 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.viewModelScope
 import com.example.data.db.AppDatabase
 import com.example.data.model.*
-import com.example.data.repository.BacklogPlanItem
+import com.example.data.repository.BacklogCommitResult
+import com.example.data.repository.BacklogRecoveryManager
+import com.example.data.repository.BacklogRecoveryPlanResult
+import com.example.data.repository.BacklogValidationResult
 import com.example.data.repository.StudyRepository
 import com.example.data.repository.TaskPlannerManager
 import com.example.data.repository.TaskValidationResult
+import kotlin.math.roundToInt
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -81,8 +85,17 @@ class StudyViewModel(application: Application) : AndroidViewModel(application) {
     private val _isAiLoading = MutableStateFlow(false)
     val isAiLoading: StateFlow<Boolean> = _isAiLoading.asStateFlow()
 
-    private val _generatedRecoveryPlan = MutableStateFlow<List<BacklogPlanItem>>(emptyList())
-    val generatedRecoveryPlan: StateFlow<List<BacklogPlanItem>> = _generatedRecoveryPlan.asStateFlow()
+    private val _generatedRecoveryPlan = MutableStateFlow<BacklogRecoveryPlanResult?>(null)
+    val generatedRecoveryPlan: StateFlow<BacklogRecoveryPlanResult?> = _generatedRecoveryPlan.asStateFlow()
+
+    private val _backlogDailyBufferHours = MutableStateFlow(1.5f)
+    val backlogDailyBufferHours: StateFlow<Float> = _backlogDailyBufferHours.asStateFlow()
+
+    private val _isCommittingPlan = MutableStateFlow(false)
+    val isCommittingPlan: StateFlow<Boolean> = _isCommittingPlan.asStateFlow()
+
+    private val _backlogCommitResult = MutableStateFlow<BacklogCommitResult?>(null)
+    val backlogCommitResult: StateFlow<BacklogCommitResult?> = _backlogCommitResult.asStateFlow()
 
     // Pomodoro Timer State
     private val _activePomodoroTask = MutableStateFlow<TaskEntity?>(null)
@@ -256,6 +269,12 @@ class StudyViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setBacklogDailyBufferHours(hours: Float) {
+        val clamped = hours.coerceIn(0f, 4f)
+        val snapped = (clamped * 2f).roundToInt() / 2f
+        _backlogDailyBufferHours.value = snapped
+    }
+
     fun addBacklog(
         subjectId: String,
         chapterName: String,
@@ -265,20 +284,21 @@ class StudyViewModel(application: Application) : AndroidViewModel(application) {
         estimatedHours: Float,
         reason: String
     ) {
+        val validation = BacklogRecoveryManager.validateBacklogInput(
+            subjectId = subjectId,
+            chapterName = chapterName,
+            topicTitle = topicTitle,
+            urgency = urgency,
+            difficulty = difficulty,
+            estimatedHours = estimatedHours,
+            createdReason = reason
+        )
+        if (validation !is BacklogValidationResult.Valid) return
+
         viewModelScope.launch {
-            val item = BacklogEntity(
-                id = "bl_${System.currentTimeMillis()}",
-                subjectId = subjectId,
-                chapterName = chapterName,
-                topicTitle = topicTitle,
-                urgency = urgency,
-                difficulty = difficulty,
-                estimatedHoursToClear = estimatedHours,
-                recoveredHours = 0f,
-                status = "UNRESOLVED",
-                createdReason = reason
-            )
+            val item = BacklogRecoveryManager.buildBacklogEntity(validation)
             repository.addBacklog(item)
+            _backlogCommitResult.value = null
         }
     }
 
@@ -286,25 +306,56 @@ class StudyViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val updated = backlog.copy(status = "CLEARED", recoveredHours = backlog.estimatedHoursToClear)
             repository.updateBacklog(updated)
+            val existingPlan = _generatedRecoveryPlan.value
+            if (existingPlan != null && existingPlan.scheduledItems.any { it.backlogId == backlog.id }) {
+                _generatedRecoveryPlan.value = null
+            }
         }
     }
 
     fun generateBacklogRecoveryPlan() {
         viewModelScope.launch {
             _isAiLoading.value = true
-            val activeBacklogs = backlogs.value.filter { it.status != "CLEARED" }
-            val plan = repository.generateBacklogRecoveryPlan(activeBacklogs)
-            _generatedRecoveryPlan.value = plan
-            _isAiLoading.value = false
+            _backlogCommitResult.value = null
+            try {
+                val activeBacklogs = backlogs.value.filter { it.status != "CLEARED" }
+                val plan = repository.generateBacklogRecoveryPlan(
+                    backlogs = activeBacklogs,
+                    dailyBufferHours = _backlogDailyBufferHours.value
+                )
+                _generatedRecoveryPlan.value = plan
+            } finally {
+                _isAiLoading.value = false
+            }
         }
     }
 
-    fun applyRecoveryPlan() {
+    fun dismissRecoveryPlan() {
+        _generatedRecoveryPlan.value = null
+    }
+
+    fun dismissBacklogCommitFeedback() {
+        _backlogCommitResult.value = null
+    }
+
+    fun applyRecoveryPlan(onCleanSuccess: () -> Unit = {}) {
+        if (_isCommittingPlan.value) return
+        val plan = _generatedRecoveryPlan.value ?: return
+        if (plan.scheduledItems.isEmpty()) return
+
         viewModelScope.launch {
-            val plan = _generatedRecoveryPlan.value
-            if (plan.isNotEmpty()) {
-                repository.commitBacklogPlanToTasks(plan)
-                _generatedRecoveryPlan.value = emptyList()
+            _isCommittingPlan.value = true
+            try {
+                val result = repository.commitBacklogPlanToTasks(plan)
+                _backlogCommitResult.value = result
+                if (!result.hasPartialFailure && (result.createdTasksCount > 0 || result.skippedDuplicatesCount > 0)) {
+                    _generatedRecoveryPlan.value = null
+                }
+                if (result.createdTasksCount > 0 && !result.hasPartialFailure) {
+                    onCleanSuccess()
+                }
+            } finally {
+                _isCommittingPlan.value = false
             }
         }
     }
@@ -381,14 +432,12 @@ class StudyViewModel(application: Application) : AndroidViewModel(application) {
         pomodoroJob?.cancel()
         val task = _activePomodoroTask.value
         val minutesStudied = (_pomodoroTotalSeconds.value - _pomodoroRemainingSeconds.value) / 60
+        _pomodoroRemainingSeconds.value = _pomodoroTotalSeconds.value
+        _activePomodoroTask.value = null
         if (minutesStudied > 0) {
             viewModelScope.launch {
                 val subject = task?.subjectId ?: "general"
                 repository.recordStudySession(task?.id, subject, minutesStudied)
-                if (task != null) {
-                    val updated = task.copy(actualMinutesSpent = task.actualMinutesSpent + minutesStudied)
-                    repository.updateTask(updated)
-                }
             }
         }
     }
