@@ -1882,10 +1882,6 @@ class SmartStudyLogicTest {
             }
         }
 
-        override suspend fun deleteLogsForTask(taskId: Long) {
-            logsList.removeAll { it.taskId == taskId }
-        }
-
         override suspend fun getProfile(): UserProfileEntity? = currentProfile
 
         override suspend fun saveProfile(profile: UserProfileEntity) {
@@ -1899,6 +1895,10 @@ class SmartStudyLogicTest {
 
         override suspend fun updateBacklog(backlog: BacklogEntity) {
             backlogsMap[backlog.id] = backlog
+        }
+
+        override suspend fun deleteBacklog(backlog: BacklogEntity) {
+            backlogsMap.remove(backlog.id)
         }
     }
 

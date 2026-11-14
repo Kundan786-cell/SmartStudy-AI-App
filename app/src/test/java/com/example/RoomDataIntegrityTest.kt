@@ -2,6 +2,7 @@ package com.example
 
 import android.app.Application
 import android.content.Context
+import android.database.sqlite.SQLiteConstraintException
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -23,6 +24,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.room.withTransaction
 import com.example.data.db.AppDatabase
 import com.example.data.model.BacklogEntity
+import com.example.data.model.ChatMessageEntity
 import com.example.data.model.StudyLogEntity
 import com.example.data.model.SubjectEntity
 import com.example.data.model.TaskEntity
@@ -2156,6 +2158,422 @@ class RoomDataIntegrityTest {
         assertTrue(database.studyLogDao().getLogsForTask(taskId).isEmpty())
         assertEquals(1, database.userProfileDao().getProfile()!!.streakCurrent)
         assertEquals(day0.toString(), database.userProfileDao().getProfile()!!.lastActiveDate)
+    }
+
+    @Test
+    fun roomV1SchemaBaselineAndPopulatedDatabaseSurviveReopenWithoutDestructiveFallback() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+
+        // 1. Verify exported Room v1 schema JSON exists in test resources and covers all 7 entities
+        val schemaStream = requireNotNull(
+            javaClass.classLoader?.getResourceAsStream("com.example.data.db.AppDatabase/1.json")
+        ) {
+            "Expected exported Room schema com.example.data.db.AppDatabase/1.json in test resources"
+        }
+        val schemaJson = schemaStream.bufferedReader().use { it.readText() }
+        val rootJson = org.json.JSONObject(schemaJson)
+        val dbJson = rootJson.getJSONObject("database")
+        assertEquals(1, dbJson.getInt("version"))
+        val entitiesJson = dbJson.getJSONArray("entities")
+        val exportedTables = (0 until entitiesJson.length())
+            .map { idx -> entitiesJson.getJSONObject(idx).getString("tableName") }
+            .toSet()
+        assertEquals(
+            setOf(
+                "user_profile",
+                "subjects",
+                "chapters",
+                "tasks",
+                "backlogs",
+                "study_logs",
+                "chat_messages"
+            ),
+            exportedTables
+        )
+
+        // 2. Verify populated v1 file-backed database preserves all 7 entity tables across close/reopen
+        val dbFile = File(context.cacheDir, "smartstudy_v1_baseline_${System.nanoTime()}.db")
+        val today = LocalDate.of(2026, 3, 15)
+        try {
+            val db1 = Room.databaseBuilder(context, AppDatabase::class.java, dbFile.absolutePath)
+                .allowMainThreadQueries()
+                .build()
+            val repo1 = StudyRepository(db1)
+
+            val expectedProfile = UserProfileEntity(
+                id = 1L,
+                displayName = "Aarav Sharma",
+                grade = "12",
+                stream = "PCM",
+                targetExams = "JEE_MAIN,JEE_ADV",
+                targetYear = 2026,
+                schoolOrCoaching = "Resonance",
+                dailyTargetHours = 8.0f,
+                productiveTimeSlots = "EARLY_MORNING,EVENING",
+                breakPreferenceMinutes = 15,
+                streakCurrent = 4,
+                streakLongest = 7,
+                lastActiveDate = today.toString(),
+                onboardingCompleted = true
+            )
+            val expectedSubjects = listOf(
+                SubjectEntity("physics", "Physics", "#3B82F6", "atom", 1, 1, 5)
+            )
+            val expectedChapters = listOf(
+                com.example.data.model.ChapterEntity(
+                    id = "phy_11_kinematics",
+                    subjectId = "physics",
+                    name = "Kinematics",
+                    classLevel = "11",
+                    weightageInTargetExam = "HIGH",
+                    status = "MASTERED",
+                    confidenceLevel = 5,
+                    keyFormulaSummary = "v = u + at"
+                )
+            )
+            val expectedBacklog = BacklogEntity(
+                id = "bl_v1_baseline",
+                subjectId = "physics",
+                chapterName = "Rotational Motion",
+                topicTitle = "Torque & Angular Momentum",
+                urgency = "CRITICAL",
+                difficulty = "HARD",
+                estimatedHoursToClear = 3.0f,
+                recoveredHours = 1.0f,
+                status = "PARTIALLY_RECOVERED",
+                scheduledRecoveryDate = today.plusDays(1).toString(),
+                createdReason = "MANUAL_ENTRY",
+                createdAt = 1_700_000_000_000L
+            )
+            db1.userProfileDao().insertOrUpdate(expectedProfile)
+            db1.subjectDao().insertAll(expectedSubjects)
+            db1.chapterDao().insertAll(expectedChapters)
+            db1.backlogDao().insertBacklog(expectedBacklog)
+
+            val taskId = repo1.addTask(
+                TaskEntity(
+                    subjectId = "physics",
+                    chapterId = "phy_11_kinematics",
+                    title = "Completed Mock Review",
+                    description = "Full kinematics revision",
+                    taskType = "REVISION",
+                    priority = "HIGH",
+                    status = "COMPLETED",
+                    scheduledDate = today.toString(),
+                    scheduledStartTime = "07:00",
+                    estimatedMinutes = 60,
+                    actualMinutesSpent = 60,
+                    isBacklog = true,
+                    backlogReferenceId = expectedBacklog.id,
+                    createdAt = 1_700_000_100_000L,
+                    completedAt = 1_700_000_200_000L
+                )
+            )
+            db1.studyLogDao().insertLog(
+                StudyLogEntity(
+                    taskId = taskId,
+                    subjectId = "physics",
+                    sessionMinutes = 60,
+                    sessionDate = today.toString(),
+                    timestamp = 1_700_000_200_000L
+                )
+            )
+            db1.studyLogDao().insertLog(
+                StudyLogEntity(
+                    taskId = null,
+                    subjectId = "physics",
+                    sessionMinutes = 30,
+                    sessionDate = today.minusDays(1).toString(),
+                    timestamp = 1_699_900_000_000L
+                )
+            )
+            db1.chatDao().insertMessage(
+                com.example.data.model.ChatMessageEntity(
+                    role = "user",
+                    content = "Explain parallel axis theorem",
+                    timestamp = 1_700_000_300_000L
+                )
+            )
+            db1.close()
+
+            // Reopen existing v1 DB and confirm initialization does not overwrite & all records remain intact
+            val db2 = Room.databaseBuilder(context, AppDatabase::class.java, dbFile.absolutePath)
+                .allowMainThreadQueries()
+                .build()
+            try {
+                assertEquals(1, db2.openHelper.readableDatabase.version)
+                val repo2 = StudyRepository(db2)
+                repo2.initializeDatabaseIfEmpty()
+
+                assertEquals(expectedProfile, db2.userProfileDao().getProfile())
+                assertEquals(expectedSubjects, db2.subjectDao().getAllSubjectsSync())
+                assertEquals(expectedChapters, db2.chapterDao().getAllChaptersSync())
+                assertEquals(expectedBacklog, db2.backlogDao().getBacklogById(expectedBacklog.id))
+
+                val reopenedTask = db2.taskDao().getTaskById(taskId)
+                assertNotNull(reopenedTask)
+                assertEquals("COMPLETED", reopenedTask!!.status)
+                assertEquals(1_700_000_200_000L, reopenedTask.completedAt)
+                assertEquals(60, reopenedTask.actualMinutesSpent)
+
+                val reopenedLogs = db2.studyLogDao().getAllLogsSync()
+                assertEquals(2, reopenedLogs.size)
+                assertEquals(90, reopenedLogs.sumOf { it.sessionMinutes })
+                assertTrue(reopenedLogs.any { it.taskId == taskId && it.sessionMinutes == 60 })
+                assertTrue(reopenedLogs.any { it.taskId == null && it.sessionMinutes == 30 })
+
+                val reopenedChats = db2.chatDao().getAllMessages().first()
+                assertEquals(1, reopenedChats.size)
+                assertEquals("Explain parallel axis theorem", reopenedChats.single().content)
+            } finally {
+                db2.close()
+            }
+        } finally {
+            dbFile.delete()
+            File("${dbFile.absolutePath}-wal").delete()
+            File("${dbFile.absolutePath}-shm").delete()
+        }
+    }
+
+    @Test
+    fun roomTaskInsertCollisionAbortsAndDoesNotOverwriteExistingTask() = runBlocking {
+        val originalId = repository.addTask(
+            TaskEntity(
+                subjectId = "physics",
+                title = "Rotational Motion PYQs",
+                description = "Keep original task intact",
+                status = "COMPLETED",
+                scheduledDate = "2026-03-10",
+                scheduledStartTime = "08:00",
+                estimatedMinutes = 60,
+                actualMinutesSpent = 50,
+                completedAt = 9_999L
+            )
+        )
+        assertTrue(originalId > 0L)
+
+        // Single insertTask collision must abort and preserve original row
+        val singleCollision = runCatching {
+            database.taskDao().insertTask(
+                TaskEntity(
+                    id = originalId,
+                    subjectId = "chemistry",
+                    title = "Overwritten Task",
+                    status = "PENDING",
+                    scheduledDate = "2026-03-11",
+                    estimatedMinutes = 15,
+                    actualMinutesSpent = 0
+                )
+            )
+        }
+        assertTrue(singleCollision.exceptionOrNull() is SQLiteConstraintException)
+
+        // Bulk insertTasks collision must also abort without overwriting original row
+        val bulkCollision = runCatching {
+            database.taskDao().insertTasks(
+                listOf(
+                    TaskEntity(
+                        id = originalId,
+                        subjectId = "mathematics",
+                        title = "Bulk Overwrite",
+                        status = "PENDING",
+                        scheduledDate = "2026-03-12",
+                        estimatedMinutes = 30
+                    )
+                )
+            )
+        }
+        assertTrue(bulkCollision.exceptionOrNull() is SQLiteConstraintException)
+
+        val preserved = database.taskDao().getTaskById(originalId)!!
+        assertEquals("Rotational Motion PYQs", preserved.title)
+        assertEquals("COMPLETED", preserved.status)
+        assertEquals(50, preserved.actualMinutesSpent)
+        assertEquals(9_999L, preserved.completedAt)
+
+        // Legitimate edit via updateTask continues to work normally
+        repository.updateTask(preserved.copy(title = "Updated Rotational PYQs"))
+        val edited = database.taskDao().getTaskById(originalId)!!
+        assertEquals("Updated Rotational PYQs", edited.title)
+        assertEquals("COMPLETED", edited.status)
+        assertEquals(9_999L, edited.completedAt)
+    }
+
+    @Test
+    fun roomStudyLogInsertCollisionAbortsAndPreservesHistoricalLog() = runBlocking {
+        database.studyLogDao().insertLog(
+            StudyLogEntity(
+                taskId = null,
+                subjectId = "physics",
+                sessionMinutes = 45,
+                sessionDate = "2026-03-09",
+                timestamp = 5_000L
+            )
+        )
+        val existingLog = database.studyLogDao().getAllLogsSync().single()
+        assertTrue(existingLog.id > 0L)
+
+        // Colliding StudyLogEntity primary key must abort and never overwrite historical session
+        val logCollision = runCatching {
+            database.studyLogDao().insertLog(
+                StudyLogEntity(
+                    id = existingLog.id,
+                    taskId = 999L,
+                    subjectId = "chemistry",
+                    sessionMinutes = 5,
+                    sessionDate = "2026-03-10",
+                    timestamp = 6_000L
+                )
+            )
+        }
+        assertTrue(logCollision.exceptionOrNull() is SQLiteConstraintException)
+
+        val logsAfter = database.studyLogDao().getAllLogsSync()
+        assertEquals(1, logsAfter.size)
+        val preserved = logsAfter.single()
+        assertEquals(existingLog.id, preserved.id)
+        assertNull(preserved.taskId)
+        assertEquals("physics", preserved.subjectId)
+        assertEquals(45, preserved.sessionMinutes)
+        assertEquals("2026-03-09", preserved.sessionDate)
+        assertEquals(5_000L, preserved.timestamp)
+
+        // Backlog & Chat single-row creation collisions also abort, while UserProfile upsert still works
+        database.backlogDao().insertBacklog(
+            BacklogEntity(
+                id = "bl_abort_check",
+                subjectId = "physics",
+                chapterName = "Optics",
+                topicTitle = "Wave Optics"
+            )
+        )
+        val backlogCollision = runCatching {
+            database.backlogDao().insertBacklog(
+                BacklogEntity(
+                    id = "bl_abort_check",
+                    subjectId = "chemistry",
+                    chapterName = "Overwritten",
+                    topicTitle = "Overwritten"
+                )
+            )
+        }
+        assertTrue(backlogCollision.exceptionOrNull() is SQLiteConstraintException)
+        assertEquals("Optics", database.backlogDao().getBacklogById("bl_abort_check")!!.chapterName)
+
+        database.chatDao().insertMessage(
+            ChatMessageEntity(role = "user", content = "Original question", timestamp = 1_000L)
+        )
+        val existingChat = database.chatDao().getAllMessages().first().single()
+        val chatCollision = runCatching {
+            database.chatDao().insertMessage(
+                ChatMessageEntity(
+                    id = existingChat.id,
+                    role = "model",
+                    content = "Overwritten reply",
+                    timestamp = 2_000L
+                )
+            )
+        }
+        assertTrue(chatCollision.exceptionOrNull() is SQLiteConstraintException)
+        assertEquals("Original question", database.chatDao().getAllMessages().first().single().content)
+
+        // Intentional profile upsert continues to update singleton profile cleanly
+        database.userProfileDao().insertOrUpdate(UserProfileEntity(id = 1L, displayName = "First Name"))
+        database.userProfileDao().insertOrUpdate(UserProfileEntity(id = 1L, displayName = "Updated Name"))
+        assertEquals("Updated Name", database.userProfileDao().getProfile()!!.displayName)
+    }
+
+    @Test
+    fun roomBacklogDeletionRejectsLinkedTasksAndProgressWhileAllowingEmptyUnlinkedDelete() = runBlocking {
+        val backlogWithTask = BacklogEntity(
+            id = "bl_linked_guard",
+            subjectId = "physics",
+            chapterName = "Electrostatics",
+            topicTitle = "Gauss Law",
+            estimatedHoursToClear = 2.0f,
+            recoveredHours = 0f,
+            status = "SCHEDULED",
+            scheduledRecoveryDate = "2026-03-11"
+        )
+        val backlogWithProgress = BacklogEntity(
+            id = "bl_progress_guard",
+            subjectId = "chemistry",
+            chapterName = "Thermodynamics",
+            topicTitle = "Entropy",
+            estimatedHoursToClear = 3.0f,
+            recoveredHours = 1.0f,
+            status = "PARTIALLY_RECOVERED"
+        )
+        val clearedBacklog = BacklogEntity(
+            id = "bl_cleared_guard",
+            subjectId = "mathematics",
+            chapterName = "Matrices",
+            topicTitle = "Determinants",
+            estimatedHoursToClear = 2.0f,
+            recoveredHours = 2.0f,
+            status = "CLEARED"
+        )
+        val unlinkedEmptyBacklog = BacklogEntity(
+            id = "bl_empty_deletable",
+            subjectId = "biology",
+            chapterName = "Genetics",
+            topicTitle = "Linkage",
+            estimatedHoursToClear = 1.0f,
+            recoveredHours = 0f,
+            status = "UNRESOLVED"
+        )
+        database.backlogDao().insertAll(
+            listOf(backlogWithTask, backlogWithProgress, clearedBacklog, unlinkedEmptyBacklog)
+        )
+
+        val linkedTaskId = repository.addTask(
+            TaskEntity(
+                subjectId = "physics",
+                title = "Backlog Recovery: Gauss Law",
+                status = "PENDING",
+                scheduledDate = "2026-03-11",
+                scheduledStartTime = "06:00",
+                estimatedMinutes = 60,
+                isBacklog = true,
+                backlogReferenceId = backlogWithTask.id
+            )
+        )
+        database.studyLogDao().insertLog(
+            StudyLogEntity(
+                taskId = linkedTaskId,
+                subjectId = "physics",
+                sessionMinutes = 25,
+                sessionDate = "2026-03-10",
+                timestamp = 7_000L
+            )
+        )
+
+        // 1. Deleting a backlog that still has linked tasks must be rejected with zero data loss
+        val linkedDeleteAttempt = runCatching { repository.deleteBacklog(backlogWithTask) }
+        assertTrue(linkedDeleteAttempt.exceptionOrNull() is IllegalStateException)
+        assertNotNull(database.backlogDao().getBacklogById(backlogWithTask.id))
+        val preservedTask = database.taskDao().getTaskById(linkedTaskId)
+        assertNotNull(preservedTask)
+        assertEquals(backlogWithTask.id, preservedTask!!.backlogReferenceId)
+        assertEquals(1, database.studyLogDao().getLogsForTask(linkedTaskId).size)
+
+        // 2. Deleting a backlog with recoveredHours or CLEARED status must be rejected to preserve progress
+        val progressDeleteAttempt = runCatching { repository.deleteBacklog(backlogWithProgress) }
+        assertTrue(progressDeleteAttempt.exceptionOrNull() is IllegalStateException)
+        assertEquals(1.0f, database.backlogDao().getBacklogById(backlogWithProgress.id)!!.recoveredHours, 0.001f)
+
+        val clearedDeleteAttempt = runCatching { repository.deleteBacklog(clearedBacklog) }
+        assertTrue(clearedDeleteAttempt.exceptionOrNull() is IllegalStateException)
+        assertEquals("CLEARED", database.backlogDao().getBacklogById(clearedBacklog.id)!!.status)
+
+        // 3. Deleting an unlinked zero-progress backlog succeeds transactionally without harming other rows
+        repository.deleteBacklog(unlinkedEmptyBacklog)
+        assertNull(database.backlogDao().getBacklogById(unlinkedEmptyBacklog.id))
+        assertNotNull(database.backlogDao().getBacklogById(backlogWithTask.id))
+        assertNotNull(database.backlogDao().getBacklogById(backlogWithProgress.id))
+        assertNotNull(database.backlogDao().getBacklogById(clearedBacklog.id))
+        assertNotNull(database.taskDao().getTaskById(linkedTaskId))
+        assertEquals(1, database.studyLogDao().getLogsForTask(linkedTaskId).size)
     }
 }
 

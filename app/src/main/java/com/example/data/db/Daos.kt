@@ -63,10 +63,10 @@ interface TaskDao {
     @Query("SELECT * FROM tasks ORDER BY scheduledDate DESC, scheduledStartTime ASC, id DESC")
     fun getAllTasks(): Flow<List<TaskEntity>>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertTask(task: TaskEntity): Long
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertTasks(tasks: List<TaskEntity>): List<Long>
 
     @Update
@@ -99,7 +99,7 @@ interface BacklogDao {
     @Query("SELECT * FROM backlogs WHERE id = :id LIMIT 1")
     suspend fun getBacklogById(id: String): BacklogEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertBacklog(backlog: BacklogEntity)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -129,7 +129,7 @@ interface StudyLogDao {
     @Query("SELECT * FROM study_logs WHERE taskId IN (:taskIds)")
     suspend fun getLogsForTaskIds(taskIds: List<Long>): List<StudyLogEntity>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertLog(log: StudyLogEntity)
 
     @Query("UPDATE study_logs SET taskId = NULL WHERE taskId = :taskId")
@@ -137,9 +137,6 @@ interface StudyLogDao {
 
     @Query("DELETE FROM study_logs WHERE id = :logId")
     suspend fun deleteLogById(logId: Long)
-
-    @Query("DELETE FROM study_logs WHERE taskId = :taskId")
-    suspend fun deleteLogsForTask(taskId: Long)
 }
 
 @Dao
@@ -147,7 +144,7 @@ interface ChatDao {
     @Query("SELECT * FROM chat_messages ORDER BY timestamp ASC")
     fun getAllMessages(): Flow<List<ChatMessageEntity>>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertMessage(message: ChatMessageEntity)
 
     @Query("DELETE FROM chat_messages")

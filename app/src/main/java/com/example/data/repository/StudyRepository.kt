@@ -169,9 +169,6 @@ class StudyRepository(private val database: AppDatabase) {
             override suspend fun deleteLogById(logId: Long) =
                 studyLogDao.deleteLogById(logId)
 
-            override suspend fun deleteLogsForTask(taskId: Long) =
-                studyLogDao.deleteLogsForTask(taskId)
-
             override suspend fun getProfile(): UserProfileEntity? =
                 userProfileDao.getProfile()
 
@@ -186,6 +183,9 @@ class StudyRepository(private val database: AppDatabase) {
 
             override suspend fun updateBacklog(backlog: BacklogEntity) =
                 backlogDao.updateBacklog(backlog)
+
+            override suspend fun deleteBacklog(backlog: BacklogEntity) =
+                backlogDao.deleteBacklog(backlog)
         }
     }
 
@@ -213,7 +213,7 @@ class StudyRepository(private val database: AppDatabase) {
     }
 
     suspend fun deleteBacklog(backlog: BacklogEntity) = withContext(Dispatchers.IO) {
-        backlogDao.deleteBacklog(backlog)
+        BacklogRecoveryManager.deleteBacklogSafely(taskSyncStore, backlog)
     }
 
     suspend fun recordStudySession(

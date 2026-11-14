@@ -97,12 +97,12 @@ interface StudyTaskSyncStore {
     suspend fun insertLog(log: StudyLogEntity)
     suspend fun detachLogsFromTask(taskId: Long)
     suspend fun deleteLogById(logId: Long)
-    suspend fun deleteLogsForTask(taskId: Long)
     suspend fun getProfile(): UserProfileEntity?
     suspend fun saveProfile(profile: UserProfileEntity)
     suspend fun getBacklogById(backlogId: String): BacklogEntity?
     suspend fun getTasksForBacklog(backlogId: String): List<TaskEntity>
     suspend fun updateBacklog(backlog: BacklogEntity)
+    suspend fun deleteBacklog(backlog: BacklogEntity)
 }
 
 object BacklogRecoveryManager {
@@ -1186,6 +1186,36 @@ object BacklogRecoveryManager {
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * Atomically deletes [backlog] ONLY when no tasks reference it and no recovery progress exists.
+     * Rejects deletion with [IllegalStateException] if any linked tasks (active, completed, or missed)
+     * or recovered hours / cleared progress exist, preserving linked tasks and progress without
+     * leaving dangling `backlogReferenceId` values.
+     */
+    suspend fun deleteBacklogSafely(
+        store: StudyTaskSyncStore,
+        backlog: BacklogEntity
+    ) {
+        store.withTransaction {
+            val currentBacklog = store.getBacklogById(backlog.id) ?: return@withTransaction
+            val linkedTasks = store.getTasksForBacklog(currentBacklog.id)
+            if (linkedTasks.isNotEmpty()) {
+                throw IllegalStateException(
+                    "Cannot delete backlog '${currentBacklog.id}' while ${linkedTasks.size} linked task(s) still reference it."
+                )
+            }
+            if (currentBacklog.recoveredHours > 0.001f ||
+                currentBacklog.status == "PARTIALLY_RECOVERED" ||
+                currentBacklog.status == "CLEARED"
+            ) {
+                throw IllegalStateException(
+                    "Cannot delete backlog '${currentBacklog.id}' with existing recovery progress."
+                )
+            }
+            store.deleteBacklog(currentBacklog)
         }
     }
 
