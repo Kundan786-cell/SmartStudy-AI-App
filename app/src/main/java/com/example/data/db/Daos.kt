@@ -21,6 +21,9 @@ interface SubjectDao {
     @Query("SELECT * FROM subjects")
     fun getAllSubjects(): Flow<List<SubjectEntity>>
 
+    @Query("SELECT * FROM subjects")
+    suspend fun getAllSubjectsSync(): List<SubjectEntity>
+
     @Query("SELECT * FROM subjects WHERE id = :id LIMIT 1")
     suspend fun getSubjectById(id: String): SubjectEntity?
 
@@ -36,8 +39,14 @@ interface ChapterDao {
     @Query("SELECT * FROM chapters WHERE subjectId = :subjectId")
     fun getChaptersForSubject(subjectId: String): Flow<List<ChapterEntity>>
 
+    @Query("SELECT * FROM chapters WHERE subjectId = :subjectId")
+    suspend fun getChaptersForSubjectSync(subjectId: String): List<ChapterEntity>
+
     @Query("SELECT * FROM chapters")
     fun getAllChapters(): Flow<List<ChapterEntity>>
+
+    @Query("SELECT * FROM chapters")
+    suspend fun getAllChaptersSync(): List<ChapterEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(chapters: List<ChapterEntity>)
@@ -116,6 +125,9 @@ interface StudyLogDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertLog(log: StudyLogEntity)
+
+    @Query("UPDATE study_logs SET taskId = NULL WHERE taskId = :taskId")
+    suspend fun detachLogsFromTask(taskId: Long)
 
     @Query("DELETE FROM study_logs WHERE taskId = :taskId")
     suspend fun deleteLogsForTask(taskId: Long)

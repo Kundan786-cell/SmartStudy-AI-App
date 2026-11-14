@@ -28,12 +28,23 @@ class StudyRepository(private val database: AppDatabase) {
     private val chatDao = database.chatDao()
 
     suspend fun initializeDatabaseIfEmpty() = withContext(Dispatchers.IO) {
-        val existingProfile = userProfileDao.getProfile()
-        if (existingProfile == null) {
+        initializeDatabaseIfEmptyInternal(onBeforeCompleteSeed = null)
+    }
+
+    internal suspend fun initializeDatabaseIfEmptyInternal(
+        onBeforeCompleteSeed: (suspend () -> Unit)? = null
+    ) {
+        database.withTransaction {
+            val existingProfile = userProfileDao.getProfile()
+            if (existingProfile != null) {
+                return@withTransaction
+            }
+
             val initialProfile = SyllabusData.getInitialProfile()
             userProfileDao.insertOrUpdate(initialProfile)
-            subjectDao.insertAll(SyllabusData.getDefaultSubjects())
-            chapterDao.insertAll(SyllabusData.getDefaultChapters())
+            val defaultChapters = SyllabusData.getDefaultChapters()
+            subjectDao.insertAll(SyllabusData.getDefaultSubjects(defaultChapters))
+            chapterDao.insertAll(defaultChapters)
             val initialTasks = SyllabusData.getInitialTasks()
             val insertedIds = taskDao.insertTasks(initialTasks)
             initialTasks.zip(insertedIds).forEach { (task, taskId) ->
@@ -53,6 +64,8 @@ class StudyRepository(private val database: AppDatabase) {
             }
             backlogDao.insertAll(SyllabusData.getInitialBacklogs())
 
+            onBeforeCompleteSeed?.invoke()
+
             // Add welcome AI tutor message
             chatDao.insertMessage(
                 ChatMessageEntity(
@@ -60,6 +73,20 @@ class StudyRepository(private val database: AppDatabase) {
                     content = "Namaste Aspirant! I am your SmartStudy AI Mentor. Whether you need doubt-clearing in Rotational Dynamics, high-yield organic reaction mechanisms, calculus derivations, or an emergency backlog recovery schedule, ask me anytime!"
                 )
             )
+        }
+    }
+
+    suspend fun reconcileSubjectCounts() = withContext(Dispatchers.IO) {
+        database.withTransaction {
+            val subjects = subjectDao.getAllSubjectsSync()
+            if (subjects.isEmpty()) return@withTransaction
+            val chapters = chapterDao.getAllChaptersSync()
+            val reconciled = SyllabusData.reconcileSubjectsWithChapters(subjects, chapters)
+            reconciled.zip(subjects).forEach { (next, previous) ->
+                if (next != previous) {
+                    subjectDao.updateSubject(next)
+                }
+            }
         }
     }
 
@@ -88,7 +115,17 @@ class StudyRepository(private val database: AppDatabase) {
     fun getAllChapters(): Flow<List<ChapterEntity>> = chapterDao.getAllChapters()
 
     suspend fun updateChapterStatus(chapter: ChapterEntity) = withContext(Dispatchers.IO) {
-        chapterDao.updateChapter(chapter)
+        database.withTransaction {
+            chapterDao.updateChapter(chapter)
+            val subject = subjectDao.getSubjectById(chapter.subjectId)
+            if (subject != null) {
+                val subjectChapters = chapterDao.getChaptersForSubjectSync(chapter.subjectId)
+                val reconciled = SyllabusData.reconcileSubjectWithChapters(subject, subjectChapters)
+                if (reconciled != subject) {
+                    subjectDao.updateSubject(reconciled)
+                }
+            }
+        }
     }
 
     fun getTasksForDate(date: String): Flow<List<TaskEntity>> = taskDao.getTasksForDate(date)
@@ -114,6 +151,9 @@ class StudyRepository(private val database: AppDatabase) {
             override suspend fun updateTask(task: TaskEntity) =
                 taskDao.updateTask(task)
 
+            override suspend fun deleteTask(task: TaskEntity) =
+                taskDao.deleteTask(task)
+
             override suspend fun getLogsForTask(taskId: Long): List<StudyLogEntity> =
                 studyLogDao.getLogsForTask(taskId)
 
@@ -122,6 +162,9 @@ class StudyRepository(private val database: AppDatabase) {
 
             override suspend fun insertLog(log: StudyLogEntity) =
                 studyLogDao.insertLog(log)
+
+            override suspend fun detachLogsFromTask(taskId: Long) =
+                studyLogDao.detachLogsFromTask(taskId)
 
             override suspend fun deleteLogsForTask(taskId: Long) =
                 studyLogDao.deleteLogsForTask(taskId)
@@ -151,7 +194,7 @@ class StudyRepository(private val database: AppDatabase) {
     }
 
     suspend fun deleteTask(task: TaskEntity) = withContext(Dispatchers.IO) {
-        taskDao.deleteTask(task)
+        BacklogRecoveryManager.deleteTaskSafely(taskSyncStore, task)
     }
 
     fun getAllBacklogs(): Flow<List<BacklogEntity>> = backlogDao.getAllBacklogs()
@@ -286,8 +329,7 @@ class StudyRepository(private val database: AppDatabase) {
     ): BacklogRecoveryPlanResult = withContext(Dispatchers.IO) {
         val profile = userProfileDao.getProfile()
         val slotsCsv = profile?.productiveTimeSlots ?: BacklogRecoveryManager.DEFAULT_PRODUCTIVE_SLOTS
-        val earliestPlanDate = today.plusDays(1).toString()
-        val existingTasks = taskDao.getTasksFromDateSync(earliestPlanDate)
+        val existingTasks = taskDao.getTasksFromDateSync(today.toString())
 
         BacklogRecoveryManager.generateRecoveryPlan(
             backlogs = backlogs,

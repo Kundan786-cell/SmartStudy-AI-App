@@ -1831,6 +1831,10 @@ class SmartStudyLogicTest {
             tasksMap[task.id] = task
         }
 
+        override suspend fun deleteTask(task: TaskEntity) {
+            tasksMap.remove(task.id)
+        }
+
         override suspend fun getLogsForTask(taskId: Long): List<StudyLogEntity> =
             logsList.filter { it.taskId == taskId }
 
@@ -1839,6 +1843,14 @@ class SmartStudyLogicTest {
         override suspend fun insertLog(log: StudyLogEntity) {
             val id = if (log.id == 0L) nextLogId++ else log.id
             logsList.add(log.copy(id = id))
+        }
+
+        override suspend fun detachLogsFromTask(taskId: Long) {
+            for (i in logsList.indices) {
+                if (logsList[i].taskId == taskId) {
+                    logsList[i] = logsList[i].copy(taskId = null)
+                }
+            }
         }
 
         override suspend fun deleteLogsForTask(taskId: Long) {
@@ -2033,5 +2045,206 @@ class SmartStudyLogicTest {
         assertEquals(listOf(25, 25), store.logsList.map { it.sessionMinutes })
         assertEquals(0.5f, unchangedBacklog.recoveredHours, 0.001f)
         assertEquals("PARTIALLY_RECOVERED", unchangedBacklog.status)
+    }
+
+    @Test
+    fun testDashboardCrossDayStudyMinutesDoNotDoubleCountPriorDayLogs() {
+        val yesterday = "2026-03-09"
+        val today = "2026-03-10"
+
+        val taskCompletedTodayWithYesterdayPomodoro = TaskEntity(
+            id = 401L,
+            subjectId = "physics",
+            title = "Cross-Day Rotational Task",
+            status = "COMPLETED",
+            scheduledDate = today,
+            scheduledStartTime = "08:00",
+            estimatedMinutes = 60,
+            actualMinutesSpent = 25
+        )
+        val taskWithYesterdayAndTodayPomodoros = TaskEntity(
+            id = 402L,
+            subjectId = "chemistry",
+            title = "Cross-Day Organic Task",
+            status = "COMPLETED",
+            scheduledDate = today,
+            scheduledStartTime = "10:00",
+            estimatedMinutes = 60,
+            actualMinutesSpent = 55
+        )
+        val legacyTodayCompletedTaskWithoutAnyLog = TaskEntity(
+            id = 403L,
+            subjectId = "mathematics",
+            title = "Legacy Completed Today",
+            status = "COMPLETED",
+            scheduledDate = today,
+            scheduledStartTime = "15:00",
+            estimatedMinutes = 40,
+            actualMinutesSpent = 0
+        )
+
+        val allTasks = listOf(
+            taskCompletedTodayWithYesterdayPomodoro,
+            taskWithYesterdayAndTodayPomodoros,
+            legacyTodayCompletedTaskWithoutAnyLog
+        )
+        val yesterdayLogs = listOf(
+            StudyLogEntity(id = 1L, taskId = 401L, subjectId = "physics", sessionMinutes = 25, sessionDate = yesterday),
+            StudyLogEntity(id = 2L, taskId = 402L, subjectId = "chemistry", sessionMinutes = 25, sessionDate = yesterday)
+        )
+        val todayLogs = listOf(
+            StudyLogEntity(id = 3L, taskId = 402L, subjectId = "chemistry", sessionMinutes = 30, sessionDate = today)
+        )
+        val allLogs = yesterdayLogs + todayLogs
+        val allLoggedTaskIds = allLogs.mapNotNull { it.taskId }.toHashSet()
+
+        // Today's Dashboard: 30m (today's Pomodoro on task 402) + 40m (legacy fallback on unlogged task 403) = 70m.
+        // Task 401's 25m from yesterday MUST NOT be re-counted via fallback today.
+        val dashboardMinutes = StudyStatsCalculator.calculateTotalStudyMinutes(
+            tasks = allTasks,
+            studyLogs = todayLogs,
+            allLoggedTaskIds = allLoggedTaskIds
+        )
+        assertEquals(70, dashboardMinutes)
+
+        // Overall Analytics: 25 + 25 + 30 (logs) + 40 (legacy unlogged task 403) = 120m.
+        val analyticsMinutes = StudyStatsCalculator.calculateTotalStudyMinutes(allTasks, allLogs)
+        assertEquals(120, analyticsMinutes)
+    }
+
+    @Test
+    fun testDefaultSubjectsMatchActualDefaultChaptersPerSubject() {
+        val defaultChapters = SyllabusData.getDefaultChapters()
+        val defaultSubjects = SyllabusData.getDefaultSubjects(defaultChapters)
+
+        val expectedTotals = mapOf(
+            "physics" to (9 to 3),
+            "chemistry" to (6 to 2),
+            "mathematics" to (5 to 2),
+            "biology" to (2 to 1)
+        )
+
+        assertEquals(4, defaultSubjects.size)
+        defaultSubjects.forEach { subject ->
+            val (expectedTotal, expectedMastered) = expectedTotals.getValue(subject.id)
+            assertEquals("Total chapters mismatch for ${subject.id}", expectedTotal, subject.totalChapters)
+            assertEquals("Mastered chapters mismatch for ${subject.id}", expectedMastered, subject.completedChapters)
+        }
+    }
+
+    @Test
+    fun testSameDayPendingAndInProgressBacklogTasksPreventDuplicateReplanning() {
+        val today = LocalDate.of(2026, 3, 10)
+        val backlog = BacklogEntity(
+            id = "bl_same_day",
+            subjectId = "physics",
+            chapterName = "Optics",
+            topicTitle = "Interference & Diffraction",
+            urgency = "HIGH",
+            difficulty = "MODERATE",
+            estimatedHoursToClear = 2.0f, // 120m
+            recoveredHours = 0f,
+            status = "SCHEDULED"
+        )
+        val todayPending = TaskEntity(
+            id = 501L,
+            subjectId = "physics",
+            title = "Backlog Recovery: Today Pending",
+            status = "PENDING",
+            scheduledDate = today.toString(),
+            scheduledStartTime = "06:00",
+            estimatedMinutes = 60,
+            isBacklog = true,
+            backlogReferenceId = backlog.id
+        )
+        val todayInProgress = TaskEntity(
+            id = 502L,
+            subjectId = "physics",
+            title = "Backlog Recovery: Today In Progress",
+            status = "IN_PROGRESS",
+            scheduledDate = today.toString(),
+            scheduledStartTime = "18:00",
+            estimatedMinutes = 30,
+            isBacklog = true,
+            backlogReferenceId = backlog.id
+        )
+
+        val plan = BacklogRecoveryManager.generateRecoveryPlan(
+            backlogs = listOf(backlog),
+            dailyBufferHours = 2.0f,
+            productiveTimeSlotsCsv = "EARLY_MORNING",
+            existingTasks = listOf(todayPending, todayInProgress),
+            startDate = today
+        )
+
+        // 120m total - (60m pending today + 30m in_progress today) = only 30m remaining to schedule tomorrow
+        assertEquals(30, plan.totalPlannedMinutes)
+        assertEquals(1, plan.scheduledItems.size)
+        assertEquals("2026-03-11", plan.scheduledItems[0].dateString)
+    }
+
+    @Test
+    fun testSafeTaskDeletionPreservesHistoricalStudyLogsAndReconcilesBacklogStatus() = runBlocking {
+        val scheduledBacklog = BacklogEntity(
+            id = "bl_delete_sync",
+            subjectId = "mathematics",
+            chapterName = "Vectors",
+            topicTitle = "Skew Lines",
+            estimatedHoursToClear = 2.0f,
+            recoveredHours = 0f,
+            status = "SCHEDULED",
+            scheduledRecoveryDate = "2026-03-11"
+        )
+        val taskDay1 = TaskEntity(
+            id = 601L,
+            subjectId = "mathematics",
+            title = "Recovery Day 1",
+            status = "PENDING",
+            scheduledDate = "2026-03-11",
+            scheduledStartTime = "06:00",
+            estimatedMinutes = 60,
+            isBacklog = true,
+            backlogReferenceId = scheduledBacklog.id
+        )
+        val taskDay2 = TaskEntity(
+            id = 602L,
+            subjectId = "mathematics",
+            title = "Recovery Day 2",
+            status = "IN_PROGRESS",
+            scheduledDate = "2026-03-13",
+            scheduledStartTime = "06:00",
+            estimatedMinutes = 60,
+            isBacklog = true,
+            backlogReferenceId = scheduledBacklog.id
+        )
+        val historicalLog = StudyLogEntity(
+            id = 901L,
+            taskId = 602L,
+            subjectId = "mathematics",
+            sessionMinutes = 25,
+            sessionDate = "2026-03-10"
+        )
+        val store = FakeStudyTaskSyncStore(
+            initialTasks = listOf(taskDay1, taskDay2),
+            initialBacklogs = listOf(scheduledBacklog),
+            initialLogs = listOf(historicalLog)
+        )
+
+        // Delete Day 1 task -> backlog stays SCHEDULED and shifts scheduledRecoveryDate to Day 2
+        BacklogRecoveryManager.deleteTaskSafely(store, taskDay1)
+        val afterFirstDelete = store.backlogsMap.getValue(scheduledBacklog.id)
+        assertEquals("SCHEDULED", afterFirstDelete.status)
+        assertEquals("2026-03-13", afterFirstDelete.scheduledRecoveryDate)
+
+        // Delete Day 2 task -> no active tasks left -> reverts to UNRESOLVED, scheduledRecoveryDate = null,
+        // and historical StudyLogEntity is preserved with taskId = null!
+        BacklogRecoveryManager.deleteTaskSafely(store, taskDay2)
+        val afterSecondDelete = store.backlogsMap.getValue(scheduledBacklog.id)
+        assertEquals("UNRESOLVED", afterSecondDelete.status)
+        assertNull(afterSecondDelete.scheduledRecoveryDate)
+        assertEquals(1, store.logsList.size)
+        assertNull(store.logsList[0].taskId)
+        assertEquals(25, store.logsList[0].sessionMinutes)
+        assertEquals("2026-03-10", store.logsList[0].sessionDate)
     }
 }

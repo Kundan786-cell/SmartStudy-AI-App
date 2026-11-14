@@ -26,44 +26,72 @@ object SyllabusData {
             onboardingCompleted = false
         )
 
-    fun getDefaultSubjects(): List<SubjectEntity> = listOf(
-        SubjectEntity(
-            id = "physics",
-            name = "Physics",
-            colorHex = "#3B82F6",
-            iconName = "atom",
-            totalChapters = 14,
-            completedChapters = 4,
-            priorityScore = 5
-        ),
-        SubjectEntity(
-            id = "chemistry",
-            name = "Chemistry",
-            colorHex = "#06B6D4",
-            iconName = "flask",
-            totalChapters = 16,
-            completedChapters = 6,
-            priorityScore = 4
-        ),
-        SubjectEntity(
-            id = "mathematics",
-            name = "Mathematics",
-            colorHex = "#8B5CF6",
-            iconName = "calculator",
-            totalChapters = 16,
-            completedChapters = 5,
-            priorityScore = 5
-        ),
-        SubjectEntity(
-            id = "biology",
-            name = "Biology",
-            colorHex = "#10B981",
-            iconName = "dna",
-            totalChapters = 10,
-            completedChapters = 3,
-            priorityScore = 3
+    fun getDefaultSubjects(chapters: List<ChapterEntity> = getDefaultChapters()): List<SubjectEntity> {
+        val baseSubjects = listOf(
+            SubjectEntity(
+                id = "physics",
+                name = "Physics",
+                colorHex = "#3B82F6",
+                iconName = "atom",
+                totalChapters = 0,
+                completedChapters = 0,
+                priorityScore = 5
+            ),
+            SubjectEntity(
+                id = "chemistry",
+                name = "Chemistry",
+                colorHex = "#06B6D4",
+                iconName = "flask",
+                totalChapters = 0,
+                completedChapters = 0,
+                priorityScore = 4
+            ),
+            SubjectEntity(
+                id = "mathematics",
+                name = "Mathematics",
+                colorHex = "#8B5CF6",
+                iconName = "calculator",
+                totalChapters = 0,
+                completedChapters = 0,
+                priorityScore = 5
+            ),
+            SubjectEntity(
+                id = "biology",
+                name = "Biology",
+                colorHex = "#10B981",
+                iconName = "dna",
+                totalChapters = 0,
+                completedChapters = 0,
+                priorityScore = 3
+            )
         )
-    )
+        return reconcileSubjectsWithChapters(baseSubjects, chapters)
+    }
+
+    fun reconcileSubjectWithChapters(
+        subject: SubjectEntity,
+        chapters: List<ChapterEntity>
+    ): SubjectEntity {
+        val subjectChapters = chapters.filter { it.subjectId == subject.id }
+        return subject.copy(
+            totalChapters = subjectChapters.size,
+            completedChapters = subjectChapters.count { it.status == "MASTERED" }
+        )
+    }
+
+    fun reconcileSubjectsWithChapters(
+        subjects: List<SubjectEntity>,
+        chapters: List<ChapterEntity>
+    ): List<SubjectEntity> {
+        val chaptersBySubject = chapters.groupBy { it.subjectId }
+        return subjects.map { subject ->
+            val subjectChapters = chaptersBySubject[subject.id].orEmpty()
+            subject.copy(
+                totalChapters = subjectChapters.size,
+                completedChapters = subjectChapters.count { it.status == "MASTERED" }
+            )
+        }
+    }
 
     fun getDefaultChapters(): List<ChapterEntity> = listOf(
         // PHYSICS - Class 11

@@ -115,6 +115,7 @@ class StudyViewModel(application: Application) : AndroidViewModel(application) {
     init {
         viewModelScope.launch {
             repository.initializeDatabaseIfEmpty()
+            repository.reconcileSubjectCounts()
             repository.reconcileStreakForToday()
         }
     }

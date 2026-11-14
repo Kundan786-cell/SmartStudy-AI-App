@@ -41,17 +41,18 @@ object StudyStatsCalculator {
     /**
      * Computes total studied minutes without double-counting:
      * - Sums all recorded [studyLogs] (each task completion or Pomodoro session logs once).
-     * - Falls back to [tasks] only for COMPLETED tasks that have no matching entry in [studyLogs]
-     *   (preserves backward compatibility for legacy or pre-seeded completed tasks).
+     * - Falls back to [tasks] only for COMPLETED tasks that have no matching entry in [allLoggedTaskIds]
+     *   (which defaults to [studyLogs] task IDs, or all historical logged task IDs when viewing a single day)
+     *   so prior-day StudyLog records are never re-counted into today's total via fallback.
      */
     fun calculateTotalStudyMinutes(
         tasks: List<TaskEntity>,
-        studyLogs: List<StudyLogEntity>
+        studyLogs: List<StudyLogEntity>,
+        allLoggedTaskIds: Set<Long> = studyLogs.mapNotNull { it.taskId }.toHashSet()
     ): Int {
         val loggedMinutes = studyLogs.sumOf { it.sessionMinutes.coerceAtLeast(0) }
-        val loggedTaskIds = studyLogs.mapNotNull { it.taskId }.toHashSet()
         val unloggedCompletedMinutes = tasks
-            .filter { it.status == "COMPLETED" && it.id !in loggedTaskIds }
+            .filter { it.status == "COMPLETED" && it.id !in allLoggedTaskIds }
             .sumOf { task ->
                 val minutes = if (task.actualMinutesSpent > 0) task.actualMinutesSpent else task.estimatedMinutes
                 minutes.coerceAtLeast(0)

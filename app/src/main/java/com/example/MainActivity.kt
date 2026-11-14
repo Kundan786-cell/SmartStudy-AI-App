@@ -374,11 +374,15 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
+            val allLoggedTaskIds = remember(studyLogs) {
+                studyLogs.mapNotNull { it.taskId }.toHashSet()
+            }
             when (currentScreen) {
                 ScreenTab.DASHBOARD -> DashboardScreen(
                     profile = profile,
                     tasks = tasksForToday,
                     todayStudyLogs = todayStudyLogs,
+                    allLoggedTaskIds = allLoggedTaskIds,
                     backlogs = backlogs,
                     chapters = chapters,
                     onToggleTask = { viewModel.toggleTask(it) },

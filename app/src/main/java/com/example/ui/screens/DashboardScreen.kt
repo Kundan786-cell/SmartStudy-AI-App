@@ -37,6 +37,7 @@ fun DashboardScreen(
     profile: UserProfileEntity?,
     tasks: List<TaskEntity>,
     todayStudyLogs: List<StudyLogEntity> = emptyList(),
+    allLoggedTaskIds: Set<Long> = todayStudyLogs.mapNotNull { it.taskId }.toHashSet(),
     backlogs: List<BacklogEntity>,
     chapters: List<ChapterEntity>,
     onToggleTask: (TaskEntity) -> Unit,
@@ -47,7 +48,11 @@ fun DashboardScreen(
     onAddTaskClick: () -> Unit
 ) {
     val completedTasks = tasks.count { it.status == "COMPLETED" }
-    val totalMinutesActual = StudyStatsCalculator.calculateTotalStudyMinutes(tasks, todayStudyLogs)
+    val totalMinutesActual = StudyStatsCalculator.calculateTotalStudyMinutes(
+        tasks = tasks,
+        studyLogs = todayStudyLogs,
+        allLoggedTaskIds = allLoggedTaskIds
+    )
     val completedHours = totalMinutesActual / 60f
     val targetHours = profile?.dailyTargetHours ?: 6.5f
     val progressRatio = if (targetHours > 0) (completedHours / targetHours).coerceIn(0f, 1f) else 0f

@@ -83,9 +83,11 @@ interface StudyTaskSyncStore {
     suspend fun <T> withTransaction(block: suspend () -> T): T
     suspend fun getTaskById(taskId: Long): TaskEntity?
     suspend fun updateTask(task: TaskEntity)
+    suspend fun deleteTask(task: TaskEntity)
     suspend fun getLogsForTask(taskId: Long): List<StudyLogEntity>
     suspend fun getAllLogs(): List<StudyLogEntity>
     suspend fun insertLog(log: StudyLogEntity)
+    suspend fun detachLogsFromTask(taskId: Long)
     suspend fun deleteLogsForTask(taskId: Long)
     suspend fun getProfile(): UserProfileEntity?
     suspend fun saveProfile(profile: UserProfileEntity)
@@ -254,11 +256,9 @@ object BacklogRecoveryManager {
         backlog: BacklogEntity,
         existingTasks: List<TaskEntity> = emptyList()
     ): Int {
+        if (backlog.status == "CLEARED") return 0
         val baseRemaining = remainingMinutesForBacklog(backlog)
         if (baseRemaining <= 0) return 0
-        if (backlog.status != "SCHEDULED" && backlog.status != "PARTIALLY_RECOVERED") {
-            return baseRemaining
-        }
         val alreadyScheduledPending = existingTasks
             .filter {
                 it.backlogReferenceId == backlog.id &&
@@ -715,6 +715,66 @@ object BacklogRecoveryManager {
                         if (updatedBacklog != linkedBacklog) {
                             store.updateBacklog(updatedBacklog)
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Atomically deletes [task] while preserving all historical [StudyLogEntity] records
+     * (detaching their `taskId` to `null` so study minutes, charts, and streaks remain intact
+     * without dangling task IDs) and reconciling any linked [BacklogEntity] status and
+     * `scheduledRecoveryDate` from remaining active tasks.
+     */
+    suspend fun deleteTaskSafely(
+        store: StudyTaskSyncStore,
+        task: TaskEntity
+    ) {
+        store.withTransaction {
+            val currentTask = store.getTaskById(task.id) ?: return@withTransaction
+
+            store.detachLogsFromTask(currentTask.id)
+            store.deleteTask(currentTask)
+
+            val backlogId = currentTask.backlogReferenceId
+            if (currentTask.isBacklog && !backlogId.isNullOrBlank()) {
+                val linkedBacklog = store.getBacklogById(backlogId)
+                if (linkedBacklog != null) {
+                    val remainingTasks = store.getTasksForBacklog(backlogId)
+                    val remainingActiveTasks = remainingTasks.filter {
+                        it.status == "PENDING" || it.status == "IN_PROGRESS"
+                    }
+                    val earliestActiveDate = remainingActiveTasks
+                        .mapNotNull { candidate ->
+                            runCatching { LocalDate.parse(candidate.scheduledDate.trim()) }
+                                .getOrNull()
+                                ?.toString()
+                        }
+                        .minOrNull()
+
+                    val isCleared = linkedBacklog.status == "CLEARED" ||
+                        linkedBacklog.estimatedHoursToClear <= 0f ||
+                        linkedBacklog.recoveredHours >= (linkedBacklog.estimatedHoursToClear - 0.001f)
+
+                    val nextStatus = when {
+                        isCleared -> "CLEARED"
+                        linkedBacklog.recoveredHours > 0.001f -> "PARTIALLY_RECOVERED"
+                        remainingActiveTasks.isNotEmpty() -> "SCHEDULED"
+                        else -> "UNRESOLVED"
+                    }
+                    val nextScheduledDate = if (nextStatus == "CLEARED") {
+                        linkedBacklog.scheduledRecoveryDate
+                    } else {
+                        earliestActiveDate
+                    }
+
+                    val updatedBacklog = linkedBacklog.copy(
+                        status = nextStatus,
+                        scheduledRecoveryDate = nextScheduledDate
+                    )
+                    if (updatedBacklog != linkedBacklog) {
+                        store.updateBacklog(updatedBacklog)
                     }
                 }
             }
