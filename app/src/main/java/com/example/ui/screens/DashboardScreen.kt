@@ -26,6 +26,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.model.*
+import com.example.data.repository.BacklogRecoveryManager
 import com.example.data.repository.StudyStatsCalculator
 import com.example.ui.components.MetricStatCard
 import com.example.ui.components.PriorityBadge
@@ -38,6 +39,7 @@ fun DashboardScreen(
     tasks: List<TaskEntity>,
     todayStudyLogs: List<StudyLogEntity> = emptyList(),
     allLoggedTaskIds: Set<Long> = todayStudyLogs.mapNotNull { it.taskId }.toHashSet(),
+    loggedMinutesByTaskId: Map<Long, Int> = emptyMap(),
     backlogs: List<BacklogEntity>,
     chapters: List<ChapterEntity>,
     onToggleTask: (TaskEntity) -> Unit,
@@ -320,8 +322,16 @@ fun DashboardScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            val nextUpLogged = loggedMinutesByTaskId[nextUpTask.id] ?: 0
+                            val nextUpDurationText = "⏱️ ${
+                                BacklogRecoveryManager.formatTaskDurationLabel(
+                                    task = nextUpTask,
+                                    loggedMinutes = nextUpLogged,
+                                    compact = false
+                                )
+                            }"
                             Text(
-                                text = "⏱️ ${nextUpTask.estimatedMinutes} mins allocated",
+                                text = nextUpDurationText,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -475,8 +485,16 @@ fun DashboardScreen(
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+                                val loggedForTask = loggedMinutesByTaskId[task.id] ?: 0
+                                val compactDuration = "⏳ ${
+                                    BacklogRecoveryManager.formatTaskDurationLabel(
+                                        task = task,
+                                        loggedMinutes = loggedForTask,
+                                        compact = true
+                                    )
+                                }"
                                 Text(
-                                    text = "⏳ ${task.estimatedMinutes}m",
+                                    text = compactDuration,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )

@@ -83,7 +83,10 @@ class StudyViewModel internal constructor(
     val backlogs: StateFlow<List<BacklogEntity>> = repository.getAllBacklogs()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    private val _hasLoadedStudyLogs = MutableStateFlow(false)
+
     val studyLogs: StateFlow<List<StudyLogEntity>> = repository.getAllLogs()
+        .onEach { _hasLoadedStudyLogs.value = true }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val chatMessages: StateFlow<List<ChatMessageEntity>> = repository.getChatMessages()
@@ -119,6 +122,9 @@ class StudyViewModel internal constructor(
 
     private val _isPomodoroRunning = MutableStateFlow(false)
     val isPomodoroRunning: StateFlow<Boolean> = _isPomodoroRunning.asStateFlow()
+
+    private val _hasActivePomodoroSession = MutableStateFlow(false)
+    val hasActivePomodoroSession: StateFlow<Boolean> = _hasActivePomodoroSession.asStateFlow()
 
     private var pomodoroJob: Job? = null
 
@@ -404,15 +410,43 @@ class StudyViewModel internal constructor(
     }
 
     // Pomodoro Timer Controls
-    fun startPomodoroForTask(task: TaskEntity?, durationMinutes: Int = 25) {
+    fun startPomodoroForTask(
+        task: TaskEntity?,
+        durationMinutes: Int? = null
+    ) {
+        val cachedLogged = if (task != null) {
+            studyLogs.value
+                .filter { it.taskId == task.id }
+                .sumOf { it.sessionMinutes.coerceAtLeast(0) }
+        } else {
+            0
+        }
+        val initialMinutes = (
+            durationMinutes ?: BacklogRecoveryManager.resolvePomodoroDurationMinutes(task, cachedLogged)
+            ).coerceAtLeast(1)
+
         _activePomodoroTask.value = task
         _activePomodoroSubjectId.value = task?.subjectId?.takeIf { it.isNotBlank() } ?: "general"
-        _pomodoroTotalSeconds.value = durationMinutes * 60
-        _pomodoroRemainingSeconds.value = durationMinutes * 60
+        _pomodoroTotalSeconds.value = initialMinutes * 60
+        _pomodoroRemainingSeconds.value = initialMinutes * 60
         _isPomodoroRunning.value = true
+        _hasActivePomodoroSession.value = true
 
         pomodoroJob?.cancel()
         pomodoroJob = viewModelScope.launch {
+            if (durationMinutes == null && task != null && task.id > 0L && !_hasLoadedStudyLogs.value) {
+                val repoLogged = repository.getLoggedMinutesForTask(task.id)
+                val resolvedMinutes = BacklogRecoveryManager
+                    .resolvePomodoroDurationMinutes(task, repoLogged)
+                    .coerceAtLeast(1)
+                if (resolvedMinutes != initialMinutes &&
+                    _hasActivePomodoroSession.value &&
+                    _activePomodoroTask.value?.id == task.id
+                ) {
+                    _pomodoroTotalSeconds.value = resolvedMinutes * 60
+                    _pomodoroRemainingSeconds.value = resolvedMinutes * 60
+                }
+            }
             while (_pomodoroRemainingSeconds.value > 0 && _isPomodoroRunning.value) {
                 delay(1000)
                 _pomodoroRemainingSeconds.value -= 1
@@ -430,6 +464,7 @@ class StudyViewModel internal constructor(
             pomodoroJob?.cancel()
         } else {
             _isPomodoroRunning.value = true
+            _hasActivePomodoroSession.value = true
             pomodoroJob?.cancel()
             pomodoroJob = viewModelScope.launch {
                 while (_pomodoroRemainingSeconds.value > 0 && _isPomodoroRunning.value) {
@@ -452,6 +487,7 @@ class StudyViewModel internal constructor(
 
     fun finishPomodoroSession() {
         _isPomodoroRunning.value = false
+        _hasActivePomodoroSession.value = false
         pomodoroJob?.cancel()
         val task = _activePomodoroTask.value
         val subject = task?.subjectId?.takeIf { it.isNotBlank() }
@@ -468,10 +504,12 @@ class StudyViewModel internal constructor(
     }
 
     fun dismissPomodoro() {
+        _isPomodoroRunning.value = false
+        _hasActivePomodoroSession.value = false
+        pomodoroJob?.cancel()
+        _pomodoroRemainingSeconds.value = _pomodoroTotalSeconds.value
         _activePomodoroTask.value = null
         _activePomodoroSubjectId.value = "general"
-        _isPomodoroRunning.value = false
-        pomodoroJob?.cancel()
     }
 
     companion object {
@@ -575,6 +613,19 @@ class StudyViewModel internal constructor(
             val nowInstant = now.atZone(zoneId).toInstant()
             val nextInstant = nextMidnight.atZone(zoneId).toInstant()
             return ChronoUnit.MILLIS.between(nowInstant, nextInstant).coerceAtLeast(1L)
+        }
+
+        fun isPomodoroSessionVisible(
+            hasActiveSession: Boolean,
+            isRunning: Boolean,
+            activeTask: TaskEntity?,
+            remainingSeconds: Int,
+            totalSeconds: Int
+        ): Boolean {
+            return hasActiveSession ||
+                isRunning ||
+                activeTask != null ||
+                (remainingSeconds in 1 until totalSeconds)
         }
     }
 }

@@ -21,6 +21,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.model.SubjectEntity
 import com.example.data.model.TaskEntity
+import com.example.data.repository.BacklogRecoveryManager
 import com.example.data.repository.TaskPlannerManager
 import com.example.ui.components.PriorityBadge
 import com.example.ui.components.SubjectBadge
@@ -32,6 +33,7 @@ import com.example.ui.theme.StatusSuccess
 fun TasksScreen(
     tasks: List<TaskEntity>,
     subjects: List<SubjectEntity>,
+    loggedMinutesByTaskId: Map<Long, Int> = emptyMap(),
     onToggleTask: (TaskEntity) -> Unit,
     onDeleteTask: (TaskEntity) -> Unit,
     onStartPomodoro: (TaskEntity?) -> Unit,
@@ -247,8 +249,16 @@ fun TasksScreen(
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
+                                        val loggedForTask = loggedMinutesByTaskId[task.id] ?: 0
+                                        val compactDuration = "⏳ ${
+                                            BacklogRecoveryManager.formatTaskDurationLabel(
+                                                task = task,
+                                                loggedMinutes = loggedForTask,
+                                                compact = true
+                                            )
+                                        }"
                                         Text(
-                                            text = "⏳ ${task.estimatedMinutes}m",
+                                            text = compactDuration,
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )

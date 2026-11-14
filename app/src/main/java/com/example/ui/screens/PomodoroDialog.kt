@@ -3,8 +3,10 @@ package com.example.ui.screens
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -36,7 +38,8 @@ fun PomodoroDialog(
     onTogglePause: () -> Unit,
     onReset: () -> Unit,
     onFinish: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onDismissSession: (() -> Unit)? = null
 ) {
     val minutes = remainingSeconds / 60
     val seconds = remainingSeconds % 60
@@ -56,7 +59,8 @@ fun PomodoroDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(24.dp),
+                    .verticalScroll(rememberScrollState())
+                    .padding(20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Row(
@@ -107,11 +111,11 @@ fun PomodoroDialog(
                     )
                 }
 
-                Spacer(modifier = Modifier.height(24.dp))
+                Spacer(modifier = Modifier.height(16.dp))
 
                 // Circular Timer Ring
                 Box(
-                    modifier = Modifier.size(200.dp),
+                    modifier = Modifier.size(176.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     CircularProgressIndicator(
@@ -130,7 +134,7 @@ fun PomodoroDialog(
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(
                             text = timeFormatted,
-                            fontSize = 42.sp,
+                            fontSize = 38.sp,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurface
                         )
@@ -143,7 +147,7 @@ fun PomodoroDialog(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(28.dp))
+                Spacer(modifier = Modifier.height(20.dp))
 
                 // Control buttons
                 Row(
@@ -190,7 +194,30 @@ fun PomodoroDialog(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(16.dp))
+                if (onDismissSession != null) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    TextButton(
+                        onClick = onDismissSession,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("pomodoro_dismiss_session_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Cancel,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.error
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Dismiss Session",
+                            color = MaterialTheme.colorScheme.error,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
                 Text(
                     text = "Tip: Keep phones on DND. Exam rank is won in 50-minute deep blocks.",
                     style = MaterialTheme.typography.labelSmall,

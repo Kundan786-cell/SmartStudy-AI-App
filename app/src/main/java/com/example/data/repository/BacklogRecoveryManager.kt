@@ -96,6 +96,7 @@ interface StudyTaskSyncStore {
     suspend fun getAllLogs(): List<StudyLogEntity>
     suspend fun insertLog(log: StudyLogEntity)
     suspend fun detachLogsFromTask(taskId: Long)
+    suspend fun deleteLogById(logId: Long)
     suspend fun deleteLogsForTask(taskId: Long)
     suspend fun getProfile(): UserProfileEntity?
     suspend fun saveProfile(profile: UserProfileEntity)
@@ -284,16 +285,73 @@ object BacklogRecoveryManager {
         return true
     }
 
+    fun resolveRecordedMinutes(
+        task: TaskEntity,
+        loggedMinutes: Int = 0
+    ): Int {
+        return maxOf(
+            task.actualMinutesSpent.coerceAtLeast(0),
+            loggedMinutes.coerceAtLeast(0)
+        )
+    }
+
+    fun resolveRemainingTaskMinutes(
+        task: TaskEntity,
+        loggedMinutes: Int = 0
+    ): Int {
+        val estimated = task.estimatedMinutes.coerceAtLeast(0)
+        val recorded = resolveRecordedMinutes(task, loggedMinutes)
+        return (estimated - recorded).coerceAtLeast(0)
+    }
+
+    fun resolvePomodoroDurationMinutes(
+        task: TaskEntity?,
+        loggedMinutes: Int = 0
+    ): Int {
+        if (task == null) return 25
+        val remaining = resolveRemainingTaskMinutes(task, loggedMinutes)
+        if (remaining > 0) return remaining
+        val recorded = resolveRecordedMinutes(task, loggedMinutes)
+        return if (recorded > 0) MIN_CHUNK_MINUTES else 25
+    }
+
     private fun remainingTaskMinutesForSlot(
         task: TaskEntity,
         loggedMinutesByTaskId: Map<Long, Int>
     ): Int {
-        val recorded = maxOf(
-            task.actualMinutesSpent.coerceAtLeast(0),
-            loggedMinutesByTaskId[task.id]?.coerceAtLeast(0) ?: 0
+        return resolveRemainingTaskMinutes(
+            task = task,
+            loggedMinutes = loggedMinutesByTaskId[task.id] ?: 0
         )
-        val remaining = (task.estimatedMinutes.coerceAtLeast(0) - recorded).coerceAtLeast(0)
-        return if (remaining > 0) remaining else MIN_CHUNK_MINUTES
+    }
+
+    fun formatTaskDurationLabel(
+        task: TaskEntity,
+        loggedMinutes: Int = 0,
+        compact: Boolean = false
+    ): String {
+        val estimated = task.estimatedMinutes.coerceAtLeast(0)
+        val recorded = resolveRecordedMinutes(task, loggedMinutes)
+        val remaining = resolveRemainingTaskMinutes(task, loggedMinutes)
+
+        return if (task.status == "COMPLETED") {
+            val doneMinutes = if (recorded > 0) recorded else estimated
+            if (compact) "${doneMinutes}m done" else "$doneMinutes mins"
+        } else if (recorded > 0) {
+            if (remaining > 0) {
+                if (compact) {
+                    "${remaining}m left ($recorded/${estimated}m)"
+                } else {
+                    "$remaining mins left ($recorded/${estimated}m)"
+                }
+            } else if (estimated > 0) {
+                "$recorded/${estimated}m studied"
+            } else {
+                "${recorded}m studied"
+            }
+        } else {
+            if (compact) "${estimated}m" else "$estimated mins"
+        }
     }
 
     fun remainingUnscheduledMinutesForBacklog(
@@ -378,7 +436,8 @@ object BacklogRecoveryManager {
                                 startDate = startDate,
                                 taskIdsWithStudyLogs = taskIdsWithStudyLogs,
                                 loggedMinutesByTaskId = loggedMinutesByTaskId
-                            )
+                            ) &&
+                            remainingTaskMinutesForSlot(task, loggedMinutesByTaskId) > 0
                     }
                     .sortedWith(compareBy<TaskEntity> { it.scheduledDate }.thenBy { it.id })
                 if (toReschedule.isNotEmpty()) {
@@ -507,9 +566,16 @@ object BacklogRecoveryManager {
             if (task.status == "MISSED") continue
             if (isOverdueActiveBacklogTask(task, startDate)) continue
             val (h, m) = TaskPlannerManager.parseTimeComponents(task.scheduledStartTime) ?: continue
-            val duration = task.estimatedMinutes.coerceAtLeast(15)
+            val loggedForTask = loggedMinutesByTaskId[task.id] ?: 0
+            val duration = if (task.status == "COMPLETED") {
+                resolveEffectiveTaskMinutes(task, loggedForTask)
+            } else {
+                remainingTaskMinutesForSlot(task, loggedMinutesByTaskId)
+            }
+            if (duration <= 0) continue
             val startMin = h * 60 + m
             val endMin = (startMin + duration).coerceAtMost(24 * 60)
+            if (endMin <= startMin) continue
             occupiedByDate.getOrPut(task.scheduledDate) { mutableListOf() }.add(startMin until endMin)
         }
 
@@ -527,6 +593,7 @@ object BacklogRecoveryManager {
             val tasksToReschedule = rescheduleTasksByBacklog[backlog.id].orEmpty()
             for (overdueTask in tasksToReschedule) {
                 val targetMinutes = remainingTaskMinutesForSlot(overdueTask, loggedMinutesByTaskId)
+                if (targetMinutes <= 0) continue
                 var placed = false
                 var dayOffset = 1
                 while (dayOffset <= maxPlanningDays && !placed) {
@@ -714,15 +781,35 @@ object BacklogRecoveryManager {
         )
     }
 
-    fun resolveEffectiveTaskMinutes(task: TaskEntity): Int {
-        return (if (task.actualMinutesSpent > 0) task.actualMinutesSpent else task.estimatedMinutes)
+    fun resolveEffectiveTaskMinutes(
+        task: TaskEntity,
+        loggedMinutes: Int = 0
+    ): Int {
+        val recorded = resolveRecordedMinutes(task, loggedMinutes)
+        return (if (recorded > 0) recorded else task.estimatedMinutes)
             .coerceAtLeast(0)
+    }
+
+    private fun findSyntheticCompletionLog(
+        task: TaskEntity,
+        existingLogs: List<StudyLogEntity>
+    ): StudyLogEntity? {
+        val completedAt = task.completedAt ?: return null
+        return existingLogs
+            .filter { log ->
+                log.taskId == task.id &&
+                    log.sessionMinutes > 0 &&
+                    log.timestamp == completedAt
+            }
+            .singleOrNull()
     }
 
     private fun withUpdatedRecoveredHours(
         backlog: BacklogEntity,
         nextRecovered: Float,
-        remainingActiveTasksCount: Int
+        remainingActiveTasksCount: Int,
+        earliestActiveDate: String? = null,
+        updateScheduledDate: Boolean = false
     ): BacklogEntity {
         val safeRecovered = nextRecovered.coerceAtLeast(0f)
         val isCleared = backlog.estimatedHoursToClear <= 0f ||
@@ -744,16 +831,28 @@ object BacklogRecoveryManager {
             else -> "UNRESOLVED"
         }
 
+        val nextScheduledDate = if (updateScheduledDate) {
+            if (nextStatus == "CLEARED") {
+                backlog.scheduledRecoveryDate
+            } else {
+                earliestActiveDate
+            }
+        } else {
+            backlog.scheduledRecoveryDate
+        }
+
         return backlog.copy(
             recoveredHours = normalizedRecovered,
-            status = nextStatus
+            status = nextStatus,
+            scheduledRecoveryDate = nextScheduledDate
         )
     }
 
     /**
-     * Updates [backlog.recoveredHours] and [backlog.status] when a linked recovery task
-     * transitions to/from `"COMPLETED"`:
-     * - Uses `actualMinutesSpent` when > 0, else `estimatedMinutes`.
+     * Updates [backlog.recoveredHours], [backlog.status], and optionally [backlog.scheduledRecoveryDate]
+     * when a linked recovery task transitions to/from `"COMPLETED"`:
+     * - Uses `maxOf(actualMinutesSpent, loggedMinutes)` when > 0 (avoiding double-counting overlapping logs),
+     *   else falls back to `estimatedMinutes`.
      * - Marks status `"CLEARED"` once `recoveredHours >= estimatedHoursToClear`.
      * - Transitions `"SCHEDULED"` / `"UNRESOLVED"` -> `"PARTIALLY_RECOVERED"` when partially recovered.
      * - Reverts cleanly if a completed task is unchecked back to `"PENDING"`.
@@ -762,10 +861,19 @@ object BacklogRecoveryManager {
         backlog: BacklogEntity,
         task: TaskEntity,
         markingCompleted: Boolean,
-        remainingActiveTasksCount: Int
+        remainingActiveTasksCount: Int,
+        loggedMinutes: Int = 0,
+        earliestActiveDate: String? = null,
+        updateScheduledDate: Boolean = false
     ): BacklogEntity {
-        val effectiveMinutes = resolveEffectiveTaskMinutes(task)
-        if (effectiveMinutes <= 0) return backlog
+        val effectiveMinutes = resolveEffectiveTaskMinutes(task, loggedMinutes)
+        if (effectiveMinutes <= 0) {
+            return if (updateScheduledDate && backlog.status != "CLEARED") {
+                backlog.copy(scheduledRecoveryDate = earliestActiveDate)
+            } else {
+                backlog
+            }
+        }
 
         val deltaHours = effectiveMinutes / 60f
         val nextRecovered = if (markingCompleted) {
@@ -774,7 +882,13 @@ object BacklogRecoveryManager {
             (backlog.recoveredHours - deltaHours).coerceAtLeast(0f)
         }
 
-        return withUpdatedRecoveredHours(backlog, nextRecovered, remainingActiveTasksCount)
+        return withUpdatedRecoveredHours(
+            backlog = backlog,
+            nextRecovered = nextRecovered,
+            remainingActiveTasksCount = remainingActiveTasksCount,
+            earliestActiveDate = earliestActiveDate,
+            updateScheduledDate = updateScheduledDate
+        )
     }
 
     /**
@@ -784,14 +898,18 @@ object BacklogRecoveryManager {
     fun applyAdditionalMinutesToBacklog(
         backlog: BacklogEntity,
         additionalMinutes: Int,
-        remainingActiveTasksCount: Int
+        remainingActiveTasksCount: Int,
+        earliestActiveDate: String? = null,
+        updateScheduledDate: Boolean = false
     ): BacklogEntity {
         if (additionalMinutes <= 0) return backlog
         val deltaHours = additionalMinutes / 60f
         return withUpdatedRecoveredHours(
             backlog = backlog,
             nextRecovered = backlog.recoveredHours + deltaHours,
-            remainingActiveTasksCount = remainingActiveTasksCount
+            remainingActiveTasksCount = remainingActiveTasksCount,
+            earliestActiveDate = earliestActiveDate,
+            updateScheduledDate = updateScheduledDate
         )
     }
 
@@ -804,13 +922,25 @@ object BacklogRecoveryManager {
             val currentTask = store.getTaskById(task.id) ?: task
             val markingCompleted = currentTask.status != "COMPLETED"
             val newStatus = if (markingCompleted) "COMPLETED" else "PENDING"
-            val completedTime = if (markingCompleted) System.currentTimeMillis() else null
+            val existingLogs = store.getLogsForTask(currentTask.id)
+            val loggedMinutes = existingLogs.sumOf { it.sessionMinutes.coerceAtLeast(0) }
+
+            val completedTime = if (markingCompleted) {
+                var candidate = System.currentTimeMillis()
+                if (existingLogs.isNotEmpty()) {
+                    while (existingLogs.any { it.timestamp == candidate }) {
+                        candidate++
+                    }
+                }
+                candidate
+            } else {
+                null
+            }
             val updatedTask = currentTask.copy(status = newStatus, completedAt = completedTime)
 
             store.updateTask(updatedTask)
 
             if (markingCompleted) {
-                val existingLogs = store.getLogsForTask(currentTask.id)
                 if (existingLogs.isEmpty()) {
                     val minutes = if (currentTask.actualMinutesSpent > 0) {
                         currentTask.actualMinutesSpent
@@ -823,7 +953,8 @@ object BacklogRecoveryManager {
                                 taskId = currentTask.id,
                                 subjectId = currentTask.subjectId,
                                 sessionMinutes = minutes,
-                                sessionDate = today.toString()
+                                sessionDate = today.toString(),
+                                timestamp = completedTime ?: System.currentTimeMillis()
                             )
                         )
                         val profile = store.getProfile()
@@ -835,16 +966,18 @@ object BacklogRecoveryManager {
                         }
                     }
                 }
-            } else if (currentTask.actualMinutesSpent == 0) {
-                // Revert task-completion-only study log when task is unchecked (preserve real Pomodoro sessions)
-                val existingLogs = store.getLogsForTask(currentTask.id)
-                if (existingLogs.isNotEmpty()) {
-                    store.deleteLogsForTask(currentTask.id)
+            } else {
+                // Revert only the exact synthetic completion log matched by persisted completedAt;
+                // preserve all genuine Pomodoro and historical StudyLogEntity records across days/sessions.
+                val syntheticLog = findSyntheticCompletionLog(currentTask, existingLogs)
+                if (syntheticLog != null && syntheticLog.id > 0L) {
+                    store.deleteLogById(syntheticLog.id)
                     val profile = store.getProfile()
                     if (profile != null) {
                         val remainingLogs = store.getAllLogs()
+                        val logDate = parseTaskDateOrNull(syntheticLog.sessionDate) ?: today
                         store.saveProfile(
-                            StudyStatsCalculator.applyStreakAfterLogRemoval(profile, remainingLogs, today)
+                            StudyStatsCalculator.applyStreakAfterLogRemoval(profile, remainingLogs, logDate)
                         )
                     }
                 }
@@ -854,13 +987,19 @@ object BacklogRecoveryManager {
             if (currentTask.isBacklog && !backlogId.isNullOrBlank()) {
                 val linkedBacklog = store.getBacklogById(backlogId)
                 if (linkedBacklog != null) {
-                    val remainingActiveCount = store.getTasksForBacklog(backlogId)
-                        .count { it.status == "PENDING" || it.status == "IN_PROGRESS" }
+                    val remainingActiveTasks = store.getTasksForBacklog(backlogId)
+                        .filter { it.status == "PENDING" || it.status == "IN_PROGRESS" }
+                    val earliestActiveDate = remainingActiveTasks
+                        .mapNotNull { candidate -> parseTaskDateOrNull(candidate.scheduledDate)?.toString() }
+                        .minOrNull()
                     val updatedBacklog = applyTaskCompletionToBacklog(
                         backlog = linkedBacklog,
                         task = currentTask,
                         markingCompleted = markingCompleted,
-                        remainingActiveTasksCount = remainingActiveCount
+                        remainingActiveTasksCount = remainingActiveTasks.size,
+                        loggedMinutes = loggedMinutes,
+                        earliestActiveDate = earliestActiveDate,
+                        updateScheduledDate = true
                     )
                     if (updatedBacklog != linkedBacklog) {
                         store.updateBacklog(updatedBacklog)
@@ -884,12 +1023,19 @@ object BacklogRecoveryManager {
             val resolvedSubject = currentTask?.subjectId?.takeIf { it.isNotBlank() }
                 ?: subjectId.ifBlank { "general" }
 
+            var logTimestamp = System.currentTimeMillis()
+            val completedAt = currentTask?.completedAt
+            if (completedAt != null && logTimestamp == completedAt) {
+                logTimestamp++
+            }
+
             store.insertLog(
                 StudyLogEntity(
                     taskId = resolvedTaskId,
                     subjectId = resolvedSubject,
                     sessionMinutes = minutes,
-                    sessionDate = today.toString()
+                    sessionDate = today.toString(),
+                    timestamp = logTimestamp
                 )
             )
 
@@ -911,17 +1057,73 @@ object BacklogRecoveryManager {
                 if (updatedTask.status == "COMPLETED" && updatedTask.isBacklog && !backlogId.isNullOrBlank()) {
                     val linkedBacklog = store.getBacklogById(backlogId)
                     if (linkedBacklog != null) {
-                        val remainingActiveCount = store.getTasksForBacklog(backlogId)
-                            .count { it.status == "PENDING" || it.status == "IN_PROGRESS" }
+                        val remainingActiveTasks = store.getTasksForBacklog(backlogId)
+                            .filter { it.status == "PENDING" || it.status == "IN_PROGRESS" }
+                        val earliestActiveDate = remainingActiveTasks
+                            .mapNotNull { candidate -> parseTaskDateOrNull(candidate.scheduledDate)?.toString() }
+                            .minOrNull()
                         val updatedBacklog = applyAdditionalMinutesToBacklog(
                             backlog = linkedBacklog,
                             additionalMinutes = minutes,
-                            remainingActiveTasksCount = remainingActiveCount
+                            remainingActiveTasksCount = remainingActiveTasks.size,
+                            earliestActiveDate = earliestActiveDate,
+                            updateScheduledDate = true
                         )
                         if (updatedBacklog != linkedBacklog) {
                             store.updateBacklog(updatedBacklog)
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /**
+     * Atomically updates [updatedTask] and recalculates `scheduledRecoveryDate` on any linked
+     * [BacklogEntity] from remaining active (`PENDING` / `IN_PROGRESS`) tasks, without altering
+     * `recoveredHours` or `CLEARED` backlogs.
+     */
+    suspend fun updateTaskSafely(
+        store: StudyTaskSyncStore,
+        updatedTask: TaskEntity
+    ) {
+        store.withTransaction {
+            val previousTask = store.getTaskById(updatedTask.id)
+            store.updateTask(updatedTask)
+
+            val affectedBacklogIds = buildSet {
+                if (previousTask?.isBacklog == true && !previousTask.backlogReferenceId.isNullOrBlank()) {
+                    add(previousTask.backlogReferenceId)
+                }
+                if (updatedTask.isBacklog && !updatedTask.backlogReferenceId.isNullOrBlank()) {
+                    add(updatedTask.backlogReferenceId)
+                }
+            }
+
+            for (backlogId in affectedBacklogIds) {
+                val linkedBacklog = store.getBacklogById(backlogId) ?: continue
+                if (linkedBacklog.status == "CLEARED") continue
+
+                val remainingActiveTasks = store.getTasksForBacklog(backlogId)
+                    .filter { it.status == "PENDING" || it.status == "IN_PROGRESS" }
+                val earliestActiveDate = remainingActiveTasks
+                    .mapNotNull { candidate -> parseTaskDateOrNull(candidate.scheduledDate)?.toString() }
+                    .minOrNull()
+
+                val nextStatus = when {
+                    remainingActiveTasks.isEmpty() -> {
+                        if (linkedBacklog.recoveredHours > 0.001f) "PARTIALLY_RECOVERED" else "UNRESOLVED"
+                    }
+                    linkedBacklog.status == "UNRESOLVED" -> "SCHEDULED"
+                    else -> linkedBacklog.status
+                }
+
+                val nextBacklog = linkedBacklog.copy(
+                    status = nextStatus,
+                    scheduledRecoveryDate = earliestActiveDate
+                )
+                if (nextBacklog != linkedBacklog) {
+                    store.updateBacklog(nextBacklog)
                 }
             }
         }
@@ -1148,7 +1350,7 @@ object BacklogRecoveryManager {
                         }
                         val updatedBacklog = backlog.copy(
                             status = nextStatus,
-                            scheduledRecoveryDate = earliestActiveDate ?: backlog.scheduledRecoveryDate
+                            scheduledRecoveryDate = earliestActiveDate
                         )
                         if (updatedBacklog != backlog) {
                             store.updateBacklog(updatedBacklog)

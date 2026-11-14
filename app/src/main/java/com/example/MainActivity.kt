@@ -31,6 +31,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.model.TaskEntity
+import com.example.data.repository.BacklogRecoveryManager
 import com.example.ui.components.TaskEditorDialog
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -91,6 +92,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
     val pomodoroRemainingSeconds by viewModel.pomodoroRemainingSeconds.collectAsStateWithLifecycle()
     val pomodoroTotalSeconds by viewModel.pomodoroTotalSeconds.collectAsStateWithLifecycle()
     val isPomodoroRunning by viewModel.isPomodoroRunning.collectAsStateWithLifecycle()
+    val hasActivePomodoroSession by viewModel.hasActivePomodoroSession.collectAsStateWithLifecycle()
     val taskDialogState by viewModel.taskDialogState.collectAsStateWithLifecycle()
 
     var currentScreen by remember { mutableStateOf(ScreenTab.DASHBOARD) }
@@ -205,9 +207,13 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                 },
                 actions = {
                     // Active Pomodoro Quick Indicator Pill
-                    val hasInProgressSession = isPomodoroRunning ||
-                        activePomodoroTask != null ||
-                        (pomodoroRemainingSeconds in 1 until pomodoroTotalSeconds)
+                    val hasInProgressSession = StudyViewModel.isPomodoroSessionVisible(
+                        hasActiveSession = hasActivePomodoroSession,
+                        isRunning = isPomodoroRunning,
+                        activeTask = activePomodoroTask,
+                        remainingSeconds = pomodoroRemainingSeconds,
+                        totalSeconds = pomodoroTotalSeconds
+                    )
                     if (hasInProgressSession) {
                         val minutes = pomodoroRemainingSeconds / 60
                         val seconds = pomodoroRemainingSeconds % 60
@@ -221,6 +227,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                             modifier = Modifier
                                 .clickable { showPomodoroDialog = true }
                                 .padding(end = 4.dp)
+                                .testTag("pomodoro_active_pill")
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -381,17 +388,24 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
             val allLoggedTaskIds = remember(studyLogs) {
                 studyLogs.mapNotNull { it.taskId }.toHashSet()
             }
+            val loggedMinutesByTaskId = remember(studyLogs) {
+                studyLogs
+                    .filter { it.taskId != null }
+                    .groupBy { it.taskId!! }
+                    .mapValues { (_, logs) -> logs.sumOf { it.sessionMinutes.coerceAtLeast(0) } }
+            }
             when (currentScreen) {
                 ScreenTab.DASHBOARD -> DashboardScreen(
                     profile = profile,
                     tasks = tasksForToday,
                     todayStudyLogs = todayStudyLogs,
                     allLoggedTaskIds = allLoggedTaskIds,
+                    loggedMinutesByTaskId = loggedMinutesByTaskId,
                     backlogs = backlogs,
                     chapters = chapters,
                     onToggleTask = { viewModel.toggleTask(it) },
                     onStartPomodoro = {
-                        viewModel.startPomodoroForTask(it, it?.estimatedMinutes ?: 25)
+                        viewModel.startPomodoroForTask(it)
                         showPomodoroDialog = true
                     },
                     onNavigateToBacklogs = { currentScreen = ScreenTab.BACKLOGS },
@@ -404,9 +418,10 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                     selectedDate = selectedDate,
                     onSelectDate = { viewModel.setSelectedDate(it) },
                     tasks = tasksForDate,
+                    loggedMinutesByTaskId = loggedMinutesByTaskId,
                     onToggleTask = { viewModel.toggleTask(it) },
                     onStartPomodoro = {
-                        viewModel.startPomodoroForTask(it, it?.estimatedMinutes ?: 25)
+                        viewModel.startPomodoroForTask(it)
                         showPomodoroDialog = true
                     },
                     onAddTaskClick = { viewModel.openCreateTaskDialog(date = selectedDate) },
@@ -421,10 +436,11 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                 ScreenTab.TASKS -> TasksScreen(
                     tasks = allTasks,
                     subjects = subjects,
+                    loggedMinutesByTaskId = loggedMinutesByTaskId,
                     onToggleTask = { viewModel.toggleTask(it) },
                     onDeleteTask = { viewModel.deleteTask(it) },
                     onStartPomodoro = {
-                        viewModel.startPomodoroForTask(it, it?.estimatedMinutes ?: 25)
+                        viewModel.startPomodoroForTask(it)
                         showPomodoroDialog = true
                     },
                     onOpenCreateTask = {
@@ -527,6 +543,10 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                 showPomodoroDialog = false
             },
             onDismiss = {
+                showPomodoroDialog = false
+            },
+            onDismissSession = {
+                viewModel.dismissPomodoro()
                 showPomodoroDialog = false
             }
         )

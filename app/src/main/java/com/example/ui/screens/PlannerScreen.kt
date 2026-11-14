@@ -22,6 +22,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.model.TaskEntity
+import com.example.data.repository.BacklogRecoveryManager
 import com.example.data.repository.TaskPlannerManager
 import com.example.ui.components.PriorityBadge
 import com.example.ui.components.SubjectBadge
@@ -35,12 +36,22 @@ import java.time.ZoneOffset
 import java.time.format.TextStyle
 import java.util.Locale
 
+fun formatPlannerTaskDurationLabel(
+    task: TaskEntity,
+    loggedMinutes: Int = 0
+): String = BacklogRecoveryManager.formatTaskDurationLabel(
+    task = task,
+    loggedMinutes = loggedMinutes,
+    compact = false
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PlannerScreen(
     selectedDate: String,
     onSelectDate: (String) -> Unit,
     tasks: List<TaskEntity>,
+    loggedMinutesByTaskId: Map<Long, Int> = emptyMap(),
     onToggleTask: (TaskEntity) -> Unit,
     onStartPomodoro: (TaskEntity?) -> Unit,
     onAddTaskClick: () -> Unit,
@@ -216,6 +227,7 @@ fun PlannerScreen(
                             flexibleTasks.forEach { task ->
                                 PlannerTaskCard(
                                     task = task,
+                                    loggedMinutes = loggedMinutesByTaskId[task.id] ?: 0,
                                     onToggleTask = onToggleTask,
                                     onEditTask = onEditTask,
                                     onStartPomodoro = onStartPomodoro
@@ -288,6 +300,7 @@ fun PlannerScreen(
                                 matchingTasks.forEach { task ->
                                     PlannerTaskCard(
                                         task = task,
+                                        loggedMinutes = loggedMinutesByTaskId[task.id] ?: 0,
                                         onToggleTask = onToggleTask,
                                         onEditTask = onEditTask,
                                         onStartPomodoro = onStartPomodoro
@@ -340,11 +353,13 @@ fun PlannerScreen(
 @Composable
 private fun PlannerTaskCard(
     task: TaskEntity,
+    loggedMinutes: Int = 0,
     onToggleTask: (TaskEntity) -> Unit,
     onEditTask: (TaskEntity) -> Unit,
     onStartPomodoro: (TaskEntity?) -> Unit
 ) {
     val isCompleted = task.status == "COMPLETED"
+    val durationLabel = formatPlannerTaskDurationLabel(task, loggedMinutes)
     Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -387,7 +402,7 @@ private fun PlannerTaskCard(
                     color = if (isCompleted) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
                 )
                 Text(
-                    text = "🕒 ${task.scheduledStartTime ?: "Flexible"} • ⏱️ ${task.estimatedMinutes} mins • ${task.taskType}",
+                    text = "🕒 ${task.scheduledStartTime ?: "Flexible"} • ⏱️ $durationLabel • ${task.taskType}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

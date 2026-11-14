@@ -137,7 +137,7 @@ class StudyRepository(private val database: AppDatabase) {
     }
 
     suspend fun updateTask(task: TaskEntity) = withContext(Dispatchers.IO) {
-        taskDao.updateTask(task)
+        BacklogRecoveryManager.updateTaskSafely(taskSyncStore, task)
     }
 
     private val taskSyncStore: StudyTaskSyncStore by lazy {
@@ -165,6 +165,9 @@ class StudyRepository(private val database: AppDatabase) {
 
             override suspend fun detachLogsFromTask(taskId: Long) =
                 studyLogDao.detachLogsFromTask(taskId)
+
+            override suspend fun deleteLogById(logId: Long) =
+                studyLogDao.deleteLogById(logId)
 
             override suspend fun deleteLogsForTask(taskId: Long) =
                 studyLogDao.deleteLogsForTask(taskId)
@@ -225,6 +228,10 @@ class StudyRepository(private val database: AppDatabase) {
     fun getLogsForDate(date: String): Flow<List<StudyLogEntity>> = studyLogDao.getLogsForDate(date)
 
     fun getAllLogs(): Flow<List<StudyLogEntity>> = studyLogDao.getAllLogs()
+
+    suspend fun getLoggedMinutesForTask(taskId: Long): Int = withContext(Dispatchers.IO) {
+        studyLogDao.getLogsForTask(taskId).sumOf { it.sessionMinutes.coerceAtLeast(0) }
+    }
 
     fun getChatMessages(): Flow<List<ChatMessageEntity>> = chatDao.getAllMessages()
 
@@ -334,14 +341,16 @@ class StudyRepository(private val database: AppDatabase) {
         val overdueBacklogTasks = taskDao.getOverdueActiveBacklogTasksSync(todayStr)
         val existingTasks = (futureAndTodayTasks + overdueBacklogTasks).distinctBy { it.id }
 
-        val overdueTaskIds = overdueBacklogTasks.map { it.id }.filter { it > 0L }
-        val overdueLogs = if (overdueTaskIds.isNotEmpty()) {
-            studyLogDao.getLogsForTaskIds(overdueTaskIds)
+        val existingTaskIds = existingTasks.map { it.id }.filter { it > 0L }.distinct()
+        val taskLogs = if (existingTaskIds.isNotEmpty()) {
+            existingTaskIds.chunked(900).flatMap { chunk ->
+                studyLogDao.getLogsForTaskIds(chunk)
+            }
         } else {
             emptyList()
         }
-        val taskIdsWithStudyLogs = overdueLogs.mapNotNull { it.taskId }.toHashSet()
-        val loggedMinutesByTaskId = overdueLogs
+        val taskIdsWithStudyLogs = taskLogs.mapNotNull { it.taskId }.toHashSet()
+        val loggedMinutesByTaskId = taskLogs
             .filter { it.taskId != null }
             .groupBy { it.taskId!! }
             .mapValues { (_, logs) -> logs.sumOf { it.sessionMinutes.coerceAtLeast(0) } }

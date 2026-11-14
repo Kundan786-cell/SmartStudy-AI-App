@@ -135,6 +135,9 @@ interface StudyLogDao {
     @Query("UPDATE study_logs SET taskId = NULL WHERE taskId = :taskId")
     suspend fun detachLogsFromTask(taskId: Long)
 
+    @Query("DELETE FROM study_logs WHERE id = :logId")
+    suspend fun deleteLogById(logId: Long)
+
     @Query("DELETE FROM study_logs WHERE taskId = :taskId")
     suspend fun deleteLogsForTask(taskId: Long)
 }

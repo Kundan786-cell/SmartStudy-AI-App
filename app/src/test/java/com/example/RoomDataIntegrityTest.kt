@@ -2,6 +2,21 @@ package com.example
 
 import android.app.Application
 import android.content.Context
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -17,10 +32,16 @@ import com.example.data.repository.BacklogRecoveryManager
 import com.example.data.repository.StudyRepository
 import com.example.data.repository.StudyStatsCalculator
 import com.example.data.repository.SyllabusData
+import com.example.data.repository.TaskValidationResult
+import com.example.ui.screens.DashboardScreen
+import com.example.ui.screens.PlannerScreen
+import com.example.ui.screens.TasksScreen
+import com.example.ui.theme.MyApplicationTheme
 import com.example.viewmodel.StudyViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
@@ -34,14 +55,19 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
+import java.io.File
 import java.time.LocalDate
 
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [36], application = Application::class)
 class RoomDataIntegrityTest {
+
+    @get:Rule
+    val composeTestRule = createComposeRule()
 
     private lateinit var database: AppDatabase
     private lateinit var repository: StudyRepository
@@ -823,4 +849,1314 @@ class RoomDataIntegrityTest {
         assertEquals(2, updatedProfile.streakLongest)
         assertEquals(today.toString(), updatedProfile.lastActiveDate)
     }
+
+    @Test
+    fun roomRescheduledPartialTaskWithHistoricalLogAvoidsConflictUsesRemainingPomodoroAndNoOverCredit() = runBlocking {
+        val yesterday = LocalDate.of(2026, 3, 9)
+        val today = LocalDate.of(2026, 3, 10)
+        val day1 = today.plusDays(1).toString()
+        val day2 = today.plusDays(2).toString()
+
+        database.userProfileDao().insertOrUpdate(
+            UserProfileEntity(
+                id = 1L,
+                productiveTimeSlots = "EARLY_MORNING",
+                onboardingCompleted = true,
+                lastActiveDate = yesterday.toString()
+            )
+        )
+        val backlog = BacklogEntity(
+            id = "bl_room_fix1_fix2",
+            subjectId = "physics",
+            chapterName = "Rotational Mechanics",
+            topicTitle = "Rolling Without Slipping",
+            estimatedHoursToClear = 2.0f, // 120m total
+            recoveredHours = 0f,
+            status = "SCHEDULED",
+            scheduledRecoveryDate = yesterday.toString()
+        )
+        database.backlogDao().insertBacklog(backlog)
+
+        // Overdue task has estimatedMinutes = 60, actualMinutesSpent = 0, and a 25m historical StudyLogEntity
+        val partialTaskId = repository.addTask(
+            TaskEntity(
+                subjectId = "physics",
+                title = "Backlog Recovery: Rolling Without Slipping",
+                status = "PENDING",
+                scheduledDate = yesterday.toString(),
+                scheduledStartTime = "06:00",
+                estimatedMinutes = 60,
+                actualMinutesSpent = 0,
+                isBacklog = true,
+                backlogReferenceId = backlog.id
+            )
+        )
+        database.studyLogDao().insertLog(
+            StudyLogEntity(
+                taskId = partialTaskId,
+                subjectId = "physics",
+                sessionMinutes = 25,
+                sessionDate = yesterday.toString(),
+                timestamp = 10_000L
+            )
+        )
+        // Occupy 05:00 so 06:00 is chosen; existing task at 06:40 must NOT collide with 06:00..06:35 (35m remaining)
+        repository.addTask(
+            TaskEntity(
+                subjectId = "chemistry",
+                title = "Existing 05:00 Warmup",
+                status = "PENDING",
+                scheduledDate = day1,
+                scheduledStartTime = "05:00",
+                estimatedMinutes = 30
+            )
+        )
+        repository.addTask(
+            TaskEntity(
+                subjectId = "mathematics",
+                title = "Existing 06:40 Drill",
+                status = "PENDING",
+                scheduledDate = day1,
+                scheduledStartTime = "06:40",
+                estimatedMinutes = 30
+            )
+        )
+
+        val initialPlan = repository.generateBacklogRecoveryPlan(
+            backlogs = listOf(backlog),
+            dailyBufferHours = 1.5f, // 90m/day
+            today = today
+        )
+        assertTrue(initialPlan.missedTaskIdsByBacklog.isEmpty())
+        val rescheduledItem = initialPlan.scheduledItems.first { it.rescheduleTaskId == partialTaskId }
+        assertEquals(35, rescheduledItem.allocatedMinutes)
+        assertEquals(day1, rescheduledItem.dateString)
+        assertEquals("06:00", rescheduledItem.startTime)
+
+        val commitResult = repository.commitBacklogPlanToTasks(initialPlan)
+        assertFalse(commitResult.hasPartialFailure)
+        assertEquals(1, commitResult.rescheduledTasksCount)
+        assertEquals(1, commitResult.createdTasksCount)
+
+        // Verify committed task keeps original estimatedMinutes = 60 in Room and backlog date = day1
+        val persistedPartial = database.taskDao().getTaskById(partialTaskId)!!
+        assertEquals(60, persistedPartial.estimatedMinutes)
+        assertEquals(0, persistedPartial.actualMinutesSpent)
+        assertEquals(day1, persistedPartial.scheduledDate)
+        assertEquals(day1, database.backlogDao().getBacklogById(backlog.id)?.scheduledRecoveryDate)
+
+        // Subsequent replanning queries logs for futureAndTodayTasks -> reserves 35m and creates ZERO duplicates
+        val secondPlan = repository.generateBacklogRecoveryPlan(
+            backlogs = listOf(database.backlogDao().getBacklogById(backlog.id)!!),
+            dailyBufferHours = 1.5f,
+            today = today
+        )
+        assertTrue(secondPlan.scheduledItems.isEmpty())
+
+        // Pomodoro default uses remaining 35m (using 25m logged)
+        assertEquals(
+            35,
+            BacklogRecoveryManager.resolvePomodoroDurationMinutes(persistedPartial, loggedMinutes = 25)
+        )
+
+        // Record remaining 35m Pomodoro -> complete task -> credits 60m (1.0f), NOT 35m or 95m
+        repository.recordStudySession(partialTaskId, "physics", 35, today = today)
+        val afterPomodoroTask = database.taskDao().getTaskById(partialTaskId)!!
+        assertEquals(35, afterPomodoroTask.actualMinutesSpent)
+
+        repository.toggleTaskCompletion(afterPomodoroTask, today = today)
+        val updatedBacklog = database.backlogDao().getBacklogById(backlog.id)!!
+        assertEquals(1.0f, updatedBacklog.recoveredHours, 0.001f)
+        assertEquals("PARTIALLY_RECOVERED", updatedBacklog.status)
+        // Scheduled recovery date advances to the remaining active replacement task date
+        val remainingActiveTask = database.taskDao().getTasksForBacklogSync(backlog.id)
+            .single { it.status == "PENDING" || it.status == "IN_PROGRESS" }
+        assertEquals(remainingActiveTask.scheduledDate, updatedBacklog.scheduledRecoveryDate)
+        assertTrue(updatedBacklog.scheduledRecoveryDate == day1 || updatedBacklog.scheduledRecoveryDate == day2)
+        assertEquals(listOf(25, 35), database.studyLogDao().getLogsForTask(partialTaskId).map { it.sessionMinutes }.sorted())
+    }
+
+    @Test
+    fun roomSafeUncompletionPreservesHistoricalLogsAndReversesOnlyTaskCredit() = runBlocking {
+        val yesterday = LocalDate.of(2026, 3, 9)
+        val today = LocalDate.of(2026, 3, 10)
+        database.userProfileDao().insertOrUpdate(
+            UserProfileEntity(
+                id = 1L,
+                onboardingCompleted = true,
+                lastActiveDate = yesterday.toString()
+            )
+        )
+        val backlog = BacklogEntity(
+            id = "bl_room_fix3",
+            subjectId = "chemistry",
+            chapterName = "Chemical Bonding",
+            topicTitle = "MOT",
+            estimatedHoursToClear = 2.0f,
+            recoveredHours = 0.5f, // 30m from Task A
+            status = "PARTIALLY_RECOVERED",
+            scheduledRecoveryDate = today.toString()
+        )
+        database.backlogDao().insertBacklog(backlog)
+
+        repository.addTask(
+            TaskEntity(
+                subjectId = "chemistry",
+                title = "Task A (Completed)",
+                status = "COMPLETED",
+                scheduledDate = yesterday.toString(),
+                estimatedMinutes = 30,
+                actualMinutesSpent = 30,
+                isBacklog = true,
+                backlogReferenceId = backlog.id
+            )
+        )
+        val taskBId = repository.addTask(
+            TaskEntity(
+                subjectId = "chemistry",
+                title = "Task B (Historical Log, 0 actualMinutesSpent)",
+                status = "PENDING",
+                scheduledDate = today.toString(),
+                scheduledStartTime = "18:00",
+                estimatedMinutes = 60,
+                actualMinutesSpent = 0,
+                isBacklog = true,
+                backlogReferenceId = backlog.id
+            )
+        )
+        database.studyLogDao().insertLog(
+            StudyLogEntity(
+                taskId = taskBId,
+                subjectId = "chemistry",
+                sessionMinutes = 60,
+                sessionDate = yesterday.toString(),
+                timestamp = 25_000L
+            )
+        )
+
+        val taskB = database.taskDao().getTaskById(taskBId)!!
+        repository.toggleTaskCompletion(taskB, today = today)
+        assertEquals(1.5f, database.backlogDao().getBacklogById(backlog.id)!!.recoveredHours, 0.001f)
+
+        // Uncheck Task B -> historical log MUST remain in SQLite; only Task B's 60m is reversed
+        repository.toggleTaskCompletion(database.taskDao().getTaskById(taskBId)!!, today = today)
+        val preservedLogs = database.studyLogDao().getLogsForTask(taskBId)
+        assertEquals(1, preservedLogs.size)
+        assertEquals(60, preservedLogs[0].sessionMinutes)
+        assertEquals(yesterday.toString(), preservedLogs[0].sessionDate)
+
+        val backlogAfterUncheck = database.backlogDao().getBacklogById(backlog.id)!!
+        assertEquals(0.5f, backlogAfterUncheck.recoveredHours, 0.001f)
+        assertEquals("PARTIALLY_RECOVERED", backlogAfterUncheck.status)
+        assertEquals(today.toString(), backlogAfterUncheck.scheduledRecoveryDate)
+
+        // Re-check Task B -> exact credit restored once
+        repository.toggleTaskCompletion(database.taskDao().getTaskById(taskBId)!!, today = today)
+        assertEquals(1.5f, database.backlogDao().getBacklogById(backlog.id)!!.recoveredHours, 0.001f)
+        assertEquals(1, database.studyLogDao().getLogsForTask(taskBId).size)
+    }
+
+    @Test
+    fun roomScheduledRecoveryDateAdvancesAndClearsDeterministically() = runBlocking {
+        val today = LocalDate.of(2026, 3, 10)
+        database.userProfileDao().insertOrUpdate(UserProfileEntity(id = 1L, onboardingCompleted = true))
+        val backlog = BacklogEntity(
+            id = "bl_room_fix5",
+            subjectId = "mathematics",
+            chapterName = "Matrices",
+            topicTitle = "Eigenvalues",
+            estimatedHoursToClear = 3.0f, // 180m -> 3 x 30m leaves PARTIALLY_RECOVERED (90m)
+            recoveredHours = 0f,
+            status = "SCHEDULED",
+            scheduledRecoveryDate = "2026-03-12"
+        )
+        database.backlogDao().insertBacklog(backlog)
+
+        repository.addTask(
+            TaskEntity(
+                subjectId = "mathematics",
+                title = "Missed Earlier",
+                status = "MISSED",
+                scheduledDate = "2026-03-08",
+                estimatedMinutes = 30,
+                isBacklog = true,
+                backlogReferenceId = backlog.id
+            )
+        )
+        val id12 = repository.addTask(
+            TaskEntity(
+                subjectId = "mathematics",
+                title = "Session 12",
+                status = "PENDING",
+                scheduledDate = "2026-03-12",
+                estimatedMinutes = 30,
+                isBacklog = true,
+                backlogReferenceId = backlog.id
+            )
+        )
+        val id14 = repository.addTask(
+            TaskEntity(
+                subjectId = "mathematics",
+                title = "Session 14",
+                status = "IN_PROGRESS",
+                scheduledDate = "2026-03-14",
+                estimatedMinutes = 30,
+                isBacklog = true,
+                backlogReferenceId = backlog.id
+            )
+        )
+        val id16 = repository.addTask(
+            TaskEntity(
+                subjectId = "mathematics",
+                title = "Session 16",
+                status = "PENDING",
+                scheduledDate = "2026-03-16",
+                estimatedMinutes = 30,
+                isBacklog = true,
+                backlogReferenceId = backlog.id
+            )
+        )
+
+        repository.toggleTaskCompletion(database.taskDao().getTaskById(id12)!!, today = today)
+        assertEquals("2026-03-14", database.backlogDao().getBacklogById(backlog.id)!!.scheduledRecoveryDate)
+
+        repository.toggleTaskCompletion(database.taskDao().getTaskById(id12)!!, today = today)
+        assertEquals("2026-03-12", database.backlogDao().getBacklogById(backlog.id)!!.scheduledRecoveryDate)
+
+        repository.toggleTaskCompletion(database.taskDao().getTaskById(id12)!!, today = today)
+        repository.toggleTaskCompletion(database.taskDao().getTaskById(id14)!!, today = today)
+        assertEquals("2026-03-16", database.backlogDao().getBacklogById(backlog.id)!!.scheduledRecoveryDate)
+
+        repository.toggleTaskCompletion(database.taskDao().getTaskById(id16)!!, today = today)
+        val exhaustedActive = database.backlogDao().getBacklogById(backlog.id)!!
+        assertEquals("PARTIALLY_RECOVERED", exhaustedActive.status)
+        assertNull(exhaustedActive.scheduledRecoveryDate)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun pausedZeroElapsedDetachedPomodoroRemainsVisibleAndDismissibleInViewModel() = runBlocking {
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        try {
+            val today = LocalDate.now()
+            database.userProfileDao().insertOrUpdate(
+                UserProfileEntity(
+                    id = 1L,
+                    displayName = "Aryan",
+                    streakCurrent = 1,
+                    streakLongest = 1,
+                    lastActiveDate = today.minusDays(1).toString(),
+                    onboardingCompleted = true
+                )
+            )
+            val taskId = repository.addTask(
+                TaskEntity(
+                    subjectId = "physics",
+                    title = "Gravitation PYQs",
+                    status = "PENDING",
+                    scheduledDate = today.toString(),
+                    scheduledStartTime = "06:00",
+                    estimatedMinutes = 60,
+                    actualMinutesSpent = 25
+                )
+            )
+            val task = database.taskDao().getTaskById(taskId)!!
+            val app = ApplicationProvider.getApplicationContext<Application>()
+            val viewModel = StudyViewModel(app, repository, autoInitialize = false)
+
+            // Default Pomodoro duration uses 35m remaining instead of full 60m
+            viewModel.startPomodoroForTask(task)
+            assertEquals(35 * 60, viewModel.pomodoroTotalSeconds.value)
+            assertEquals(35 * 60, viewModel.pomodoroRemainingSeconds.value)
+            assertTrue(viewModel.hasActivePomodoroSession.value)
+
+            // Immediately pause at 0s elapsed -> delete associated task
+            viewModel.togglePomodoroPause()
+            assertFalse(viewModel.isPomodoroRunning.value)
+            assertEquals(35 * 60, viewModel.pomodoroRemainingSeconds.value)
+
+            viewModel.deleteTask(task)
+            mainDispatcher.scheduler.runCurrent()
+
+            assertNull(viewModel.activePomodoroTask.value)
+            assertEquals("physics", viewModel.activePomodoroSubjectId.value)
+            assertTrue(viewModel.hasActivePomodoroSession.value)
+            assertTrue(
+                StudyViewModel.isPomodoroSessionVisible(
+                    hasActiveSession = viewModel.hasActivePomodoroSession.value,
+                    isRunning = viewModel.isPomodoroRunning.value,
+                    activeTask = viewModel.activePomodoroTask.value,
+                    remainingSeconds = viewModel.pomodoroRemainingSeconds.value,
+                    totalSeconds = viewModel.pomodoroTotalSeconds.value
+                )
+            )
+
+            // Resume & record 1 minute -> finish clears session visibility and saves detached log
+            viewModel.togglePomodoroPause()
+            mainDispatcher.scheduler.advanceTimeBy(60_000L)
+            mainDispatcher.scheduler.runCurrent()
+            viewModel.finishPomodoroSession()
+            mainDispatcher.scheduler.runCurrent()
+
+            assertFalse(viewModel.hasActivePomodoroSession.value)
+            assertFalse(
+                StudyViewModel.isPomodoroSessionVisible(
+                    hasActiveSession = viewModel.hasActivePomodoroSession.value,
+                    isRunning = viewModel.isPomodoroRunning.value,
+                    activeTask = viewModel.activePomodoroTask.value,
+                    remainingSeconds = viewModel.pomodoroRemainingSeconds.value,
+                    totalSeconds = viewModel.pomodoroTotalSeconds.value
+                )
+            )
+
+            var logs: List<StudyLogEntity> = emptyList()
+            repeat(50) {
+                logs = database.studyLogDao().getAllLogsSync()
+                if (logs.isNotEmpty()) return@repeat
+                Thread.sleep(20)
+            }
+            assertEquals(1, logs.size)
+            assertNull(logs[0].taskId)
+            assertEquals("physics", logs[0].subjectId)
+            assertEquals(1, logs[0].sessionMinutes)
+
+            // Also verify explicit dismiss from paused 0s-elapsed detached session clears visibility cleanly
+            val secondTaskId = repository.addTask(
+                TaskEntity(
+                    subjectId = "biology",
+                    title = "Genetics",
+                    status = "PENDING",
+                    scheduledDate = today.toString(),
+                    estimatedMinutes = 25
+                )
+            )
+            val secondTask = database.taskDao().getTaskById(secondTaskId)!!
+            viewModel.startPomodoroForTask(secondTask)
+            viewModel.togglePomodoroPause()
+            viewModel.deleteTask(secondTask)
+            mainDispatcher.scheduler.runCurrent()
+            assertTrue(viewModel.hasActivePomodoroSession.value)
+
+            viewModel.dismissPomodoro()
+            assertFalse(viewModel.hasActivePomodoroSession.value)
+            assertFalse(
+                StudyViewModel.isPomodoroSessionVisible(
+                    hasActiveSession = viewModel.hasActivePomodoroSession.value,
+                    isRunning = viewModel.isPomodoroRunning.value,
+                    activeTask = viewModel.activePomodoroTask.value,
+                    remainingSeconds = viewModel.pomodoroRemainingSeconds.value,
+                    totalSeconds = viewModel.pomodoroTotalSeconds.value
+                )
+            )
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun composeUiDisplaysRemainingPlannerDurationAndPausedZeroElapsedDetachedPomodoroPill() {
+        val today = LocalDate.now()
+        val seededTask = runBlocking {
+            database.userProfileDao().insertOrUpdate(
+                UserProfileEntity(
+                    id = 1L,
+                    displayName = "Aryan",
+                    onboardingCompleted = true,
+                    lastActiveDate = today.toString()
+                )
+            )
+            val id = repository.addTask(
+                TaskEntity(
+                    subjectId = "chemistry",
+                    title = "Electrochemistry Partial",
+                    status = "IN_PROGRESS",
+                    scheduledDate = today.toString(),
+                    scheduledStartTime = "00:00",
+                    estimatedMinutes = 60,
+                    actualMinutesSpent = 25
+                )
+            )
+            database.taskDao().getTaskById(id)!!
+        }
+
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val viewModel = StudyViewModel(app, repository, autoInitialize = false)
+
+        // Start & immediately pause at 0s elapsed, then delete the task BEFORE closing dialog
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                SmartStudyApp(viewModel = viewModel)
+            }
+        }
+
+        composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+            composeTestRule.onAllNodesWithTag("main_app_scaffold").fetchSemanticsNodes().isNotEmpty()
+        }
+
+        // Navigate to Planner tab and verify remaining duration ("35 mins left (25/60m)") renders for 00:00 task
+        composeTestRule.onNodeWithTag("nav_planner").performClick()
+        composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+            composeTestRule.onAllNodesWithTag("timeline_task_${seededTask.id}").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeTestRule.onNodeWithText("35 mins left (25/60m)", substring = true).assertIsDisplayed()
+
+        // Launch Pomodoro from ViewModel, immediately pause at 0s elapsed, close modal, delete task -> pill must stay visible
+        composeTestRule.runOnIdle {
+            viewModel.startPomodoroForTask(seededTask, durationMinutes = 35)
+            viewModel.togglePomodoroPause()
+        }
+        composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+            composeTestRule.onAllNodesWithTag("pomodoro_dialog").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeTestRule.onNodeWithTag("close_pomodoro_button").performClick()
+
+        composeTestRule.runOnIdle {
+            viewModel.deleteTask(seededTask)
+        }
+        composeTestRule.waitForIdle()
+
+        // TopAppBar pill MUST still be visible with remaining 35:00 and reopenable with preserved CHEMISTRY badge & Dismiss Session
+        composeTestRule.onNodeWithTag("pomodoro_active_pill").assertIsDisplayed()
+        composeTestRule.onNodeWithText("35:00").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("pomodoro_active_pill").performClick()
+
+        composeTestRule.onNodeWithTag("pomodoro_dialog").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Subject Focus Session").assertIsDisplayed()
+        composeTestRule.onNodeWithText("PAUSED").assertIsDisplayed()
+
+        composeTestRule.onNodeWithTag("pomodoro_dismiss_session_button")
+            .performScrollTo()
+            .performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("pomodoro_active_pill").assertDoesNotExist()
+    }
+
+    @Test
+    fun roomZeroRemainingTasksNeverRescheduleOrBlockFutureSlots() = runBlocking {
+        val today = LocalDate.of(2026, 3, 10)
+        val day1 = today.plusDays(1).toString()
+        database.userProfileDao().insertOrUpdate(
+            UserProfileEntity(
+                id = 1L,
+                onboardingCompleted = true,
+                productiveTimeSlots = "EARLY_MORNING",
+                lastActiveDate = today.toString()
+            )
+        )
+        val coveredBacklog = BacklogEntity(
+            id = "bl_room_rem_fix1_cov",
+            subjectId = "physics",
+            chapterName = "Electrostatics",
+            topicTitle = "Electric Flux",
+            estimatedHoursToClear = 1.0f,
+            recoveredHours = 0f,
+            status = "SCHEDULED",
+            scheduledRecoveryDate = today.minusDays(1).toString()
+        )
+        val openBacklog = BacklogEntity(
+            id = "bl_room_rem_fix1_open",
+            subjectId = "chemistry",
+            chapterName = "Solutions",
+            topicTitle = "Henry Law",
+            estimatedHoursToClear = 0.5f,
+            recoveredHours = 0f,
+            status = "UNRESOLVED"
+        )
+        database.backlogDao().insertAll(listOf(coveredBacklog, openBacklog))
+
+        // Overdue IN_PROGRESS task already has 75m logged against 60m estimate (remaining = 0)
+        val overdueOverStudiedId = repository.addTask(
+            TaskEntity(
+                subjectId = "physics",
+                title = "Backlog Recovery: Electric Flux",
+                status = "IN_PROGRESS",
+                scheduledDate = today.minusDays(1).toString(),
+                scheduledStartTime = "06:00",
+                estimatedMinutes = 60,
+                actualMinutesSpent = 25,
+                isBacklog = true,
+                backlogReferenceId = coveredBacklog.id
+            )
+        )
+        database.studyLogDao().insertLog(
+            StudyLogEntity(
+                taskId = overdueOverStudiedId,
+                subjectId = "physics",
+                sessionMinutes = 75,
+                sessionDate = today.minusDays(1).toString(),
+                timestamp = 10_000L
+            )
+        )
+
+        // Future 05:00 task (first sorted EARLY_MORNING slot) has 60m logged against 60m estimate -> reserves 0m, must not cause false overlap
+        val futureZeroRemainingId = repository.addTask(
+            TaskEntity(
+                subjectId = "biology",
+                title = "Future Fulfilled Task",
+                status = "PENDING",
+                scheduledDate = day1,
+                scheduledStartTime = "05:00",
+                estimatedMinutes = 60,
+                actualMinutesSpent = 0
+            )
+        )
+        database.studyLogDao().insertLog(
+            StudyLogEntity(
+                taskId = futureZeroRemainingId,
+                subjectId = "biology",
+                sessionMinutes = 60,
+                sessionDate = today.toString(),
+                timestamp = 20_000L
+            )
+        )
+
+        val plan = repository.generateBacklogRecoveryPlan(
+            backlogs = listOf(coveredBacklog, openBacklog),
+            dailyBufferHours = 1.5f,
+            today = today
+        )
+        assertTrue(plan.missedTaskIdsByBacklog.isEmpty())
+        assertTrue(plan.scheduledItems.none { it.rescheduleTaskId == overdueOverStudiedId })
+        assertEquals(1, plan.scheduledItems.size)
+        assertEquals(openBacklog.id, plan.scheduledItems.single().backlogId)
+        assertEquals("05:00", plan.scheduledItems.single().startTime)
+        assertEquals(day1, plan.scheduledItems.single().dateString)
+        assertEquals(0, plan.conflictSkippedSlotsCount)
+
+        val commit = repository.commitBacklogPlanToTasks(plan)
+        assertEquals(1, commit.createdTasksCount)
+        assertEquals(0, commit.rescheduledTasksCount)
+
+        val persistedOverdue = database.taskDao().getTaskById(overdueOverStudiedId)!!
+        assertEquals("IN_PROGRESS", persistedOverdue.status)
+        assertEquals(today.minusDays(1).toString(), persistedOverdue.scheduledDate)
+        assertEquals(25, persistedOverdue.actualMinutesSpent)
+        assertEquals(60, persistedOverdue.estimatedMinutes)
+        assertEquals(listOf(75), database.studyLogDao().getLogsForTask(overdueOverStudiedId).map { it.sessionMinutes })
+
+        // Replanning immediately after commit creates zero duplicates
+        val replan = repository.generateBacklogRecoveryPlan(
+            backlogs = database.backlogDao().getActiveBacklogs().first(),
+            dailyBufferHours = 1.5f,
+            today = today
+        )
+        assertTrue(replan.scheduledItems.isEmpty())
+    }
+
+    @Test
+    fun composeScreensRenderConsistentDurationLabelsWithHistoricalLogs() {
+        val today = LocalDate.of(2026, 3, 10)
+        val todayStr = today.toString()
+        val partialHistoricalTask = TaskEntity(
+            id = 501L,
+            subjectId = "physics",
+            title = "Partial Historical Task",
+            status = "PENDING",
+            scheduledDate = todayStr,
+            scheduledStartTime = "06:00",
+            estimatedMinutes = 60,
+            actualMinutesSpent = 0
+        )
+        val zeroRemainingTask = TaskEntity(
+            id = 502L,
+            subjectId = "chemistry",
+            title = "Zero Remaining Task",
+            status = "PENDING",
+            scheduledDate = todayStr,
+            scheduledStartTime = "09:00",
+            estimatedMinutes = 60,
+            actualMinutesSpent = 0
+        )
+        val completedTask = TaskEntity(
+            id = 503L,
+            subjectId = "mathematics",
+            title = "Completed Task",
+            status = "COMPLETED",
+            scheduledDate = todayStr,
+            scheduledStartTime = "14:00",
+            estimatedMinutes = 60,
+            actualMinutesSpent = 60
+        )
+        val loggedByTask = mapOf(
+            501L to 25,
+            502L to 60,
+            503L to 60
+        )
+        val allTasks = listOf(partialHistoricalTask, zeroRemainingTask, completedTask)
+
+        var activeTab by androidx.compose.runtime.mutableStateOf(0)
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                when (activeTab) {
+                    0 -> DashboardScreen(
+                        profile = UserProfileEntity(id = 1L, displayName = "Aryan", onboardingCompleted = true),
+                        tasks = allTasks,
+                        todayStudyLogs = emptyList(),
+                        allLoggedTaskIds = loggedByTask.keys,
+                        loggedMinutesByTaskId = loggedByTask,
+                        backlogs = emptyList(),
+                        chapters = emptyList(),
+                        onToggleTask = {},
+                        onStartPomodoro = {},
+                        onNavigateToBacklogs = {},
+                        onNavigateToAiMentor = {},
+                        onNavigateToPlanner = {},
+                        onAddTaskClick = {}
+                    )
+                    1 -> PlannerScreen(
+                        selectedDate = todayStr,
+                        onSelectDate = {},
+                        tasks = allTasks,
+                        loggedMinutesByTaskId = loggedByTask,
+                        onToggleTask = {},
+                        onStartPomodoro = {},
+                        onAddTaskClick = {},
+                        onAddTaskAtSlot = { _, _ -> },
+                        onEditTask = {}
+                    )
+                    else -> TasksScreen(
+                        tasks = allTasks,
+                        subjects = SyllabusData.getDefaultSubjects(),
+                        loggedMinutesByTaskId = loggedByTask,
+                        onToggleTask = {},
+                        onDeleteTask = {},
+                        onStartPomodoro = {},
+                        onOpenCreateTask = {},
+                        onEditTask = {}
+                    )
+                }
+            }
+        }
+
+        // Dashboard: Next Up uses detailed ("35 mins left (25/60m)"); list items use compact ("35m left (25/60m)", "60/60m studied", "60m done")
+        composeTestRule.onNodeWithTag("dashboard_screen")
+            .performScrollToNode(hasText("35 mins left (25/60m)", substring = true))
+        composeTestRule.onNodeWithText("35 mins left (25/60m)", substring = true).assertIsDisplayed()
+        composeTestRule.onNodeWithTag("dashboard_screen")
+            .performScrollToNode(hasTestTag("task_item_501"))
+        composeTestRule.onNodeWithText("35m left (25/60m)", substring = true).assertIsDisplayed()
+        composeTestRule.onNodeWithTag("dashboard_screen")
+            .performScrollToNode(hasTestTag("task_item_502"))
+        composeTestRule.onNodeWithText("60/60m studied", substring = true).assertIsDisplayed()
+        composeTestRule.onNodeWithTag("dashboard_screen")
+            .performScrollToNode(hasTestTag("task_item_503"))
+        composeTestRule.onNodeWithText("60m done", substring = true).assertIsDisplayed()
+
+        // Switch to Planner
+        composeTestRule.runOnIdle { activeTab = 1 }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("planner_timeline_list")
+            .performScrollToNode(hasTestTag("timeline_task_501"))
+        composeTestRule.onNodeWithText("35 mins left (25/60m)", substring = true).assertIsDisplayed()
+        composeTestRule.onNodeWithTag("planner_timeline_list")
+            .performScrollToNode(hasTestTag("timeline_task_502"))
+        composeTestRule.onNodeWithText("60/60m studied", substring = true).assertIsDisplayed()
+        composeTestRule.onNodeWithTag("planner_timeline_list")
+            .performScrollToNode(hasTestTag("timeline_task_503"))
+        composeTestRule.onNodeWithText("60 mins", substring = true).assertIsDisplayed()
+
+        // Switch to TasksScreen
+        composeTestRule.runOnIdle { activeTab = 2 }
+        composeTestRule.waitForIdle()
+        val tasksListMatcher = SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange)
+        composeTestRule.onNode(tasksListMatcher).performScrollToNode(hasTestTag("task_card_501"))
+        composeTestRule.onNodeWithText("35m left (25/60m)", substring = true).assertIsDisplayed()
+        composeTestRule.onNode(tasksListMatcher).performScrollToNode(hasTestTag("task_card_502"))
+        composeTestRule.onNodeWithText("60/60m studied", substring = true).assertIsDisplayed()
+        composeTestRule.onNode(tasksListMatcher).performScrollToNode(hasTestTag("task_card_503"))
+        composeTestRule.onNodeWithText("60m done", substring = true).assertIsDisplayed()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun roomManualTaskDateEditRecalculatesBacklogScheduledDateViaRepositoryAndViewModel() = runBlocking {
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        try {
+            database.userProfileDao().insertOrUpdate(
+                UserProfileEntity(id = 1L, onboardingCompleted = true, lastActiveDate = "2026-03-10")
+            )
+            val backlog = BacklogEntity(
+                id = "bl_room_rem_fix3",
+                subjectId = "physics",
+                chapterName = "Optics",
+                topicTitle = "Diffraction",
+                estimatedHoursToClear = 3.0f,
+                recoveredHours = 0.5f,
+                status = "PARTIALLY_RECOVERED",
+                scheduledRecoveryDate = "2026-03-11"
+            )
+            database.backlogDao().insertBacklog(backlog)
+
+            val completedId = repository.addTask(
+                TaskEntity(
+                    subjectId = "physics",
+                    title = "Completed Opt 1",
+                    status = "COMPLETED",
+                    scheduledDate = "2026-03-09",
+                    estimatedMinutes = 30,
+                    actualMinutesSpent = 30,
+                    isBacklog = true,
+                    backlogReferenceId = backlog.id
+                )
+            )
+            val earliestId = repository.addTask(
+                TaskEntity(
+                    subjectId = "physics",
+                    title = "Active Opt A",
+                    status = "PENDING",
+                    scheduledDate = "2026-03-11",
+                    scheduledStartTime = "06:00",
+                    estimatedMinutes = 60,
+                    isBacklog = true,
+                    backlogReferenceId = backlog.id
+                )
+            )
+            val secondId = repository.addTask(
+                TaskEntity(
+                    subjectId = "physics",
+                    title = "Active Opt B",
+                    status = "IN_PROGRESS",
+                    scheduledDate = "2026-03-14",
+                    scheduledStartTime = "07:00",
+                    estimatedMinutes = 60,
+                    isBacklog = true,
+                    backlogReferenceId = backlog.id
+                )
+            )
+            val regularId = repository.addTask(
+                TaskEntity(
+                    subjectId = "chemistry",
+                    title = "Normal Study",
+                    status = "PENDING",
+                    scheduledDate = "2026-03-10",
+                    scheduledStartTime = "09:00",
+                    estimatedMinutes = 30,
+                    isBacklog = false,
+                    backlogReferenceId = null
+                )
+            )
+
+            // 1. Move earliest active task later via repository.updateTask -> shifts to 2026-03-14
+            val taskA = database.taskDao().getTaskById(earliestId)!!
+            repository.updateTask(taskA.copy(scheduledDate = "2026-03-18"))
+            var updatedBacklog = database.backlogDao().getBacklogById(backlog.id)!!
+            assertEquals("2026-03-14", updatedBacklog.scheduledRecoveryDate)
+            assertEquals(0.5f, updatedBacklog.recoveredHours, 0.001f)
+            assertEquals("PARTIALLY_RECOVERED", updatedBacklog.status)
+
+            // 2. Move Active Opt B earlier via StudyViewModel dialog flow -> shifts to 2026-03-12
+            val app = ApplicationProvider.getApplicationContext<Application>()
+            val viewModel = StudyViewModel(app, repository, autoInitialize = false)
+            val taskB = database.taskDao().getTaskById(secondId)!!
+            viewModel.openEditTaskDialog(taskB)
+            viewModel.saveTaskFromDialog(
+                TaskValidationResult.Valid(
+                    subjectId = taskB.subjectId,
+                    title = taskB.title,
+                    description = taskB.description,
+                    taskType = taskB.taskType,
+                    priority = taskB.priority,
+                    scheduledDate = "2026-03-12",
+                    scheduledStartTime = "07:00",
+                    estimatedMinutes = taskB.estimatedMinutes
+                )
+            )
+            mainDispatcher.scheduler.runCurrent()
+            repeat(50) {
+                val b = database.backlogDao().getBacklogById(backlog.id)!!
+                if (b.scheduledRecoveryDate == "2026-03-12") return@repeat
+                Thread.sleep(20)
+            }
+            updatedBacklog = database.backlogDao().getBacklogById(backlog.id)!!
+            assertEquals("2026-03-12", updatedBacklog.scheduledRecoveryDate)
+
+            // 3. Completed task & ordinary task edits leave backlog recovery date unchanged
+            val completedTask = database.taskDao().getTaskById(completedId)!!
+            repository.updateTask(completedTask.copy(scheduledDate = "2026-03-01"))
+            val regularTask = database.taskDao().getTaskById(regularId)!!
+            repository.updateTask(regularTask.copy(scheduledDate = "2026-03-02"))
+            assertEquals("2026-03-12", database.backlogDao().getBacklogById(backlog.id)!!.scheduledRecoveryDate)
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun startPomodoroForTaskResolvesHistoricalLoggedMinutesWithAndWithoutCollectedStudyLogs() = runBlocking {
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        try {
+            val today = LocalDate.of(2026, 3, 10)
+            database.userProfileDao().insertOrUpdate(
+                UserProfileEntity(id = 1L, onboardingCompleted = true, lastActiveDate = today.toString())
+            )
+
+            // Case 1: estimated=60, actual=0, logged=25 -> 35m (2100s)
+            val taskHistOnlyId = repository.addTask(
+                TaskEntity(
+                    subjectId = "physics",
+                    title = "Historical Only Partial",
+                    status = "PENDING",
+                    scheduledDate = today.toString(),
+                    estimatedMinutes = 60,
+                    actualMinutesSpent = 0
+                )
+            )
+            database.studyLogDao().insertLog(
+                StudyLogEntity(
+                    taskId = taskHistOnlyId,
+                    subjectId = "physics",
+                    sessionMinutes = 25,
+                    sessionDate = today.minusDays(1).toString(),
+                    timestamp = 1_000L
+                )
+            )
+
+            // Case 2: estimated=60, actual=25, logged=25 -> 35m (2100s)
+            val taskBothPartialId = repository.addTask(
+                TaskEntity(
+                    subjectId = "chemistry",
+                    title = "Actual & Logged Partial",
+                    status = "IN_PROGRESS",
+                    scheduledDate = today.toString(),
+                    estimatedMinutes = 60,
+                    actualMinutesSpent = 25
+                )
+            )
+            database.studyLogDao().insertLog(
+                StudyLogEntity(
+                    taskId = taskBothPartialId,
+                    subjectId = "chemistry",
+                    sessionMinutes = 25,
+                    sessionDate = today.minusDays(1).toString(),
+                    timestamp = 2_000L
+                )
+            )
+
+            // Case 3: estimated=60, actual=35, logged=60 -> remaining=0 -> 15m (900s) wrap-up, NOT 25m or 60m
+            val taskZeroRemId = repository.addTask(
+                TaskEntity(
+                    subjectId = "mathematics",
+                    title = "Zero Remaining By Logged",
+                    status = "IN_PROGRESS",
+                    scheduledDate = today.toString(),
+                    estimatedMinutes = 60,
+                    actualMinutesSpent = 35
+                )
+            )
+            database.studyLogDao().insertLog(
+                StudyLogEntity(
+                    taskId = taskZeroRemId,
+                    subjectId = "mathematics",
+                    sessionMinutes = 60,
+                    sessionDate = today.minusDays(1).toString(),
+                    timestamp = 3_000L
+                )
+            )
+
+            val taskHistOnly = database.taskDao().getTaskById(taskHistOnlyId)!!
+            val taskBothPartial = database.taskDao().getTaskById(taskBothPartialId)!!
+            val taskZeroRem = database.taskDao().getTaskById(taskZeroRemId)!!
+
+            val app = ApplicationProvider.getApplicationContext<Application>()
+
+            // A) Direct invocation BEFORE studyLogs StateFlow is collected -> falls back to repository DB query cleanly
+            val coldVm = StudyViewModel(app, repository, autoInitialize = false)
+            coldVm.startPomodoroForTask(taskHistOnly)
+            repeat(50) {
+                mainDispatcher.scheduler.runCurrent()
+                if (coldVm.pomodoroTotalSeconds.value == 35 * 60) return@repeat
+                Thread.sleep(20)
+            }
+            assertEquals(35 * 60, coldVm.pomodoroTotalSeconds.value)
+            assertEquals(35 * 60, coldVm.pomodoroRemainingSeconds.value)
+            coldVm.dismissPomodoro()
+
+            coldVm.startPomodoroForTask(taskBothPartial)
+            repeat(50) {
+                mainDispatcher.scheduler.runCurrent()
+                if (coldVm.pomodoroTotalSeconds.value == 35 * 60) return@repeat
+                Thread.sleep(20)
+            }
+            assertEquals(35 * 60, coldVm.pomodoroTotalSeconds.value)
+            coldVm.dismissPomodoro()
+
+            assertEquals(0, BacklogRecoveryManager.resolveRemainingTaskMinutes(taskZeroRem, 60))
+            coldVm.startPomodoroForTask(taskZeroRem)
+            repeat(50) {
+                mainDispatcher.scheduler.runCurrent()
+                if (coldVm.pomodoroTotalSeconds.value == 15 * 60) return@repeat
+                Thread.sleep(20)
+            }
+            assertEquals(15 * 60, coldVm.pomodoroTotalSeconds.value)
+            coldVm.dismissPomodoro()
+
+            // Explicit durationMinutes override must always win
+            coldVm.startPomodoroForTask(taskHistOnly, durationMinutes = 40)
+            mainDispatcher.scheduler.runCurrent()
+            assertEquals(40 * 60, coldVm.pomodoroTotalSeconds.value)
+            coldVm.dismissPomodoro()
+
+            // B) Collected studyLogs StateFlow -> resolves synchronously with 0 delay/DB wait
+            val warmVm = StudyViewModel(app, repository, autoInitialize = false)
+            val collectJob = launch { warmVm.studyLogs.collect {} }
+            repeat(100) {
+                mainDispatcher.scheduler.runCurrent()
+                if (warmVm.studyLogs.value.size == 3) return@repeat
+                kotlinx.coroutines.delay(20)
+            }
+            assertEquals(3, warmVm.studyLogs.value.size)
+
+            warmVm.startPomodoroForTask(taskHistOnly)
+            // Synchronous immediately before scheduler.runCurrent():
+            assertEquals(35 * 60, warmVm.pomodoroTotalSeconds.value)
+            assertEquals(35 * 60, warmVm.pomodoroRemainingSeconds.value)
+            warmVm.dismissPomodoro()
+            collectJob.cancel()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun roomFileBackedCloseReopenAndPostCompletionEditUncompleteSyntheticLogCleanly() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbFile = File(context.cacheDir, "smartstudy_remediation_fix5_${System.nanoTime()}.db")
+        val today = LocalDate.of(2026, 3, 10)
+
+        try {
+            // Session 1: Create backlog + task, complete unstudied task, edit estimatedMinutes, then close DB
+            val db1 = Room.databaseBuilder(context, AppDatabase::class.java, dbFile.absolutePath)
+                .allowMainThreadQueries()
+                .build()
+            val repo1 = StudyRepository(db1)
+            db1.userProfileDao().insertOrUpdate(
+                UserProfileEntity(
+                    id = 1L,
+                    onboardingCompleted = true,
+                    streakCurrent = 1,
+                    streakLongest = 1,
+                    lastActiveDate = today.minusDays(1).toString()
+                )
+            )
+            val backlog = BacklogEntity(
+                id = "bl_file_fix5",
+                subjectId = "physics",
+                chapterName = "Alternating Current",
+                topicTitle = "LCR Resonance",
+                estimatedHoursToClear = 2.0f, // 120m
+                recoveredHours = 0.5f, // 30m unrelated prior progress
+                status = "PARTIALLY_RECOVERED",
+                scheduledRecoveryDate = today.toString()
+            )
+            db1.backlogDao().insertBacklog(backlog)
+            val taskId = repo1.addTask(
+                TaskEntity(
+                    subjectId = "physics",
+                    title = "Backlog Recovery: LCR Resonance",
+                    status = "PENDING",
+                    scheduledDate = today.toString(),
+                    scheduledStartTime = "06:00",
+                    estimatedMinutes = 60,
+                    actualMinutesSpent = 0,
+                    isBacklog = true,
+                    backlogReferenceId = backlog.id
+                )
+            )
+            repo1.toggleTaskCompletion(db1.taskDao().getTaskById(taskId)!!, today = today)
+            val completedInDb1 = db1.taskDao().getTaskById(taskId)!!
+            assertNotNull(completedInDb1.completedAt)
+            assertEquals(1.5f, db1.backlogDao().getBacklogById(backlog.id)!!.recoveredHours, 0.001f)
+            assertEquals(listOf(60), db1.studyLogDao().getLogsForTask(taskId).map { it.sessionMinutes })
+
+            // Edit estimatedMinutes post-completion from 60 -> 45
+            repo1.updateTask(completedInDb1.copy(estimatedMinutes = 45))
+            db1.close()
+
+            // Session 2: Reopen file-backed DB and uncomplete -> synthetic 60m log removed, 0.5h preserved
+            val db2 = Room.databaseBuilder(context, AppDatabase::class.java, dbFile.absolutePath)
+                .allowMainThreadQueries()
+                .build()
+            try {
+                val repo2 = StudyRepository(db2)
+                val reopenedTask = db2.taskDao().getTaskById(taskId)!!
+                assertEquals(45, reopenedTask.estimatedMinutes)
+                repo2.toggleTaskCompletion(reopenedTask, today = today)
+
+                assertTrue(
+                    "Synthetic completion log must be deleted cleanly after DB reopen and duration edit",
+                    db2.studyLogDao().getLogsForTask(taskId).isEmpty()
+                )
+                val backlogAfterUncomplete = db2.backlogDao().getBacklogById(backlog.id)!!
+                assertEquals(0.5f, backlogAfterUncomplete.recoveredHours, 0.001f)
+                assertEquals("PARTIALLY_RECOVERED", backlogAfterUncomplete.status)
+
+                // Re-completing credits the updated 45m (0.75h -> 1.25h total) cleanly
+                repo2.toggleTaskCompletion(db2.taskDao().getTaskById(taskId)!!, today = today)
+                assertEquals(listOf(45), db2.studyLogDao().getLogsForTask(taskId).map { it.sessionMinutes })
+                assertEquals(1.25f, db2.backlogDao().getBacklogById(backlog.id)!!.recoveredHours, 0.001f)
+            } finally {
+                db2.close()
+            }
+        } finally {
+            dbFile.delete()
+            File("${dbFile.absolutePath}-wal").delete()
+            File("${dbFile.absolutePath}-shm").delete()
+        }
+    }
+
+    @Test
+    fun roomSameDayGenuineAndHistoricalLogsArePreservedAcrossRepeatedUncompletion() = runBlocking {
+        val yesterday = LocalDate.of(2026, 3, 9)
+        val today = LocalDate.of(2026, 3, 10)
+        database.userProfileDao().insertOrUpdate(
+            UserProfileEntity(id = 1L, onboardingCompleted = true, lastActiveDate = yesterday.toString())
+        )
+        val backlog = BacklogEntity(
+            id = "bl_room_rem_preserve",
+            subjectId = "chemistry",
+            chapterName = "Aldehydes",
+            topicTitle = "Cannizzaro & Aldol",
+            estimatedHoursToClear = 2.0f,
+            recoveredHours = 0.25f, // 15m unrelated progress
+            status = "PARTIALLY_RECOVERED",
+            scheduledRecoveryDate = today.toString()
+        )
+        database.backlogDao().insertBacklog(backlog)
+
+        // Task 1: Same-day genuine Pomodoro session (actualMinutesSpent > 0)
+        val pomodoroTaskId = repository.addTask(
+            TaskEntity(
+                subjectId = "chemistry",
+                title = "Pomodoro Studied Task",
+                status = "PENDING",
+                scheduledDate = today.toString(),
+                estimatedMinutes = 60,
+                actualMinutesSpent = 0,
+                isBacklog = true,
+                backlogReferenceId = backlog.id
+            )
+        )
+        repository.recordStudySession(pomodoroTaskId, "chemistry", 30, today = today)
+        repository.toggleTaskCompletion(database.taskDao().getTaskById(pomodoroTaskId)!!, today = today)
+        assertEquals(0.75f, database.backlogDao().getBacklogById(backlog.id)!!.recoveredHours, 0.001f)
+        repository.toggleTaskCompletion(database.taskDao().getTaskById(pomodoroTaskId)!!, today = today)
+        assertEquals(listOf(30), database.studyLogDao().getLogsForTask(pomodoroTaskId).map { it.sessionMinutes })
+        assertEquals(0.25f, database.backlogDao().getBacklogById(backlog.id)!!.recoveredHours, 0.001f)
+
+        // Task 2: Same-day historical log + yesterday historical log while actualMinutesSpent == 0
+        val multiLogTaskId = repository.addTask(
+            TaskEntity(
+                subjectId = "chemistry",
+                title = "Multi-Historical Log Task",
+                status = "PENDING",
+                scheduledDate = today.toString(),
+                estimatedMinutes = 60,
+                actualMinutesSpent = 0,
+                isBacklog = true,
+                backlogReferenceId = backlog.id
+            )
+        )
+        database.studyLogDao().insertLog(
+            StudyLogEntity(
+                taskId = multiLogTaskId,
+                subjectId = "chemistry",
+                sessionMinutes = 20,
+                sessionDate = yesterday.toString(),
+                timestamp = 5_000L
+            )
+        )
+        database.studyLogDao().insertLog(
+            StudyLogEntity(
+                taskId = multiLogTaskId,
+                subjectId = "chemistry",
+                sessionMinutes = 25,
+                sessionDate = today.toString(),
+                timestamp = 6_000L
+            )
+        )
+
+        repeat(2) {
+            repository.toggleTaskCompletion(database.taskDao().getTaskById(multiLogTaskId)!!, today = today)
+            assertEquals(1.0f, database.backlogDao().getBacklogById(backlog.id)!!.recoveredHours, 0.001f)
+            repository.toggleTaskCompletion(database.taskDao().getTaskById(multiLogTaskId)!!, today = today)
+            assertEquals(0.25f, database.backlogDao().getBacklogById(backlog.id)!!.recoveredHours, 0.001f)
+            assertEquals(listOf(20, 25), database.studyLogDao().getLogsForTask(multiLogTaskId).map { it.sessionMinutes }.sorted())
+        }
+
+        // Task 3: Single same-day non-completion log with actualMinutesSpent == 0 (timestamp != completedAt)
+        val sameDayExternalLogTaskId = repository.addTask(
+            TaskEntity(
+                subjectId = "biology",
+                title = "Same-Day Pre-Logged Task",
+                status = "PENDING",
+                scheduledDate = today.toString(),
+                estimatedMinutes = 40,
+                actualMinutesSpent = 0
+            )
+        )
+        database.studyLogDao().insertLog(
+            StudyLogEntity(
+                taskId = sameDayExternalLogTaskId,
+                subjectId = "biology",
+                sessionMinutes = 40,
+                sessionDate = today.toString(),
+                timestamp = 123_456L
+            )
+        )
+        repository.toggleTaskCompletion(database.taskDao().getTaskById(sameDayExternalLogTaskId)!!, today = today)
+        repository.toggleTaskCompletion(database.taskDao().getTaskById(sameDayExternalLogTaskId)!!, today = today)
+        assertEquals(listOf(40), database.studyLogDao().getLogsForTask(sameDayExternalLogTaskId).map { it.sessionMinutes })
+    }
+
+    @Test
+    fun roomFileBackedCrossDayAndPostCompletionPomodoroPreservesGenuineLogsAndReversesExactCredit() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbFile = File(context.cacheDir, "smartstudy_synth_crossday_${System.nanoTime()}.db")
+        val day1 = LocalDate.of(2026, 3, 10)
+        val day2 = LocalDate.of(2026, 3, 11)
+
+        try {
+            // Session 1 (Day 1): Complete unstudied 60m task, edit estimatedMinutes -> 45, record genuine 25m Pomodoro, close DB
+            val db1 = Room.databaseBuilder(context, AppDatabase::class.java, dbFile.absolutePath)
+                .allowMainThreadQueries()
+                .build()
+            val repo1 = StudyRepository(db1)
+            db1.userProfileDao().insertOrUpdate(
+                UserProfileEntity(
+                    id = 1L,
+                    onboardingCompleted = true,
+                    streakCurrent = 1,
+                    streakLongest = 1,
+                    lastActiveDate = day1.minusDays(1).toString()
+                )
+            )
+            val backlog = BacklogEntity(
+                id = "bl_room_synth_crossday",
+                subjectId = "physics",
+                chapterName = "Nuclei",
+                topicTitle = "Binding Energy",
+                estimatedHoursToClear = 3.0f, // 180m
+                recoveredHours = 0.5f, // 30m from another task
+                status = "PARTIALLY_RECOVERED",
+                scheduledRecoveryDate = day1.toString()
+            )
+            db1.backlogDao().insertBacklog(backlog)
+            val taskId = repo1.addTask(
+                TaskEntity(
+                    subjectId = "physics",
+                    title = "Backlog Recovery: Binding Energy",
+                    status = "PENDING",
+                    scheduledDate = day1.toString(),
+                    scheduledStartTime = "06:00",
+                    estimatedMinutes = 60,
+                    actualMinutesSpent = 0,
+                    isBacklog = true,
+                    backlogReferenceId = backlog.id
+                )
+            )
+
+            // Complete on Day 1 -> synthetic 60m log + completedAt persisted
+            repo1.toggleTaskCompletion(db1.taskDao().getTaskById(taskId)!!, today = day1)
+            val completedDay1 = db1.taskDao().getTaskById(taskId)!!
+            val completedAtTimestamp = completedDay1.completedAt!!
+            assertEquals(1.5f, db1.backlogDao().getBacklogById(backlog.id)!!.recoveredHours, 0.001f)
+            assertEquals(listOf(60), db1.studyLogDao().getLogsForTask(taskId).map { it.sessionMinutes })
+
+            // Edit estimatedMinutes post-completion (60 -> 45) & record genuine 25m Pomodoro afterward
+            repo1.updateTask(completedDay1.copy(estimatedMinutes = 45))
+            repo1.recordStudySession(taskId, "physics", 25, today = day1)
+            assertEquals(2, db1.studyLogDao().getLogsForTask(taskId).size)
+            assertEquals(1.5f + 25f / 60f, db1.backlogDao().getBacklogById(backlog.id)!!.recoveredHours, 0.001f)
+            db1.close()
+
+            // Session 2 (Day 2, after midnight & app restart): reopen DB and uncomplete
+            val db2 = Room.databaseBuilder(context, AppDatabase::class.java, dbFile.absolutePath)
+                .allowMainThreadQueries()
+                .build()
+            try {
+                val repo2 = StudyRepository(db2)
+                val reopened = db2.taskDao().getTaskById(taskId)!!
+                assertEquals(45, reopened.estimatedMinutes)
+                assertEquals(25, reopened.actualMinutesSpent)
+
+                repo2.toggleTaskCompletion(reopened, today = day2)
+                val logsAfterUncomplete = db2.studyLogDao().getLogsForTask(taskId)
+                assertEquals(1, logsAfterUncomplete.size)
+                assertEquals(25, logsAfterUncomplete.single().sessionMinutes)
+                assertTrue(logsAfterUncomplete.single().timestamp != completedAtTimestamp)
+                assertEquals(0.5f, db2.backlogDao().getBacklogById(backlog.id)!!.recoveredHours, 0.001f)
+                assertEquals("PARTIALLY_RECOVERED", db2.backlogDao().getBacklogById(backlog.id)!!.status)
+
+                // Repeated completion & uncompletion preserves genuine 25m Pomodoro and never duplicates logs/credit
+                repeat(2) {
+                    repo2.toggleTaskCompletion(db2.taskDao().getTaskById(taskId)!!, today = day2)
+                    assertEquals(listOf(25), db2.studyLogDao().getLogsForTask(taskId).map { it.sessionMinutes })
+                    assertEquals(0.5f + 25f / 60f, db2.backlogDao().getBacklogById(backlog.id)!!.recoveredHours, 0.001f)
+
+                    repo2.toggleTaskCompletion(db2.taskDao().getTaskById(taskId)!!, today = day2)
+                    assertEquals(listOf(25), db2.studyLogDao().getLogsForTask(taskId).map { it.sessionMinutes })
+                    assertEquals(0.5f, db2.backlogDao().getBacklogById(backlog.id)!!.recoveredHours, 0.001f)
+                }
+            } finally {
+                db2.close()
+            }
+        } finally {
+            dbFile.delete()
+            File("${dbFile.absolutePath}-wal").delete()
+            File("${dbFile.absolutePath}-shm").delete()
+        }
+    }
+
+    @Test
+    fun roomCrossDayPlainUnstudiedCompletionRevertsSyntheticLogAndStreakCleanly() = runBlocking {
+        val day1 = LocalDate.of(2026, 3, 10)
+        val day2 = LocalDate.of(2026, 3, 11)
+        val day0 = day1.minusDays(1)
+        database.userProfileDao().insertOrUpdate(
+            UserProfileEntity(
+                id = 1L,
+                onboardingCompleted = true,
+                streakCurrent = 1,
+                streakLongest = 1,
+                lastActiveDate = day0.toString()
+            )
+        )
+        database.studyLogDao().insertLog(
+            StudyLogEntity(
+                taskId = null,
+                subjectId = "mathematics",
+                sessionMinutes = 30,
+                sessionDate = day0.toString(),
+                timestamp = 1_000L
+            )
+        )
+        val taskId = repository.addTask(
+            TaskEntity(
+                subjectId = "biology",
+                title = "Human Reproduction Review",
+                status = "PENDING",
+                scheduledDate = day1.toString(),
+                estimatedMinutes = 50,
+                actualMinutesSpent = 0
+            )
+        )
+
+        // Complete on Day 1 -> streak = 2, 1 synthetic 50m log
+        repository.toggleTaskCompletion(database.taskDao().getTaskById(taskId)!!, today = day1)
+        assertEquals(listOf(50), database.studyLogDao().getLogsForTask(taskId).map { it.sessionMinutes })
+        assertEquals(2, database.userProfileDao().getProfile()!!.streakCurrent)
+        assertEquals(day1.toString(), database.userProfileDao().getProfile()!!.lastActiveDate)
+
+        // Uncomplete on Day 2 -> Day 1 synthetic log removed & streak restored cleanly to Day 0
+        repository.toggleTaskCompletion(database.taskDao().getTaskById(taskId)!!, today = day2)
+        assertTrue(database.studyLogDao().getLogsForTask(taskId).isEmpty())
+        assertEquals(1, database.userProfileDao().getProfile()!!.streakCurrent)
+        assertEquals(day0.toString(), database.userProfileDao().getProfile()!!.lastActiveDate)
+    }
 }
+
+
