@@ -19,11 +19,18 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.room.Room
+import androidx.room.migration.Migration
+import androidx.room.testing.MigrationTestHelper
+import androidx.room.withTransaction
+import androidx.sqlite.db.SupportSQLiteDatabase
+import androidx.sqlite.db.SupportSQLiteOpenHelper
+import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import androidx.room.withTransaction
+import androidx.test.platform.app.InstrumentationRegistry
 import com.example.data.db.AppDatabase
 import com.example.data.model.BacklogEntity
+import com.example.data.model.ChapterEntity
 import com.example.data.model.ChatMessageEntity
 import com.example.data.model.StudyLogEntity
 import com.example.data.model.SubjectEntity
@@ -2296,12 +2303,13 @@ class RoomDataIntegrityTest {
             )
             db1.close()
 
-            // Reopen existing v1 DB and confirm initialization does not overwrite & all records remain intact
+            // Reopen existing DB with MIGRATION_1_2 registered and confirm initialization does not overwrite & all records remain intact
             val db2 = Room.databaseBuilder(context, AppDatabase::class.java, dbFile.absolutePath)
+                .addMigrations(AppDatabase.MIGRATION_1_2)
                 .allowMainThreadQueries()
                 .build()
             try {
-                assertEquals(1, db2.openHelper.readableDatabase.version)
+                assertEquals(2, db2.openHelper.readableDatabase.version)
                 val repo2 = StudyRepository(db2)
                 repo2.initializeDatabaseIfEmpty()
 
@@ -2575,6 +2583,990 @@ class RoomDataIntegrityTest {
         assertNotNull(database.taskDao().getTaskById(linkedTaskId))
         assertEquals(1, database.studyLogDao().getLogsForTask(linkedTaskId).size)
     }
+
+    private data class IndexMetadata(
+        val unique: Int,
+        val columns: List<String>
+    )
+
+    private data class FullDatabaseSnapshot(
+        val profiles: List<UserProfileEntity>,
+        val subjects: List<SubjectEntity>,
+        val chapters: List<ChapterEntity>,
+        val backlogs: List<BacklogEntity>,
+        val tasks: List<TaskEntity>,
+        val studyLogs: List<StudyLogEntity>,
+        val chatMessages: List<ChatMessageEntity>
+    )
+
+    private fun readCustomIndexMetadata(
+        db: SupportSQLiteDatabase,
+        tableName: String
+    ): Map<String, IndexMetadata> {
+        val allowedTables = setOf(
+            "user_profile",
+            "subjects",
+            "chapters",
+            "tasks",
+            "backlogs",
+            "study_logs",
+            "chat_messages"
+        )
+        val allowedCustomIndices = setOf(
+            "idx_chapters_subject_id",
+            "idx_tasks_scheduled_date",
+            "idx_tasks_backlog_reference_id",
+            "idx_tasks_status_scheduled_date",
+            "idx_study_logs_task_id",
+            "idx_study_logs_session_date"
+        )
+        require(tableName in allowedTables) { "Unexpected table identifier: $tableName" }
+
+        val customIndices = mutableListOf<Pair<String, Int>>()
+        db.query("PRAGMA index_list(`$tableName`)").use { cursor ->
+            val nameIdx = cursor.getColumnIndexOrThrow("name")
+            val uniqueIdx = cursor.getColumnIndexOrThrow("unique")
+            while (cursor.moveToNext()) {
+                val indexName = cursor.getString(nameIdx)
+                if (!indexName.startsWith("sqlite_autoindex_")) {
+                    require(indexName in allowedCustomIndices) {
+                        "Unexpected custom index identifier: $indexName on $tableName"
+                    }
+                    customIndices.add(indexName to cursor.getInt(uniqueIdx))
+                }
+            }
+        }
+
+        val result = linkedMapOf<String, IndexMetadata>()
+        for ((indexName, uniqueFlag) in customIndices) {
+            val cols = mutableListOf<Pair<Int, String>>()
+            db.query("PRAGMA index_info(`$indexName`)").use { infoCursor ->
+                val seqIdx = infoCursor.getColumnIndexOrThrow("seqno")
+                val colNameIdx = infoCursor.getColumnIndexOrThrow("name")
+                while (infoCursor.moveToNext()) {
+                    cols.add(infoCursor.getInt(seqIdx) to infoCursor.getString(colNameIdx))
+                }
+            }
+            result[indexName] = IndexMetadata(
+                unique = uniqueFlag,
+                columns = cols.sortedBy { it.first }.map { it.second }
+            )
+        }
+        return result
+    }
+
+    private fun assertExpectedV2Indices(db: SupportSQLiteDatabase) {
+        val expectedIndicesByTable = mapOf(
+            "user_profile" to emptyMap(),
+            "subjects" to emptyMap(),
+            "chapters" to mapOf(
+                "idx_chapters_subject_id" to IndexMetadata(unique = 0, columns = listOf("subjectId"))
+            ),
+            "tasks" to mapOf(
+                "idx_tasks_scheduled_date" to IndexMetadata(unique = 0, columns = listOf("scheduledDate")),
+                "idx_tasks_backlog_reference_id" to IndexMetadata(unique = 0, columns = listOf("backlogReferenceId")),
+                "idx_tasks_status_scheduled_date" to IndexMetadata(
+                    unique = 0,
+                    columns = listOf("status", "scheduledDate")
+                )
+            ),
+            "backlogs" to emptyMap(),
+            "study_logs" to mapOf(
+                "idx_study_logs_task_id" to IndexMetadata(unique = 0, columns = listOf("taskId")),
+                "idx_study_logs_session_date" to IndexMetadata(unique = 0, columns = listOf("sessionDate"))
+            ),
+            "chat_messages" to emptyMap()
+        )
+        expectedIndicesByTable.forEach { (table, expectedMeta) ->
+            assertEquals(
+                "SQLite index metadata mismatch on table $table",
+                expectedMeta,
+                readCustomIndexMetadata(db, table)
+            )
+        }
+    }
+
+    private fun readForeignKeyCount(db: SupportSQLiteDatabase, tableName: String): Int {
+        val allowedTables = setOf(
+            "user_profile",
+            "subjects",
+            "chapters",
+            "tasks",
+            "backlogs",
+            "study_logs",
+            "chat_messages"
+        )
+        require(tableName in allowedTables) { "Unexpected table identifier: $tableName" }
+        db.query("PRAGMA foreign_key_list(`$tableName`)").use { cursor ->
+            return cursor.count
+        }
+    }
+
+    private fun readIntegrityCheck(db: SupportSQLiteDatabase): String {
+        db.query("PRAGMA integrity_check").use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            return cursor.getString(0)
+        }
+    }
+
+    private fun readFullSnapshotFromSqlite(db: SupportSQLiteDatabase): FullDatabaseSnapshot {
+        val profiles = mutableListOf<UserProfileEntity>()
+        db.query(
+            """
+            SELECT id, displayName, grade, stream, targetExams, targetYear,
+                   schoolOrCoaching, dailyTargetHours, productiveTimeSlots,
+                   breakPreferenceMinutes, streakCurrent, streakLongest,
+                   lastActiveDate, onboardingCompleted
+            FROM user_profile ORDER BY id ASC
+            """.trimIndent()
+        ).use { c ->
+            while (c.moveToNext()) {
+                profiles.add(
+                    UserProfileEntity(
+                        id = c.getLong(0),
+                        displayName = c.getString(1),
+                        grade = c.getString(2),
+                        stream = c.getString(3),
+                        targetExams = c.getString(4),
+                        targetYear = c.getInt(5),
+                        schoolOrCoaching = c.getString(6),
+                        dailyTargetHours = c.getFloat(7),
+                        productiveTimeSlots = c.getString(8),
+                        breakPreferenceMinutes = c.getInt(9),
+                        streakCurrent = c.getInt(10),
+                        streakLongest = c.getInt(11),
+                        lastActiveDate = c.getString(12),
+                        onboardingCompleted = c.getInt(13) != 0
+                    )
+                )
+            }
+        }
+
+        val subjects = mutableListOf<SubjectEntity>()
+        db.query(
+            """
+            SELECT id, name, colorHex, iconName, totalChapters, completedChapters, priorityScore
+            FROM subjects ORDER BY id ASC
+            """.trimIndent()
+        ).use { c ->
+            while (c.moveToNext()) {
+                subjects.add(
+                    SubjectEntity(
+                        id = c.getString(0),
+                        name = c.getString(1),
+                        colorHex = c.getString(2),
+                        iconName = c.getString(3),
+                        totalChapters = c.getInt(4),
+                        completedChapters = c.getInt(5),
+                        priorityScore = c.getInt(6)
+                    )
+                )
+            }
+        }
+
+        val chapters = mutableListOf<ChapterEntity>()
+        db.query(
+            """
+            SELECT id, subjectId, name, classLevel, weightageInTargetExam,
+                   status, confidenceLevel, keyFormulaSummary
+            FROM chapters ORDER BY id ASC
+            """.trimIndent()
+        ).use { c ->
+            while (c.moveToNext()) {
+                chapters.add(
+                    ChapterEntity(
+                        id = c.getString(0),
+                        subjectId = c.getString(1),
+                        name = c.getString(2),
+                        classLevel = c.getString(3),
+                        weightageInTargetExam = c.getString(4),
+                        status = c.getString(5),
+                        confidenceLevel = c.getInt(6),
+                        keyFormulaSummary = c.getString(7)
+                    )
+                )
+            }
+        }
+
+        val backlogs = mutableListOf<BacklogEntity>()
+        db.query(
+            """
+            SELECT id, subjectId, chapterName, topicTitle, urgency, difficulty,
+                   estimatedHoursToClear, recoveredHours, status, scheduledRecoveryDate,
+                   createdReason, createdAt
+            FROM backlogs ORDER BY id ASC
+            """.trimIndent()
+        ).use { c ->
+            while (c.moveToNext()) {
+                backlogs.add(
+                    BacklogEntity(
+                        id = c.getString(0),
+                        subjectId = c.getString(1),
+                        chapterName = c.getString(2),
+                        topicTitle = c.getString(3),
+                        urgency = c.getString(4),
+                        difficulty = c.getString(5),
+                        estimatedHoursToClear = c.getFloat(6),
+                        recoveredHours = c.getFloat(7),
+                        status = c.getString(8),
+                        scheduledRecoveryDate = if (c.isNull(9)) null else c.getString(9),
+                        createdReason = c.getString(10),
+                        createdAt = c.getLong(11)
+                    )
+                )
+            }
+        }
+
+        val tasks = mutableListOf<TaskEntity>()
+        db.query(
+            """
+            SELECT id, subjectId, chapterId, title, description, taskType, priority,
+                   status, scheduledDate, scheduledStartTime, estimatedMinutes,
+                   actualMinutesSpent, isBacklog, backlogReferenceId, createdAt, completedAt
+            FROM tasks ORDER BY id ASC
+            """.trimIndent()
+        ).use { c ->
+            while (c.moveToNext()) {
+                tasks.add(
+                    TaskEntity(
+                        id = c.getLong(0),
+                        subjectId = c.getString(1),
+                        chapterId = if (c.isNull(2)) null else c.getString(2),
+                        title = c.getString(3),
+                        description = c.getString(4),
+                        taskType = c.getString(5),
+                        priority = c.getString(6),
+                        status = c.getString(7),
+                        scheduledDate = c.getString(8),
+                        scheduledStartTime = if (c.isNull(9)) null else c.getString(9),
+                        estimatedMinutes = c.getInt(10),
+                        actualMinutesSpent = c.getInt(11),
+                        isBacklog = c.getInt(12) != 0,
+                        backlogReferenceId = if (c.isNull(13)) null else c.getString(13),
+                        createdAt = c.getLong(14),
+                        completedAt = if (c.isNull(15)) null else c.getLong(15)
+                    )
+                )
+            }
+        }
+
+        val studyLogs = mutableListOf<StudyLogEntity>()
+        db.query(
+            """
+            SELECT id, taskId, subjectId, sessionMinutes, sessionDate, timestamp
+            FROM study_logs ORDER BY id ASC
+            """.trimIndent()
+        ).use { c ->
+            while (c.moveToNext()) {
+                studyLogs.add(
+                    StudyLogEntity(
+                        id = c.getLong(0),
+                        taskId = if (c.isNull(1)) null else c.getLong(1),
+                        subjectId = c.getString(2),
+                        sessionMinutes = c.getInt(3),
+                        sessionDate = c.getString(4),
+                        timestamp = c.getLong(5)
+                    )
+                )
+            }
+        }
+
+        val chatMessages = mutableListOf<ChatMessageEntity>()
+        db.query(
+            """
+            SELECT id, role, content, timestamp
+            FROM chat_messages ORDER BY id ASC
+            """.trimIndent()
+        ).use { c ->
+            while (c.moveToNext()) {
+                chatMessages.add(
+                    ChatMessageEntity(
+                        id = c.getLong(0),
+                        role = c.getString(1),
+                        content = c.getString(2),
+                        timestamp = c.getLong(3)
+                    )
+                )
+            }
+        }
+
+        return FullDatabaseSnapshot(
+            profiles = profiles,
+            subjects = subjects,
+            chapters = chapters,
+            backlogs = backlogs,
+            tasks = tasks,
+            studyLogs = studyLogs,
+            chatMessages = chatMessages
+        )
+    }
+
+    private suspend fun readFullSnapshotFromDaos(db: AppDatabase): FullDatabaseSnapshot {
+        val profile = listOfNotNull(db.userProfileDao().getProfile())
+        val subjects = db.subjectDao().getAllSubjectsSync().sortedBy { it.id }
+        val chapters = db.chapterDao().getAllChaptersSync().sortedBy { it.id }
+        val backlogs = db.backlogDao().getAllBacklogs().first().sortedBy { it.id }
+        val tasks = db.taskDao().getAllTasks().first().sortedBy { it.id }
+        val studyLogs = db.studyLogDao().getAllLogsSync().sortedBy { it.id }
+        val chatMessages = db.chatDao().getAllMessages().first().sortedBy { it.id }
+        return FullDatabaseSnapshot(
+            profiles = profile,
+            subjects = subjects,
+            chapters = chapters,
+            backlogs = backlogs,
+            tasks = tasks,
+            studyLogs = studyLogs,
+            chatMessages = chatMessages
+        )
+    }
+
+    @Test
+    fun roomMigration1To2PreservesAllStudentDataAndCreatesExpectedIndices() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbName = "smartstudy_mig_1_to_2_${System.nanoTime()}.db"
+        val helper = MigrationTestHelper(
+            InstrumentationRegistry.getInstrumentation(),
+            AppDatabase::class.java
+        )
+        val allTables = listOf(
+            "user_profile",
+            "subjects",
+            "chapters",
+            "tasks",
+            "backlogs",
+            "study_logs",
+            "chat_messages"
+        )
+
+        val expectedSnapshot = FullDatabaseSnapshot(
+            profiles = listOf(
+                UserProfileEntity(
+                    id = 1L,
+                    displayName = "Ananya Verma",
+                    grade = "12",
+                    stream = "PCM",
+                    targetExams = "JEE_MAIN,JEE_ADV",
+                    targetYear = 2026,
+                    schoolOrCoaching = "Allen Career Institute",
+                    dailyTargetHours = 7.5f,
+                    productiveTimeSlots = "EARLY_MORNING,EVENING",
+                    breakPreferenceMinutes = 10,
+                    streakCurrent = 5,
+                    streakLongest = 12,
+                    lastActiveDate = "2026-03-14",
+                    onboardingCompleted = true
+                )
+            ),
+            subjects = listOf(
+                SubjectEntity("chemistry", "Chemistry", "#10B981", "flask", 12, 4, 4),
+                SubjectEntity("physics", "Physics", "#3B82F6", "atom", 10, 3, 5)
+            ),
+            chapters = listOf(
+                ChapterEntity(
+                    id = "chem_12_electrochem",
+                    subjectId = "chemistry",
+                    name = "Electrochemistry",
+                    classLevel = "12",
+                    weightageInTargetExam = "HIGH",
+                    status = "PRACTICE_PENDING",
+                    confidenceLevel = 3,
+                    keyFormulaSummary = "E = E0 - (0.059/n)logQ"
+                ),
+                ChapterEntity(
+                    id = "phy_11_kinematics",
+                    subjectId = "physics",
+                    name = "Kinematics",
+                    classLevel = "11",
+                    weightageInTargetExam = "HIGH",
+                    status = "MASTERED",
+                    confidenceLevel = 5,
+                    keyFormulaSummary = "v = u + at"
+                )
+            ),
+            backlogs = listOf(
+                BacklogEntity(
+                    id = "bl_cleared_2",
+                    subjectId = "chemistry",
+                    chapterName = "Chemical Kinetics",
+                    topicTitle = "First Order Reactions",
+                    urgency = "MODERATE",
+                    difficulty = "MODERATE",
+                    estimatedHoursToClear = 2.0f,
+                    recoveredHours = 2.0f,
+                    status = "CLEARED",
+                    scheduledRecoveryDate = null,
+                    createdReason = "MISSED_DEADLINE",
+                    createdAt = 1773100000000L
+                ),
+                BacklogEntity(
+                    id = "bl_partial_1",
+                    subjectId = "physics",
+                    chapterName = "Rotational Motion",
+                    topicTitle = "Moment of Inertia",
+                    urgency = "CRITICAL",
+                    difficulty = "HARD",
+                    estimatedHoursToClear = 3.0f,
+                    recoveredHours = 1.5f,
+                    status = "PARTIALLY_RECOVERED",
+                    scheduledRecoveryDate = "2026-03-16",
+                    createdReason = "MANUAL_ENTRY",
+                    createdAt = 1773000000000L
+                )
+            ),
+            tasks = listOf(
+                TaskEntity(
+                    id = 101L,
+                    subjectId = "physics",
+                    chapterId = null,
+                    title = "Backlog Recovery: Moment of Inertia",
+                    description = "Solve HCV Q1-Q30",
+                    taskType = "PROBLEM_SOLVING",
+                    priority = "CRITICAL",
+                    status = "PENDING",
+                    scheduledDate = "2026-03-16",
+                    scheduledStartTime = null,
+                    estimatedMinutes = 90,
+                    actualMinutesSpent = 30,
+                    isBacklog = true,
+                    backlogReferenceId = "bl_partial_1",
+                    createdAt = 1773200000000L,
+                    completedAt = null
+                ),
+                TaskEntity(
+                    id = 102L,
+                    subjectId = "physics",
+                    chapterId = "phy_11_kinematics",
+                    title = "Relative Motion Drills",
+                    description = "Timed problem set",
+                    taskType = "REVISION",
+                    priority = "HIGH",
+                    status = "IN_PROGRESS",
+                    scheduledDate = "2026-03-15",
+                    scheduledStartTime = "18:00",
+                    estimatedMinutes = 60,
+                    actualMinutesSpent = 25,
+                    isBacklog = false,
+                    backlogReferenceId = null,
+                    createdAt = 1773300000000L,
+                    completedAt = null
+                ),
+                TaskEntity(
+                    id = 103L,
+                    subjectId = "chemistry",
+                    chapterId = "chem_12_electrochem",
+                    title = "Nernst Equation Numericals",
+                    description = "Cleared backlog slot",
+                    taskType = "PROBLEM_SOLVING",
+                    priority = "MEDIUM",
+                    status = "COMPLETED",
+                    scheduledDate = "2026-03-14",
+                    scheduledStartTime = "20:00",
+                    estimatedMinutes = 50,
+                    actualMinutesSpent = 50,
+                    isBacklog = true,
+                    backlogReferenceId = "bl_cleared_2",
+                    createdAt = 1773400000000L,
+                    completedAt = 1773500000000L
+                )
+            ),
+            studyLogs = listOf(
+                StudyLogEntity(
+                    id = 201L,
+                    taskId = 102L,
+                    subjectId = "physics",
+                    sessionMinutes = 25,
+                    sessionDate = "2026-03-15",
+                    timestamp = 1773560000000L
+                ),
+                StudyLogEntity(
+                    id = 202L,
+                    taskId = null,
+                    subjectId = "mathematics",
+                    sessionMinutes = 45,
+                    sessionDate = "2026-03-13",
+                    timestamp = 1773400000000L
+                ),
+                StudyLogEntity(
+                    id = 203L,
+                    taskId = 103L,
+                    subjectId = "chemistry",
+                    sessionMinutes = 50,
+                    sessionDate = "2026-03-14",
+                    timestamp = 1773500000000L
+                )
+            ),
+            chatMessages = listOf(
+                ChatMessageEntity(
+                    id = 301L,
+                    role = "user",
+                    content = "How do I derive parallel axis theorem?",
+                    timestamp = 1773550000000L
+                ),
+                ChatMessageEntity(
+                    id = 302L,
+                    role = "model",
+                    content = "Integrate r_perp^2 dm about the displaced axis.",
+                    timestamp = 1773550005000L
+                )
+            )
+        )
+
+        try {
+            // 1. Create authentic Room v1 database from exported 1.json and seed all 7 tables
+            val v1Db = helper.createDatabase(dbName, 1)
+            v1Db.execSQL(
+                """
+                INSERT INTO user_profile (
+                    id, displayName, grade, stream, targetExams, targetYear,
+                    schoolOrCoaching, dailyTargetHours, productiveTimeSlots,
+                    breakPreferenceMinutes, streakCurrent, streakLongest,
+                    lastActiveDate, onboardingCompleted
+                ) VALUES (
+                    1, 'Ananya Verma', '12', 'PCM', 'JEE_MAIN,JEE_ADV', 2026,
+                    'Allen Career Institute', 7.5, 'EARLY_MORNING,EVENING',
+                    10, 5, 12, '2026-03-14', 1
+                )
+                """.trimIndent()
+            )
+            v1Db.execSQL(
+                """
+                INSERT INTO subjects (id, name, colorHex, iconName, totalChapters, completedChapters, priorityScore)
+                VALUES
+                    ('physics', 'Physics', '#3B82F6', 'atom', 10, 3, 5),
+                    ('chemistry', 'Chemistry', '#10B981', 'flask', 12, 4, 4)
+                """.trimIndent()
+            )
+            v1Db.execSQL(
+                """
+                INSERT INTO chapters (id, subjectId, name, classLevel, weightageInTargetExam, status, confidenceLevel, keyFormulaSummary)
+                VALUES
+                    ('phy_11_kinematics', 'physics', 'Kinematics', '11', 'HIGH', 'MASTERED', 5, 'v = u + at'),
+                    ('chem_12_electrochem', 'chemistry', 'Electrochemistry', '12', 'HIGH', 'PRACTICE_PENDING', 3, 'E = E0 - (0.059/n)logQ')
+                """.trimIndent()
+            )
+            v1Db.execSQL(
+                """
+                INSERT INTO backlogs (
+                    id, subjectId, chapterName, topicTitle, urgency, difficulty,
+                    estimatedHoursToClear, recoveredHours, status, scheduledRecoveryDate,
+                    createdReason, createdAt
+                ) VALUES
+                    ('bl_partial_1', 'physics', 'Rotational Motion', 'Moment of Inertia', 'CRITICAL', 'HARD', 3.0, 1.5, 'PARTIALLY_RECOVERED', '2026-03-16', 'MANUAL_ENTRY', 1773000000000),
+                    ('bl_cleared_2', 'chemistry', 'Chemical Kinetics', 'First Order Reactions', 'MODERATE', 'MODERATE', 2.0, 2.0, 'CLEARED', NULL, 'MISSED_DEADLINE', 1773100000000)
+                """.trimIndent()
+            )
+            v1Db.execSQL(
+                """
+                INSERT INTO tasks (
+                    id, subjectId, chapterId, title, description, taskType, priority,
+                    status, scheduledDate, scheduledStartTime, estimatedMinutes,
+                    actualMinutesSpent, isBacklog, backlogReferenceId, createdAt, completedAt
+                ) VALUES
+                    (101, 'physics', NULL, 'Backlog Recovery: Moment of Inertia', 'Solve HCV Q1-Q30', 'PROBLEM_SOLVING', 'CRITICAL', 'PENDING', '2026-03-16', NULL, 90, 30, 1, 'bl_partial_1', 1773200000000, NULL),
+                    (102, 'physics', 'phy_11_kinematics', 'Relative Motion Drills', 'Timed problem set', 'REVISION', 'HIGH', 'IN_PROGRESS', '2026-03-15', '18:00', 60, 25, 0, NULL, 1773300000000, NULL),
+                    (103, 'chemistry', 'chem_12_electrochem', 'Nernst Equation Numericals', 'Cleared backlog slot', 'PROBLEM_SOLVING', 'MEDIUM', 'COMPLETED', '2026-03-14', '20:00', 50, 50, 1, 'bl_cleared_2', 1773400000000, 1773500000000)
+                """.trimIndent()
+            )
+            v1Db.execSQL(
+                """
+                INSERT INTO study_logs (id, taskId, subjectId, sessionMinutes, sessionDate, timestamp)
+                VALUES
+                    (201, 102, 'physics', 25, '2026-03-15', 1773560000000),
+                    (202, NULL, 'mathematics', 45, '2026-03-13', 1773400000000),
+                    (203, 103, 'chemistry', 50, '2026-03-14', 1773500000000)
+                """.trimIndent()
+            )
+            v1Db.execSQL(
+                """
+                INSERT INTO chat_messages (id, role, content, timestamp)
+                VALUES
+                    (301, 'user', 'How do I derive parallel axis theorem?', 1773550000000),
+                    (302, 'model', 'Integrate r_perp^2 dm about the displaced axis.', 1773550005000)
+                """.trimIndent()
+            )
+
+            assertEquals(1, v1Db.version)
+            val preMigrationSnapshot = readFullSnapshotFromSqlite(v1Db)
+            assertEquals(expectedSnapshot, preMigrationSnapshot)
+            allTables.forEach { table ->
+                assertEquals(emptyMap<String, IndexMetadata>(), readCustomIndexMetadata(v1Db, table))
+                assertEquals(0, readForeignKeyCount(v1Db, table))
+            }
+            v1Db.close()
+
+            // 2. Run actual Room MIGRATION_1_2 and validate schema against exported 2.json
+            val migratedDb = helper.runMigrationsAndValidate(
+                dbName,
+                2,
+                true,
+                AppDatabase.MIGRATION_1_2
+            )
+            assertEquals(2, migratedDb.version)
+            assertEquals("ok", readIntegrityCheck(migratedDb))
+            allTables.forEach { table ->
+                assertEquals(0, readForeignKeyCount(migratedDb, table))
+            }
+            assertExpectedV2Indices(migratedDb)
+            assertEquals(preMigrationSnapshot, readFullSnapshotFromSqlite(migratedDb))
+            migratedDb.close()
+
+            // 3. Reopen migrated file through real AppDatabase (first open + restart) & compare full DAO snapshots
+            val reopenedDb1 = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
+                .addMigrations(AppDatabase.MIGRATION_1_2)
+                .allowMainThreadQueries()
+                .build()
+            try {
+                val sqlite1 = reopenedDb1.openHelper.readableDatabase
+                assertEquals(2, sqlite1.version)
+                assertEquals("ok", readIntegrityCheck(sqlite1))
+                assertExpectedV2Indices(sqlite1)
+
+                val repo1 = StudyRepository(reopenedDb1)
+                repo1.initializeDatabaseIfEmpty()
+
+                assertEquals(preMigrationSnapshot, readFullSnapshotFromDaos(reopenedDb1))
+                assertEquals(preMigrationSnapshot, readFullSnapshotFromSqlite(sqlite1))
+
+                // Explicitly verify both chapters (including chem_12_electrochem) & indexed DAO queries
+                assertEquals(
+                    listOf("chem_12_electrochem"),
+                    reopenedDb1.chapterDao().getChaptersForSubjectSync("chemistry").map { it.id }
+                )
+                assertEquals(
+                    listOf("phy_11_kinematics"),
+                    reopenedDb1.chapterDao().getChaptersForSubjectSync("physics").map { it.id }
+                )
+                assertEquals(listOf(101L), reopenedDb1.taskDao().getTasksForBacklogSync("bl_partial_1").map { it.id })
+                assertEquals(listOf(101L), reopenedDb1.taskDao().getOverdueActiveBacklogTasksSync("2026-03-17").map { it.id })
+                assertEquals(listOf(201L), reopenedDb1.studyLogDao().getLogsForTask(102L).map { it.id })
+                assertEquals(listOf(203L), reopenedDb1.studyLogDao().getLogsForDate("2026-03-14").first().map { it.id })
+            } finally {
+                reopenedDb1.close()
+            }
+
+            // Simulate closing and reopening the database again (second app launch)
+            val reopenedDb2 = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
+                .addMigrations(AppDatabase.MIGRATION_1_2)
+                .allowMainThreadQueries()
+                .build()
+            try {
+                val sqlite2 = reopenedDb2.openHelper.readableDatabase
+                assertEquals(2, sqlite2.version)
+                assertEquals("ok", readIntegrityCheck(sqlite2))
+                assertExpectedV2Indices(sqlite2)
+                assertEquals(preMigrationSnapshot, readFullSnapshotFromDaos(reopenedDb2))
+                assertEquals(preMigrationSnapshot, readFullSnapshotFromSqlite(sqlite2))
+            } finally {
+                reopenedDb2.close()
+            }
+        } finally {
+            context.deleteDatabase(dbName)
+        }
+    }
+
+    @Test
+    fun roomFailingMigrationTransactionRollsBackSchemaAndPreservesV1Data() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val failDbName = "smartstudy_mig_fail_rollback_${System.nanoTime()}.db"
+        val helper = MigrationTestHelper(
+            InstrumentationRegistry.getInstrumentation(),
+            AppDatabase::class.java
+        )
+        val allTables = listOf(
+            "user_profile",
+            "subjects",
+            "chapters",
+            "tasks",
+            "backlogs",
+            "study_logs",
+            "chat_messages"
+        )
+
+        val expectedPreFailSnapshot = FullDatabaseSnapshot(
+            profiles = listOf(
+                UserProfileEntity(
+                    id = 1L,
+                    displayName = "Rollback Student",
+                    grade = "12",
+                    stream = "PCB",
+                    targetExams = "NEET",
+                    targetYear = 2026,
+                    schoolOrCoaching = "Self",
+                    dailyTargetHours = 6.5f,
+                    productiveTimeSlots = "EARLY_MORNING",
+                    breakPreferenceMinutes = 10,
+                    streakCurrent = 9,
+                    streakLongest = 14,
+                    lastActiveDate = "2026-03-14",
+                    onboardingCompleted = true
+                )
+            ),
+            subjects = listOf(
+                SubjectEntity("biology", "Biology", "#22C55E", "leaf", 8, 2, 5)
+            ),
+            chapters = listOf(
+                ChapterEntity(
+                    id = "bio_12_genetics",
+                    subjectId = "biology",
+                    name = "Genetics",
+                    classLevel = "12",
+                    weightageInTargetExam = "HIGH",
+                    status = "THEORY_IN_PROGRESS",
+                    confidenceLevel = 3,
+                    keyFormulaSummary = "3:1 monohybrid ratio"
+                )
+            ),
+            backlogs = listOf(
+                BacklogEntity(
+                    id = "bl_rollback_1",
+                    subjectId = "biology",
+                    chapterName = "Molecular Basis of Inheritance",
+                    topicTitle = "Lac Operon",
+                    urgency = "HIGH",
+                    difficulty = "HARD",
+                    estimatedHoursToClear = 2.5f,
+                    recoveredHours = 1.0f,
+                    status = "PARTIALLY_RECOVERED",
+                    scheduledRecoveryDate = null,
+                    createdReason = "MISSED_DEADLINE",
+                    createdAt = 1773350000000L
+                )
+            ),
+            tasks = listOf(
+                TaskEntity(
+                    id = 501L,
+                    subjectId = "biology",
+                    chapterId = "bio_12_genetics",
+                    title = "Mendel Laws Notes",
+                    description = "Complete NCERT summary",
+                    taskType = "THEORY",
+                    priority = "HIGH",
+                    status = "COMPLETED",
+                    scheduledDate = "2026-03-14",
+                    scheduledStartTime = "09:00",
+                    estimatedMinutes = 45,
+                    actualMinutesSpent = 45,
+                    isBacklog = false,
+                    backlogReferenceId = null,
+                    createdAt = 1773400000000L,
+                    completedAt = 1773405000000L
+                ),
+                TaskEntity(
+                    id = 502L,
+                    subjectId = "biology",
+                    chapterId = null,
+                    title = "Lac Operon Revision",
+                    description = "",
+                    taskType = "REVISION",
+                    priority = "CRITICAL",
+                    status = "PENDING",
+                    scheduledDate = "2026-03-15",
+                    scheduledStartTime = null,
+                    estimatedMinutes = 60,
+                    actualMinutesSpent = 15,
+                    isBacklog = true,
+                    backlogReferenceId = "bl_rollback_1",
+                    createdAt = 1773410000000L,
+                    completedAt = null
+                )
+            ),
+            studyLogs = listOf(
+                StudyLogEntity(
+                    id = 601L,
+                    taskId = 501L,
+                    subjectId = "biology",
+                    sessionMinutes = 45,
+                    sessionDate = "2026-03-14",
+                    timestamp = 1773405000000L
+                ),
+                StudyLogEntity(
+                    id = 602L,
+                    taskId = null,
+                    subjectId = "biology",
+                    sessionMinutes = 20,
+                    sessionDate = "2026-03-13",
+                    timestamp = 1773320000000L
+                )
+            ),
+            chatMessages = listOf(
+                ChatMessageEntity(
+                    id = 701L,
+                    role = "user",
+                    content = "Summarize incomplete dominance.",
+                    timestamp = 1773406000000L
+                ),
+                ChatMessageEntity(
+                    id = 702L,
+                    role = "model",
+                    content = "Heterozygotes show an intermediate phenotype (1:2:1).",
+                    timestamp = 1773406005000L
+                )
+            )
+        )
+
+        try {
+            val v1Db = helper.createDatabase(failDbName, 1)
+            v1Db.execSQL(
+                """
+                INSERT INTO user_profile (
+                    id, displayName, grade, stream, targetExams, targetYear,
+                    schoolOrCoaching, dailyTargetHours, productiveTimeSlots,
+                    breakPreferenceMinutes, streakCurrent, streakLongest,
+                    lastActiveDate, onboardingCompleted
+                ) VALUES (
+                    1, 'Rollback Student', '12', 'PCB', 'NEET', 2026,
+                    'Self', 6.5, 'EARLY_MORNING', 10, 9, 14, '2026-03-14', 1
+                )
+                """.trimIndent()
+            )
+            v1Db.execSQL(
+                "INSERT INTO subjects (id, name, colorHex, iconName, totalChapters, completedChapters, priorityScore) VALUES ('biology', 'Biology', '#22C55E', 'leaf', 8, 2, 5)"
+            )
+            v1Db.execSQL(
+                "INSERT INTO chapters (id, subjectId, name, classLevel, weightageInTargetExam, status, confidenceLevel, keyFormulaSummary) VALUES ('bio_12_genetics', 'biology', 'Genetics', '12', 'HIGH', 'THEORY_IN_PROGRESS', 3, '3:1 monohybrid ratio')"
+            )
+            v1Db.execSQL(
+                """
+                INSERT INTO backlogs (
+                    id, subjectId, chapterName, topicTitle, urgency, difficulty,
+                    estimatedHoursToClear, recoveredHours, status, scheduledRecoveryDate,
+                    createdReason, createdAt
+                ) VALUES (
+                    'bl_rollback_1', 'biology', 'Molecular Basis of Inheritance', 'Lac Operon',
+                    'HIGH', 'HARD', 2.5, 1.0, 'PARTIALLY_RECOVERED', NULL, 'MISSED_DEADLINE', 1773350000000
+                )
+                """.trimIndent()
+            )
+            v1Db.execSQL(
+                """
+                INSERT INTO tasks (
+                    id, subjectId, chapterId, title, description, taskType, priority,
+                    status, scheduledDate, scheduledStartTime, estimatedMinutes,
+                    actualMinutesSpent, isBacklog, backlogReferenceId, createdAt, completedAt
+                ) VALUES
+                    (501, 'biology', 'bio_12_genetics', 'Mendel Laws Notes', 'Complete NCERT summary', 'THEORY', 'HIGH', 'COMPLETED', '2026-03-14', '09:00', 45, 45, 0, NULL, 1773400000000, 1773405000000),
+                    (502, 'biology', NULL, 'Lac Operon Revision', '', 'REVISION', 'CRITICAL', 'PENDING', '2026-03-15', NULL, 60, 15, 1, 'bl_rollback_1', 1773410000000, NULL)
+                """.trimIndent()
+            )
+            v1Db.execSQL(
+                """
+                INSERT INTO study_logs (id, taskId, subjectId, sessionMinutes, sessionDate, timestamp)
+                VALUES
+                    (601, 501, 'biology', 45, '2026-03-14', 1773405000000),
+                    (602, NULL, 'biology', 20, '2026-03-13', 1773320000000)
+                """.trimIndent()
+            )
+            v1Db.execSQL(
+                """
+                INSERT INTO chat_messages (id, role, content, timestamp)
+                VALUES
+                    (701, 'user', 'Summarize incomplete dominance.', 1773406000000),
+                    (702, 'model', 'Heterozygotes show an intermediate phenotype (1:2:1).', 1773406005000)
+                """.trimIndent()
+            )
+            val preFailSnapshot = readFullSnapshotFromSqlite(v1Db)
+            assertEquals(expectedPreFailSnapshot, preFailSnapshot)
+            v1Db.close()
+
+            val failingMigration = object : Migration(1, 2) {
+                override fun migrate(db: SupportSQLiteDatabase) {
+                    db.execSQL(
+                        "CREATE INDEX IF NOT EXISTS `idx_chapters_subject_id` ON `chapters` (`subjectId`)"
+                    )
+                    throw IllegalStateException("Simulated v1->v2 migration crash")
+                }
+            }
+
+            val migrationResult = runCatching {
+                helper.runMigrationsAndValidate(failDbName, 2, true, failingMigration)
+            }
+            assertTrue(migrationResult.exceptionOrNull() is IllegalStateException)
+
+            // Inspect the isolated file directly at v1 to confirm SQLite transaction rolled back cleanly
+            fun openRawV1Helper(): SupportSQLiteOpenHelper {
+                return FrameworkSQLiteOpenHelperFactory().create(
+                    SupportSQLiteOpenHelper.Configuration.builder(context)
+                        .name(failDbName)
+                        .callback(object : SupportSQLiteOpenHelper.Callback(1) {
+                            override fun onCreate(db: SupportSQLiteDatabase) {
+                                throw AssertionError("Existing v1 DB should not trigger onCreate")
+                            }
+
+                            override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {
+                                throw AssertionError("Unexpected version upgrade during inspection")
+                            }
+                        })
+                        .build()
+                )
+            }
+
+            val rawHelper1 = openRawV1Helper()
+            try {
+                val rawDb = rawHelper1.readableDatabase
+                assertEquals(1, rawDb.version)
+                assertEquals("ok", readIntegrityCheck(rawDb))
+                allTables.forEach { table ->
+                    assertEquals(emptyMap<String, IndexMetadata>(), readCustomIndexMetadata(rawDb, table))
+                    assertEquals(0, readForeignKeyCount(rawDb, table))
+                }
+                assertEquals(preFailSnapshot, readFullSnapshotFromSqlite(rawDb))
+            } finally {
+                rawHelper1.close()
+            }
+
+            // Reopen and query the rolled-back v1 database a second time to verify continued usability
+            val rawHelper2 = openRawV1Helper()
+            try {
+                val reopenedRawDb = rawHelper2.writableDatabase
+                assertEquals(1, reopenedRawDb.version)
+                assertEquals("ok", readIntegrityCheck(reopenedRawDb))
+                assertEquals(preFailSnapshot, readFullSnapshotFromSqlite(reopenedRawDb))
+            } finally {
+                rawHelper2.close()
+            }
+        } finally {
+            context.deleteDatabase(failDbName)
+        }
+    }
+
+    @Test
+    fun roomFreshV2InstallInitializesAllTablesCleanly() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val freshDbName = "smartstudy_fresh_v2_${System.nanoTime()}.db"
+        val freshDb = Room.databaseBuilder(context, AppDatabase::class.java, freshDbName)
+            .addMigrations(AppDatabase.MIGRATION_1_2)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val sqliteDb = freshDb.openHelper.writableDatabase
+            assertEquals(2, sqliteDb.version)
+            assertEquals("ok", readIntegrityCheck(sqliteDb))
+            assertExpectedV2Indices(sqliteDb)
+            listOf(
+                "user_profile",
+                "subjects",
+                "chapters",
+                "tasks",
+                "backlogs",
+                "study_logs",
+                "chat_messages"
+            ).forEach { table ->
+                assertEquals(0, readForeignKeyCount(sqliteDb, table))
+            }
+
+            val freshRepo = StudyRepository(freshDb)
+            freshRepo.initializeDatabaseIfEmpty()
+
+            assertNotNull(freshDb.userProfileDao().getProfile())
+            assertTrue(freshDb.subjectDao().getAllSubjectsSync().isNotEmpty())
+            assertTrue(freshDb.chapterDao().getAllChaptersSync().isNotEmpty())
+            assertTrue(freshDb.taskDao().getAllTasks().first().isNotEmpty())
+        } finally {
+            freshDb.close()
+            context.deleteDatabase(freshDbName)
+        }
+    }
 }
+
 
 

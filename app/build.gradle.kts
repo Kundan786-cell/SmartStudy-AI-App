@@ -65,6 +65,7 @@ android {
   }
   testOptions { unitTests { isIncludeAndroidResources = true } }
   sourceSets {
+    getByName("debug").assets.directories.add("$projectDir/schemas")
     getByName("androidTest").assets.directories.add("$projectDir/schemas")
     getByName("test").resources.directories.add("$projectDir/schemas")
   }

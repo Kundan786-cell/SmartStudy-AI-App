@@ -1,6 +1,7 @@
 package com.example.data.model
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
 @Entity(tableName = "user_profile")
@@ -32,7 +33,12 @@ data class SubjectEntity(
     val priorityScore: Int // 1 (lowest) to 5 (highest urgency)
 )
 
-@Entity(tableName = "chapters")
+@Entity(
+    tableName = "chapters",
+    indices = [
+        Index(value = ["subjectId"], name = "idx_chapters_subject_id")
+    ]
+)
 data class ChapterEntity(
     @PrimaryKey val id: String,
     val subjectId: String,
@@ -44,7 +50,14 @@ data class ChapterEntity(
     val keyFormulaSummary: String = ""
 )
 
-@Entity(tableName = "tasks")
+@Entity(
+    tableName = "tasks",
+    indices = [
+        Index(value = ["scheduledDate"], name = "idx_tasks_scheduled_date"),
+        Index(value = ["backlogReferenceId"], name = "idx_tasks_backlog_reference_id"),
+        Index(value = ["status", "scheduledDate"], name = "idx_tasks_status_scheduled_date")
+    ]
+)
 data class TaskEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val subjectId: String,
@@ -80,7 +93,13 @@ data class BacklogEntity(
     val createdAt: Long = System.currentTimeMillis()
 )
 
-@Entity(tableName = "study_logs")
+@Entity(
+    tableName = "study_logs",
+    indices = [
+        Index(value = ["taskId"], name = "idx_study_logs_task_id"),
+        Index(value = ["sessionDate"], name = "idx_study_logs_session_date")
+    ]
+)
 data class StudyLogEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val taskId: Long? = null,
