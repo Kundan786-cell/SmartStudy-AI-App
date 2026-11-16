@@ -2,6 +2,7 @@ package com.example
 
 import android.app.Application
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.database.sqlite.SQLiteConstraintException
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -68,6 +69,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
+import org.xmlpull.v1.XmlPullParser
 import java.io.File
 import java.time.LocalDate
 
@@ -3564,6 +3566,181 @@ class RoomDataIntegrityTest {
         } finally {
             freshDb.close()
             context.deleteDatabase(freshDbName)
+        }
+    }
+
+    @Test
+    fun osBackupPolicyManifestDisablesAutoBackupAndWiresBothRuleFiles() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val appInfo = context.packageManager.getApplicationInfo(context.packageName, 0)
+
+        assertEquals("com.aistudio.smartstudy.kxvpqm", context.packageName)
+        assertEquals(0, appInfo.flags and ApplicationInfo.FLAG_ALLOW_BACKUP)
+        assertNull(appInfo.backupAgentName)
+
+        var foundApplicationTag = false
+        var allowBackupAttr: Boolean? = null
+        var fullBackupContentResId = 0
+        var dataExtractionRulesResId = 0
+
+        context.assets.openXmlResourceParser("AndroidManifest.xml").use { parser ->
+            val androidNs = "http://schemas.android.com/apk/res/android"
+            var eventType = parser.eventType
+            while (eventType != XmlPullParser.END_DOCUMENT) {
+                if (eventType == XmlPullParser.START_TAG && parser.name == "application") {
+                    foundApplicationTag = true
+                    allowBackupAttr = parser.getAttributeBooleanValue(androidNs, "allowBackup", true)
+                    fullBackupContentResId = parser.getAttributeResourceValue(androidNs, "fullBackupContent", 0)
+                    dataExtractionRulesResId = parser.getAttributeResourceValue(androidNs, "dataExtractionRules", 0)
+                    break
+                }
+                eventType = parser.next()
+            }
+        }
+
+        assertTrue("Expected <application> in merged AndroidManifest.xml", foundApplicationTag)
+        assertEquals(false, allowBackupAttr)
+        assertEquals(R.xml.backup_rules, fullBackupContentResId)
+        assertEquals(R.xml.data_extraction_rules, dataExtractionRulesResId)
+    }
+
+    @Test
+    fun api24To30BackupRulesExplicitlyExcludeAllStorageDomainsWithoutIncludes() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val expectedDomains = setOf(
+            "root",
+            "file",
+            "database",
+            "sharedpref",
+            "external",
+            "device_root",
+            "device_file",
+            "device_database",
+            "device_sharedpref"
+        )
+        val excludedPathsByDomain = mutableMapOf<String, MutableList<String>>()
+        var rootTagName: String? = null
+        var includeCount = 0
+
+        context.resources.getXml(R.xml.backup_rules).use { parser ->
+            var eventType = parser.eventType
+            while (eventType != XmlPullParser.END_DOCUMENT) {
+                if (eventType == XmlPullParser.START_TAG) {
+                    if (rootTagName == null) {
+                        rootTagName = parser.name
+                    }
+                    when (parser.name) {
+                        "include" -> includeCount++
+                        "exclude" -> {
+                            val domain = parser.getAttributeValue(null, "domain")
+                            val path = parser.getAttributeValue(null, "path")
+                            assertNotNull("Exclude rule must define domain", domain)
+                            assertNotNull("Exclude rule must define path", path)
+                            excludedPathsByDomain.getOrPut(domain) { mutableListOf() }.add(path)
+                        }
+                    }
+                }
+                eventType = parser.next()
+            }
+        }
+
+        assertEquals("full-backup-content", rootTagName)
+        assertEquals("No <include> elements allowed in backup_rules.xml", 0, includeCount)
+        assertEquals(expectedDomains, excludedPathsByDomain.keys)
+        expectedDomains.forEach { domain ->
+            assertTrue(
+                "Expected path='.' exclusion for domain '$domain' in backup_rules.xml",
+                excludedPathsByDomain[domain]?.contains(".") == true
+            )
+        }
+    }
+
+    @Test
+    fun api31PlusDataExtractionRulesExplicitlyExcludeCloudBackupAndDeviceTransferWithoutIncludes() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val expectedDomains = setOf(
+            "root",
+            "file",
+            "database",
+            "sharedpref",
+            "external",
+            "device_root",
+            "device_file",
+            "device_database",
+            "device_sharedpref"
+        )
+        var rootTagName: String? = null
+        var hasCloudBackup = false
+        var hasDeviceTransfer = false
+        var disableIfNoEncryptionCapabilities: String? = null
+        var totalIncludeCount = 0
+        var orphanExcludeCount = 0
+        val cloudExcludes = mutableMapOf<String, MutableList<String>>()
+        val d2dExcludes = mutableMapOf<String, MutableList<String>>()
+
+        var currentSection: String? = null
+        context.resources.getXml(R.xml.data_extraction_rules).use { parser ->
+            var eventType = parser.eventType
+            while (eventType != XmlPullParser.END_DOCUMENT) {
+                when (eventType) {
+                    XmlPullParser.START_TAG -> {
+                        if (rootTagName == null) {
+                            rootTagName = parser.name
+                        }
+                        when (parser.name) {
+                            "cloud-backup" -> {
+                                hasCloudBackup = true
+                                currentSection = "cloud-backup"
+                                disableIfNoEncryptionCapabilities = parser.getAttributeValue(
+                                    null,
+                                    "disableIfNoEncryptionCapabilities"
+                                )
+                            }
+                            "device-transfer" -> {
+                                hasDeviceTransfer = true
+                                currentSection = "device-transfer"
+                            }
+                            "include" -> totalIncludeCount++
+                            "exclude" -> {
+                                val domain = parser.getAttributeValue(null, "domain")
+                                val path = parser.getAttributeValue(null, "path")
+                                assertNotNull("Exclude rule must define domain", domain)
+                                assertNotNull("Exclude rule must define path", path)
+                                when (currentSection) {
+                                    "cloud-backup" -> cloudExcludes.getOrPut(domain) { mutableListOf() }.add(path)
+                                    "device-transfer" -> d2dExcludes.getOrPut(domain) { mutableListOf() }.add(path)
+                                    else -> orphanExcludeCount++
+                                }
+                            }
+                        }
+                    }
+                    XmlPullParser.END_TAG -> {
+                        if (parser.name == "cloud-backup" || parser.name == "device-transfer") {
+                            currentSection = null
+                        }
+                    }
+                }
+                eventType = parser.next()
+            }
+        }
+
+        assertEquals("data-extraction-rules", rootTagName)
+        assertTrue("Expected <cloud-backup> section", hasCloudBackup)
+        assertTrue("Expected <device-transfer> section", hasDeviceTransfer)
+        assertEquals("true", disableIfNoEncryptionCapabilities)
+        assertEquals("No <include> elements allowed in data_extraction_rules.xml", 0, totalIncludeCount)
+        assertEquals(0, orphanExcludeCount)
+        assertEquals(expectedDomains, cloudExcludes.keys)
+        assertEquals(expectedDomains, d2dExcludes.keys)
+        expectedDomains.forEach { domain ->
+            assertTrue(
+                "Expected path='.' exclusion for domain '$domain' in <cloud-backup>",
+                cloudExcludes[domain]?.contains(".") == true
+            )
+            assertTrue(
+                "Expected path='.' exclusion for domain '$domain' in <device-transfer>",
+                d2dExcludes[domain]?.contains(".") == true
+            )
         }
     }
 }

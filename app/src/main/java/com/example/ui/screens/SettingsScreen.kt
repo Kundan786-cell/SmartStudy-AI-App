@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -14,20 +15,30 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.R
 import com.example.data.ai.GeminiClient
+import com.example.data.export.CleanupStatus
+import com.example.data.export.StudyExportResult
 import com.example.data.model.UserProfileEntity
 import com.example.ui.theme.CyanSecondary
 import com.example.ui.theme.IndigoPrimary
+import com.example.ui.theme.StatusCritical
 import com.example.ui.theme.StatusSuccess
 
 @Composable
 fun SettingsScreen(
     profile: UserProfileEntity?,
     onUpdateProfile: (UserProfileEntity) -> Unit,
-    onResetOnboarding: () -> Unit
+    onResetOnboarding: () -> Unit,
+    isExportingData: Boolean = false,
+    isExportPickerPending: Boolean = false,
+    exportResult: StudyExportResult? = null,
+    onRequestExport: () -> Unit = {},
+    onDismissExportFeedback: () -> Unit = {}
 ) {
     var displayName by remember(profile) { mutableStateOf(profile?.displayName ?: "Student") }
     var dailyHours by remember(profile) { mutableFloatStateOf(profile?.dailyTargetHours ?: 6.5f) }
@@ -208,6 +219,187 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                }
+            }
+        }
+
+        // Manual Versioned JSON Export
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(CyanSecondary.copy(alpha = 0.2f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Download,
+                                contentDescription = null,
+                                tint = CyanSecondary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column {
+                            Text(
+                                text = stringResource(R.string.settings_export_section_title),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "Format v1 • Read-only snapshot",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = stringResource(R.string.settings_export_section_subtitle),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    val isExportBusy = isExportingData || isExportPickerPending
+                    Button(
+                        onClick = onRequestExport,
+                        enabled = !isExportBusy,
+                        colors = ButtonDefaults.buttonColors(containerColor = IndigoPrimary),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("export_json_button")
+                    ) {
+                        if (isExportBusy) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = Color.White
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = stringResource(
+                                    if (isExportingData) R.string.settings_export_in_progress
+                                    else R.string.settings_export_choosing_destination
+                                ),
+                                fontWeight = FontWeight.Bold
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.FileUpload,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = stringResource(R.string.settings_export_button_label),
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    exportResult?.let { result ->
+                        val (accentColor, titleText, detailText) = when (result) {
+                            is StudyExportResult.Success -> {
+                                val counts = result.recordCounts
+                                Triple(
+                                    StatusSuccess,
+                                    "Backup Exported (${counts.totalRecords} records)",
+                                    buildString {
+                                        if (!result.fileName.isNullOrBlank()) {
+                                            append("File: ${result.fileName}\n")
+                                        }
+                                        append(
+                                            "Format v${result.formatVersion} • Room schema v${result.roomSchemaVersion} • ${result.byteCount} bytes\n"
+                                        )
+                                        append(
+                                            "Profiles: ${counts.userProfiles}, Subjects: ${counts.subjects}, Chapters: ${counts.chapters}, Tasks: ${counts.tasks}, Backlogs: ${counts.backlogs}, Logs: ${counts.studyLogs}, Chats: ${counts.chatMessages}"
+                                        )
+                                    }
+                                )
+                            }
+                            StudyExportResult.Cancelled -> Triple(
+                                CyanSecondary,
+                                "Export Cancelled",
+                                stringResource(R.string.settings_export_cancelled)
+                            )
+                            is StudyExportResult.Failure -> {
+                                val failureDetail = if (
+                                    result.cleanupStatus == CleanupStatus.DELETED_INCOMPLETE_DESTINATION &&
+                                    !result.cleanupNote.isNullOrBlank()
+                                ) {
+                                    "${result.message}\n${result.cleanupNote}"
+                                } else {
+                                    result.message
+                                }
+                                Triple(
+                                    StatusCritical,
+                                    "Export Failed",
+                                    failureDetail
+                                )
+                            }
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = accentColor.copy(alpha = 0.12f),
+                            border = BorderStroke(1.dp, accentColor.copy(alpha = 0.5f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("export_feedback_banner")
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = titleText,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.Bold,
+                                        color = accentColor
+                                    )
+                                    TextButton(
+                                        onClick = onDismissExportFeedback,
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("dismiss_export_feedback_button")
+                                    ) {
+                                        Text(stringResource(R.string.settings_export_dismiss))
+                                    }
+                                }
+                                Text(
+                                    text = detailText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = if (result is StudyExportResult.Failure) {
+                                        Modifier.testTag("export_error_message")
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }

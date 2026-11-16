@@ -3,8 +3,10 @@ package com.example
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -16,6 +18,7 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -94,8 +97,21 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
     val isPomodoroRunning by viewModel.isPomodoroRunning.collectAsStateWithLifecycle()
     val hasActivePomodoroSession by viewModel.hasActivePomodoroSession.collectAsStateWithLifecycle()
     val taskDialogState by viewModel.taskDialogState.collectAsStateWithLifecycle()
+    val isExportingData by viewModel.isExportingData.collectAsStateWithLifecycle()
+    val isExportPickerPending by viewModel.isExportPickerPending.collectAsStateWithLifecycle()
+    val exportResult by viewModel.exportResult.collectAsStateWithLifecycle()
 
-    var currentScreen by remember { mutableStateOf(ScreenTab.DASHBOARD) }
+    val createDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            viewModel.exportStudyDataToUri(uri)
+        } else {
+            viewModel.onExportDestinationCancelled()
+        }
+    }
+
+    var currentScreen by rememberSaveable { mutableStateOf(ScreenTab.DASHBOARD) }
     var showPomodoroDialog by remember { mutableStateOf(false) }
 
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -510,7 +526,22 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                     },
                     onResetOnboarding = {
                         viewModel.resetOnboarding()
-                    }
+                    },
+                    isExportingData = isExportingData,
+                    isExportPickerPending = isExportPickerPending,
+                    exportResult = exportResult,
+                    onRequestExport = {
+                        viewModel.requestExportLaunch()?.let { suggestedName ->
+                            runCatching {
+                                createDocumentLauncher.launch(suggestedName)
+                            }.onFailure { throwable ->
+                                viewModel.onExportPickerLaunchFailed(
+                                    "Unable to open file picker: ${throwable.message ?: "no document picker available"}."
+                                )
+                            }
+                        }
+                    },
+                    onDismissExportFeedback = { viewModel.dismissExportFeedback() }
                 )
             }
         }

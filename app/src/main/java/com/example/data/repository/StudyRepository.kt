@@ -19,6 +19,8 @@ data class SyllabusSubjectStats(
 
 class StudyRepository(private val database: AppDatabase) {
 
+    internal fun getDatabase(): AppDatabase = database
+
     private val userProfileDao = database.userProfileDao()
     private val subjectDao = database.subjectDao()
     private val chapterDao = database.chapterDao()

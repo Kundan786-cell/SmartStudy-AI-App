@@ -1,3 +1,10 @@
 <resources>
     <string name="app_name">SmartStudy AI</string>
+    <string name="settings_export_section_title">Local Data Backup (JSON)</string>
+    <string name="settings_export_section_subtitle">Export your profile, subjects, chapters, tasks, backlogs, study logs, and AI mentor history to a versioned JSON file on your device.</string>
+    <string name="settings_export_button_label">Export Study Data (JSON)</string>
+    <string name="settings_export_choosing_destination">Choosing Destination…</string>
+    <string name="settings_export_in_progress">Preparing &amp; Validating Export…</string>
+    <string name="settings_export_cancelled">Export cancelled. No file was written and your local study records are unchanged.</string>
+    <string name="settings_export_dismiss">Dismiss</string>
 </resources>

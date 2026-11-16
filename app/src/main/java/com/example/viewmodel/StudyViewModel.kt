@@ -1,10 +1,14 @@
 package com.example.viewmodel
 
 import android.app.Application
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.viewModelScope
 import com.example.data.db.AppDatabase
+import com.example.data.export.StudyDataExporter
+import com.example.data.export.StudyExportFailureReason
+import com.example.data.export.StudyExportResult
 import com.example.data.model.*
 import com.example.data.repository.BacklogCommitResult
 import com.example.data.repository.BacklogRecoveryManager
@@ -34,13 +38,15 @@ data class TaskDialogState(
 class StudyViewModel internal constructor(
     application: Application,
     private val repository: StudyRepository,
-    autoInitialize: Boolean = true
+    autoInitialize: Boolean = true,
+    private val dataExporter: StudyDataExporter? = null
 ) : AndroidViewModel(application) {
 
     constructor(application: Application) : this(
         application = application,
         repository = StudyRepository(AppDatabase.getDatabase(application)),
-        autoInitialize = true
+        autoInitialize = true,
+        dataExporter = null
     )
 
     val userProfile: StateFlow<UserProfileEntity?> = repository.getProfileFlow()
@@ -125,6 +131,15 @@ class StudyViewModel internal constructor(
 
     private val _hasActivePomodoroSession = MutableStateFlow(false)
     val hasActivePomodoroSession: StateFlow<Boolean> = _hasActivePomodoroSession.asStateFlow()
+
+    private val _isExportingData = MutableStateFlow(false)
+    val isExportingData: StateFlow<Boolean> = _isExportingData.asStateFlow()
+
+    private val _isExportPickerPending = MutableStateFlow(false)
+    val isExportPickerPending: StateFlow<Boolean> = _isExportPickerPending.asStateFlow()
+
+    private val _exportResult = MutableStateFlow<StudyExportResult?>(null)
+    val exportResult: StateFlow<StudyExportResult?> = _exportResult.asStateFlow()
 
     private var pomodoroJob: Job? = null
 
@@ -510,6 +525,52 @@ class StudyViewModel internal constructor(
         _pomodoroRemainingSeconds.value = _pomodoroTotalSeconds.value
         _activePomodoroTask.value = null
         _activePomodoroSubjectId.value = "general"
+    }
+
+    fun suggestedExportFileName(): String = StudyDataExporter.buildDefaultExportFileName()
+
+    fun requestExportLaunch(): String? {
+        if (_isExportPickerPending.value || _isExportingData.value) return null
+        _isExportPickerPending.value = true
+        _exportResult.value = null
+        return suggestedExportFileName()
+    }
+
+    fun onExportPickerLaunchFailed(message: String) {
+        _isExportPickerPending.value = false
+        _exportResult.value = StudyExportResult.Failure(
+            reason = StudyExportFailureReason.STORAGE_WRITE_ERROR,
+            message = message
+        )
+    }
+
+    fun onExportDestinationCancelled() {
+        _isExportPickerPending.value = false
+        _exportResult.value = StudyExportResult.Cancelled
+    }
+
+    fun dismissExportFeedback() {
+        _exportResult.value = null
+    }
+
+    fun exportStudyDataToUri(destinationUri: Uri) {
+        if (_isExportingData.value) return
+        _isExportPickerPending.value = false
+        _isExportingData.value = true
+        _exportResult.value = null
+        val app = getApplication<Application>()
+        val exporter = dataExporter ?: StudyDataExporter(
+            database = repository.getDatabase(),
+            context = app
+        )
+        viewModelScope.launch {
+            try {
+                _exportResult.value = exporter.exportToUri(app.contentResolver, destinationUri)
+            } finally {
+                _isExportingData.value = false
+                _isExportPickerPending.value = false
+            }
+        }
     }
 
     companion object {
