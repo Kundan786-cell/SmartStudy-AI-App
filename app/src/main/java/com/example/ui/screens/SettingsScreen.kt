@@ -24,16 +24,20 @@ import com.example.data.ai.GeminiClient
 import com.example.data.export.CleanupStatus
 import com.example.data.export.StudyExportResult
 import com.example.data.model.UserProfileEntity
+import com.example.data.preferences.ThemeMode
 import com.example.ui.theme.CyanSecondary
 import com.example.ui.theme.IndigoPrimary
 import com.example.ui.theme.StatusCritical
 import com.example.ui.theme.StatusSuccess
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
     profile: UserProfileEntity?,
     onUpdateProfile: (UserProfileEntity) -> Unit,
     onResetOnboarding: () -> Unit,
+    themeMode: ThemeMode = ThemeMode.SYSTEM,
+    onSelectThemeMode: (ThemeMode) -> Unit = {},
     isExportingData: Boolean = false,
     isExportPickerPending: Boolean = false,
     exportResult: StudyExportResult? = null,
@@ -62,10 +66,150 @@ fun SettingsScreen(
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "Configure study goals, coaching, and AI integrations",
+                    text = "Configure study goals, coaching, appearance, and backups",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+            }
+        }
+
+        // Appearance & Theme Selector Card
+        item {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_appearance_card"),
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    val activeIcon = when (themeMode) {
+                        ThemeMode.LIGHT -> Icons.Default.LightMode
+                        ThemeMode.DARK -> Icons.Default.DarkMode
+                        ThemeMode.SYSTEM -> Icons.Default.Contrast
+                    }
+                    val activeDescription = when (themeMode) {
+                        ThemeMode.LIGHT -> stringResource(R.string.settings_theme_desc_light)
+                        ThemeMode.DARK -> stringResource(R.string.settings_theme_desc_dark)
+                        ThemeMode.SYSTEM -> stringResource(R.string.settings_theme_desc_system)
+                    }
+                    val activeBadgeText = when (themeMode) {
+                        ThemeMode.LIGHT -> stringResource(R.string.settings_theme_light).uppercase()
+                        ThemeMode.DARK -> stringResource(R.string.settings_theme_dark).uppercase()
+                        ThemeMode.SYSTEM -> stringResource(R.string.settings_theme_system).uppercase()
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(IndigoPrimary.copy(alpha = 0.18f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = activeIcon,
+                                    contentDescription = stringResource(R.string.settings_appearance_title),
+                                    tint = IndigoPrimary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column {
+                                Text(
+                                    text = stringResource(R.string.settings_appearance_title),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = activeDescription,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.testTag("settings_theme_status")
+                                )
+                            }
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(IndigoPrimary.copy(alpha = 0.15f))
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = activeBadgeText,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = IndigoPrimary
+                            )
+                        }
+                    }
+
+                    val themeOptions = listOf(
+                        Triple(
+                            ThemeMode.LIGHT,
+                            stringResource(R.string.settings_theme_light),
+                            Icons.Default.LightMode to "theme_option_light"
+                        ),
+                        Triple(
+                            ThemeMode.DARK,
+                            stringResource(R.string.settings_theme_dark),
+                            Icons.Default.DarkMode to "theme_option_dark"
+                        ),
+                        Triple(
+                            ThemeMode.SYSTEM,
+                            stringResource(R.string.settings_theme_system),
+                            Icons.Default.Contrast to "theme_option_system"
+                        )
+                    )
+
+                    SingleChoiceSegmentedButtonRow(
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        themeOptions.forEachIndexed { index, (mode, label, iconAndTag) ->
+                            val (optionIcon, optionTag) = iconAndTag
+                            SegmentedButton(
+                                selected = themeMode == mode,
+                                onClick = { onSelectThemeMode(mode) },
+                                shape = SegmentedButtonDefaults.itemShape(
+                                    index = index,
+                                    count = themeOptions.size
+                                ),
+                                icon = {
+                                    SegmentedButtonDefaults.Icon(active = themeMode == mode) {
+                                        Icon(
+                                            imageVector = optionIcon,
+                                            contentDescription = label,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag(optionTag)
+                            ) {
+                                Text(
+                                    text = label,
+                                    fontWeight = if (themeMode == mode) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
 

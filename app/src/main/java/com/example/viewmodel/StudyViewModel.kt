@@ -10,6 +10,8 @@ import com.example.data.export.StudyDataExporter
 import com.example.data.export.StudyExportFailureReason
 import com.example.data.export.StudyExportResult
 import com.example.data.model.*
+import com.example.data.preferences.ThemeMode
+import com.example.data.preferences.ThemePreferencesRepository
 import com.example.data.repository.BacklogCommitResult
 import com.example.data.repository.BacklogRecoveryManager
 import com.example.data.repository.BacklogRecoveryPlanResult
@@ -39,15 +41,20 @@ class StudyViewModel internal constructor(
     application: Application,
     private val repository: StudyRepository,
     autoInitialize: Boolean = true,
-    private val dataExporter: StudyDataExporter? = null
+    private val dataExporter: StudyDataExporter? = null,
+    private val themePreferencesRepository: ThemePreferencesRepository = ThemePreferencesRepository(application)
 ) : AndroidViewModel(application) {
 
     constructor(application: Application) : this(
         application = application,
         repository = StudyRepository(AppDatabase.getDatabase(application)),
         autoInitialize = true,
-        dataExporter = null
+        dataExporter = null,
+        themePreferencesRepository = ThemePreferencesRepository(application)
     )
+
+    val themeMode: StateFlow<ThemeMode> = themePreferencesRepository.themeModeFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, ThemeMode.SYSTEM)
 
     val userProfile: StateFlow<UserProfileEntity?> = repository.getProfileFlow()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
@@ -150,6 +157,12 @@ class StudyViewModel internal constructor(
                 repository.reconcileSubjectCounts()
                 repository.reconcileStreakForToday()
             }
+        }
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        viewModelScope.launch {
+            themePreferencesRepository.setThemeMode(mode)
         }
     }
 

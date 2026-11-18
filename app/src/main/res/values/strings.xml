@@ -7,4 +7,12 @@
     <string name="settings_export_in_progress">Preparing &amp; Validating Export…</string>
     <string name="settings_export_cancelled">Export cancelled. No file was written and your local study records are unchanged.</string>
     <string name="settings_export_dismiss">Dismiss</string>
+    <string name="settings_appearance_title">Appearance</string>
+    <string name="settings_appearance_subtitle">Switch between Light, Dark, or Device Default themes</string>
+    <string name="settings_theme_light">Light</string>
+    <string name="settings_theme_dark">Dark</string>
+    <string name="settings_theme_system">System</string>
+    <string name="settings_theme_desc_light">Bright daylight palette is active</string>
+    <string name="settings_theme_desc_dark">Deep obsidian slate palette is active</string>
+    <string name="settings_theme_desc_system">Follows your device display setting</string>
 </resources>

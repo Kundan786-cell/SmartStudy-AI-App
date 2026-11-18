@@ -2,6 +2,7 @@ package com.example
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -10,6 +11,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -62,8 +64,34 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            MyApplicationTheme {
-                SmartStudyApp()
+            val studyViewModel: StudyViewModel = viewModel()
+            val themeMode by studyViewModel.themeMode.collectAsStateWithLifecycle()
+            val isDarkTheme = themeMode.resolveDarkTheme(isSystemInDarkTheme())
+
+            DisposableEffect(isDarkTheme) {
+                enableEdgeToEdge(
+                    statusBarStyle = if (isDarkTheme) {
+                        SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(
+                            android.graphics.Color.TRANSPARENT,
+                            android.graphics.Color.TRANSPARENT
+                        )
+                    },
+                    navigationBarStyle = if (isDarkTheme) {
+                        SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(
+                            android.graphics.Color.TRANSPARENT,
+                            android.graphics.Color.TRANSPARENT
+                        )
+                    }
+                )
+                onDispose {}
+            }
+
+            MyApplicationTheme(darkTheme = isDarkTheme) {
+                SmartStudyApp(viewModel = studyViewModel)
             }
         }
     }
@@ -72,6 +100,7 @@ class MainActivity : ComponentActivity() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
+    val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
     val profile by viewModel.userProfile.collectAsStateWithLifecycle()
     val subjects by viewModel.subjects.collectAsStateWithLifecycle()
     val chapters by viewModel.chapters.collectAsStateWithLifecycle()
@@ -526,6 +555,10 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                     },
                     onResetOnboarding = {
                         viewModel.resetOnboarding()
+                    },
+                    themeMode = themeMode,
+                    onSelectThemeMode = { mode ->
+                        viewModel.setThemeMode(mode)
                     },
                     isExportingData = isExportingData,
                     isExportPickerPending = isExportPickerPending,
