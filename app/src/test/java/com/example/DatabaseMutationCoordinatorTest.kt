@@ -1175,5 +1175,6 @@ class DatabaseMutationCoordinatorTest {
             )
 
             observerJob.cancel()
+            dispatcher.scheduler.advanceUntilIdle()
         }
 }
