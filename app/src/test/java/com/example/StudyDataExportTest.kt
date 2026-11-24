@@ -18,6 +18,7 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.example.data.db.AppDatabase
+import com.example.data.db.MutationResult
 import com.example.data.export.CleanupStatus
 import com.example.data.export.ExportBacklog
 import com.example.data.export.ExportChapter
@@ -355,7 +356,7 @@ class StudyDataExportTest {
 
     @Test
     fun exportIsStrictlyReadOnlyAndPreservesAllRoomRecords() = runBlocking {
-        repository.initializeDatabaseIfEmpty()
+        assertTrue(repository.initializeDatabaseIfEmpty() is MutationResult.Success)
         val beforeProfile = database.userProfileDao().getProfile()
         val beforeSubjects = database.subjectDao().getAllSubjectsSync()
         val beforeChapters = database.chapterDao().getAllChaptersSync()
@@ -387,7 +388,7 @@ class StudyDataExportTest {
 
     @Test
     fun exportExcludesSecretsApiKeysTokensAndPreferences() = runBlocking {
-        repository.initializeDatabaseIfEmpty()
+        assertTrue(repository.initializeDatabaseIfEmpty() is MutationResult.Success)
         val secretApiKey = "AIzaSySecretUnitTestKey_DoNotExport_9988"
         val secretAuthToken = "Bearer_TestAuthToken_XYZ_7766"
         val secretPassword = "SuperSecretPassword!42"
@@ -415,7 +416,7 @@ class StudyDataExportTest {
 
     @Test
     fun exportRefusesToOverwriteExistingNonEmptyFile() = runBlocking {
-        repository.initializeDatabaseIfEmpty()
+        assertTrue(repository.initializeDatabaseIfEmpty() is MutationResult.Success)
         val existingContent = """{"important":"do-not-overwrite-this-backup"}"""
         val existingFile = File(tempDir, "existing_backup.json").apply {
             writeText(existingContent)
@@ -432,7 +433,7 @@ class StudyDataExportTest {
 
     @Test
     fun exportHandlesNullOutputStreamAndWriteExceptionsSafely() = runBlocking {
-        repository.initializeDatabaseIfEmpty()
+        assertTrue(repository.initializeDatabaseIfEmpty() is MutationResult.Success)
         val exporter = StudyDataExporter(database = database, cacheDir = tempDir)
 
         // 1. Unwritable / non-existent authority content URI
@@ -473,7 +474,7 @@ class StudyDataExportTest {
 
     @Test
     fun exportAbortsBeforeWritingDestinationWhenValidationFails() = runBlocking {
-        repository.initializeDatabaseIfEmpty()
+        assertTrue(repository.initializeDatabaseIfEmpty() is MutationResult.Success)
         val destinationFile = File(tempDir, "should_remain_empty.json")
         assertFalse(destinationFile.exists())
 
@@ -574,7 +575,7 @@ class StudyDataExportTest {
     @Test
     fun viewModelAndSettingsScreenHandleExportSuccessCancellationAndFailure() {
         runBlocking {
-            repository.initializeDatabaseIfEmpty()
+            assertTrue(repository.initializeDatabaseIfEmpty() is MutationResult.Success)
         }
         val app = context as Application
         val viewModel = StudyViewModel(app, repository, autoInitialize = false)
@@ -638,7 +639,7 @@ class StudyDataExportTest {
 
     @Test
     fun exportRefusesExistingZeroByteLocalFileWithoutModifyingOrDeletingIt() = runBlocking {
-        repository.initializeDatabaseIfEmpty()
+        assertTrue(repository.initializeDatabaseIfEmpty() is MutationResult.Success)
         val zeroByteFile = File(tempDir, "existing_empty.json").apply {
             createNewFile()
         }
@@ -658,7 +659,7 @@ class StudyDataExportTest {
 
     @Test
     fun exportDeletesNewlyCreatedLocalFileAfterMidWriteIOExceptionAndPreservesDb() = runBlocking {
-        repository.initializeDatabaseIfEmpty()
+        assertTrue(repository.initializeDatabaseIfEmpty() is MutationResult.Success)
         val beforeSubjects = database.subjectDao().getAllSubjectsSync()
         val beforeTasks = database.taskDao().getAllTasks().first()
 

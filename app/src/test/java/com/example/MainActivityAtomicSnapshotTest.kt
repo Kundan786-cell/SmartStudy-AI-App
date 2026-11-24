@@ -1,0 +1,1293 @@
+package com.example
+
+import android.app.Application
+import android.content.Context
+import android.os.Looper
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeUp
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
+import androidx.room.Room
+import androidx.room.withTransaction
+import androidx.test.core.app.ApplicationProvider
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.example.data.db.AppDatabase
+import com.example.data.db.DatabaseCoordinatorRegistry
+import com.example.data.db.DatabaseMutationCoordinator
+import com.example.data.db.ImportBeginResult
+import com.example.data.db.ImportPhase
+import com.example.data.db.MutationResult
+import com.example.data.model.BacklogEntity
+import com.example.data.model.ChapterEntity
+import com.example.data.model.ChatMessageEntity
+import com.example.data.model.StudyLogEntity
+import com.example.data.model.SubjectEntity
+import com.example.data.model.TaskEntity
+import com.example.data.model.UserProfileEntity
+import com.example.data.model.VersionedSnapshotState
+import com.example.data.repository.StudyRepository
+import com.example.data.repository.TaskValidationResult
+import com.example.ui.theme.MyApplicationTheme
+import com.example.viewmodel.StudyUiSnapshotState
+import com.example.viewmodel.StudyViewModel
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Runnable
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Shadows
+import org.robolectric.annotation.Config
+import java.time.LocalDate
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.CoroutineContext
+
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(AndroidJUnit4::class)
+@Config(sdk = [36], application = Application::class)
+class MainActivityAtomicSnapshotTest {
+
+    @get:Rule
+    val composeTestRule = createComposeRule()
+
+    private lateinit var context: Context
+    private val openDatabases = mutableListOf<AppDatabase>()
+
+    @Before
+    fun setUp() {
+        context = ApplicationProvider.getApplicationContext()
+    }
+
+    @After
+    fun tearDown() {
+        openDatabases.forEach { db ->
+            runCatching { db.close() }
+        }
+        openDatabases.clear()
+    }
+
+    private fun createDatabase(queryExecutorThreads: Int = 4): AppDatabase =
+        Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .setQueryExecutor(Executors.newFixedThreadPool(queryExecutorThreads))
+            .setTransactionExecutor(Executors.newFixedThreadPool(queryExecutorThreads))
+            .build()
+            .also { openDatabases.add(it) }
+
+    private class CountingIoDispatcher : CoroutineDispatcher() {
+        val dispatchCount = AtomicInteger(0)
+
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            dispatchCount.incrementAndGet()
+            Dispatchers.IO.dispatch(context, block)
+        }
+    }
+
+    private fun createViewModel(
+        repository: StudyRepository,
+        store: ViewModelStore = ViewModelStore()
+    ): Pair<StudyViewModel, ViewModelStore> {
+        val app = context as Application
+        val owner = object : ViewModelStoreOwner {
+            override val viewModelStore: ViewModelStore = store
+        }
+        val vm = ViewModelProvider(
+            owner,
+            object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                    return StudyViewModel(app, repository, autoInitialize = false) as T
+                }
+            }
+        )[StudyViewModel::class.java]
+        return vm to store
+    }
+
+    private fun countRegisteredInvalidationObservers(db: AppDatabase): Int {
+        val tracker = db.invalidationTracker
+        val field = tracker.javaClass.declaredFields.firstOrNull {
+            it.name == "observerMap" || it.name.contains("observer", ignoreCase = true)
+        } ?: error("Could not locate observerMap field on ${tracker.javaClass.name}")
+        field.isAccessible = true
+        val mapObj = field.get(tracker)
+            ?: error("observerMap field was null on ${tracker.javaClass.name}")
+        return when (mapObj) {
+            is Map<*, *> -> mapObj.size
+            else -> {
+                val sizeMethod = mapObj.javaClass.getMethod("size")
+                (sizeMethod.invoke(mapObj) as Number).toInt()
+            }
+        }
+    }
+
+    private suspend fun seedDataset(
+        db: AppDatabase,
+        tag: String,
+        onboardingCompleted: Boolean = true,
+        today: String = LocalDate.now().toString(),
+        taskMinutesEstimated: Int = 60,
+        loggedMinutes: Int = 25,
+        extraBacklogs: Int = 1
+    ): Long {
+        var insertedTaskId = 0L
+        db.withTransaction {
+            db.userProfileDao().insertOrUpdate(
+                UserProfileEntity(
+                    id = 1L,
+                    displayName = "$tag Student",
+                    grade = "12th",
+                    stream = "PCM",
+                    targetExams = "JEE",
+                    targetYear = 2027,
+                    dailyTargetHours = 6.0f,
+                    onboardingCompleted = onboardingCompleted,
+                    lastActiveDate = today
+                )
+            )
+            db.subjectDao().insertAll(
+                listOf(
+                    SubjectEntity(
+                        id = "physics",
+                        name = "$tag Physics",
+                        colorHex = "#3F51B5",
+                        iconName = "bolt",
+                        totalChapters = 1,
+                        completedChapters = 0,
+                        priorityScore = 5
+                    ),
+                    SubjectEntity(
+                        id = "chemistry",
+                        name = "$tag Chemistry",
+                        colorHex = "#009688",
+                        iconName = "science",
+                        totalChapters = 1,
+                        completedChapters = 0,
+                        priorityScore = 4
+                    )
+                )
+            )
+            db.chapterDao().insertAll(
+                listOf(
+                    ChapterEntity(
+                        id = "ch_${tag}_1",
+                        subjectId = "physics",
+                        name = "$tag Rotational Motion",
+                        classLevel = "11",
+                        weightageInTargetExam = "HIGH",
+                        status = "THEORY_IN_PROGRESS",
+                        confidenceLevel = 3
+                    )
+                )
+            )
+            insertedTaskId = db.taskDao().insertTask(
+                TaskEntity(
+                    subjectId = "physics",
+                    title = "$tag Daily Task",
+                    description = "$tag description",
+                    taskType = "PRACTICE",
+                    priority = "HIGH",
+                    scheduledDate = today,
+                    scheduledStartTime = "09:00",
+                    estimatedMinutes = taskMinutesEstimated,
+                    actualMinutesSpent = loggedMinutes,
+                    status = "PENDING"
+                )
+            )
+            if (loggedMinutes > 0) {
+                db.studyLogDao().insertLog(
+                    StudyLogEntity(
+                        taskId = insertedTaskId,
+                        subjectId = "physics",
+                        sessionMinutes = loggedMinutes,
+                        sessionDate = today,
+                        timestamp = 1_000L
+                    )
+                )
+            }
+            val backlogs = (1..extraBacklogs).map { idx ->
+                BacklogEntity(
+                    id = "bl_${tag}_$idx",
+                    subjectId = "physics",
+                    chapterName = "$tag Optics $idx",
+                    topicTitle = "$tag Ray Optics $idx",
+                    urgency = "CRITICAL",
+                    difficulty = "HARD",
+                    estimatedHoursToClear = 2.0f,
+                    status = "UNRESOLVED",
+                    createdAt = 2_000L + idx
+                )
+            }
+            if (backlogs.isNotEmpty()) {
+                db.backlogDao().insertAll(backlogs)
+            }
+            db.chatDao().insertMessage(
+                ChatMessageEntity(
+                    role = "user",
+                    content = "$tag question",
+                    timestamp = 3_000L
+                )
+            )
+        }
+        return insertedTaskId
+    }
+
+    private suspend fun replaceDatasetDuringImport(
+        db: AppDatabase,
+        coordinator: DatabaseMutationCoordinator,
+        tag: String,
+        today: String = LocalDate.now().toString(),
+        extraBacklogs: Int = 2,
+        insideTxHook: (suspend () -> Unit)? = null
+    ): Long {
+        val session = (coordinator.beginImport() as ImportBeginResult.Acquired).session
+        var newTaskId = 0L
+        coordinator.activateImportAndRunTransaction(db, session) {
+            db.clearAllTables()
+            newTaskId = seedDataset(
+                db = db,
+                tag = tag,
+                today = today,
+                loggedMinutes = 40,
+                extraBacklogs = extraBacklogs
+            )
+            insideTxHook?.invoke()
+        }
+        return newTaskId
+    }
+
+    // 1. All UI projections come from the exact same snapshot generation.
+    // 2. PENDING import preserves the last valid snapshot.
+    // 3. ACTIVE import preserves the last valid snapshot.
+    // 4. Successful import atomically publishes the new generation.
+    @Test
+    fun uiSnapshotState_usesSameGenerationPreservesAcrossPendingAndActiveImportsAndPublishesAtomically() = runBlocking {
+        val db = createDatabase()
+        val today = LocalDate.now().toString()
+        val aliceTaskId = seedDataset(db, tag = "Alice", today = today, loggedMinutes = 25, extraBacklogs = 1)
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        val repository = StudyRepository(db)
+
+        val mainDispatcher = UnconfinedTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val (vm, store) = createViewModel(repository)
+        val collectJob = launch { vm.uiSnapshotState.collect {} }
+
+        try {
+            val aliceUi = withTimeout(5_000L) {
+                vm.uiSnapshotState.first { it.displayedGeneration == 0L && it.snapshot != null }
+            }
+            assertEquals(VersionedSnapshotState.Ready(aliceUi.snapshot!!), aliceUi.snapshotState)
+            assertFalse(aliceUi.isImportInProgress)
+            assertEquals("Alice Student", aliceUi.snapshot?.userProfile?.displayName)
+            assertEquals(listOf(aliceTaskId), aliceUi.tasksForToday.map { it.id })
+            assertEquals(listOf(aliceTaskId), aliceUi.tasksForSelectedDate.map { it.id })
+            assertEquals(listOf(aliceTaskId), aliceUi.allTasks.map { it.id })
+            assertEquals(setOf(aliceTaskId), aliceUi.allLoggedTaskIds)
+            assertEquals(mapOf(aliceTaskId to 25), aliceUi.loggedMinutesByTaskId)
+            assertEquals(listOf(25), aliceUi.studyLogsForToday.map { it.sessionMinutes })
+            assertEquals(1, aliceUi.activeBacklogsCount)
+
+            // PENDING import preserves Alice snapshot and all derived fields
+            val session = (coordinator.beginImport() as ImportBeginResult.Acquired).session
+            val pendingUi = withTimeout(5_000L) {
+                vm.uiSnapshotState.first {
+                    it.snapshotState == VersionedSnapshotState.SuppressedImportInProgress(ImportPhase.PENDING)
+                }
+            }
+            assertTrue(pendingUi.isImportInProgress)
+            assertEquals(0L, pendingUi.displayedGeneration)
+            assertEquals("Alice Student", pendingUi.snapshot?.userProfile?.displayName)
+            assertEquals(listOf(aliceTaskId), pendingUi.tasksForToday.map { it.id })
+            assertEquals(mapOf(aliceTaskId to 25), pendingUi.loggedMinutesByTaskId)
+            assertEquals(1, pendingUi.activeBacklogsCount)
+
+            // ACTIVE import replacing tables inside uncommitted SQLite transaction still preserves Alice snapshot
+            val insideActiveTx = CompletableDeferred<Unit>()
+            val releaseActiveTx = CompletableDeferred<Unit>()
+            var bobTaskId = 0L
+            val importJob = launch(Dispatchers.IO) {
+                coordinator.activateImportAndRunTransaction(db, session) {
+                    db.clearAllTables()
+                    bobTaskId = seedDataset(db, tag = "Bob", today = today, loggedMinutes = 40, extraBacklogs = 3)
+                    insideActiveTx.complete(Unit)
+                    releaseActiveTx.await()
+                }
+            }
+
+            insideActiveTx.await()
+            val activeUi = withTimeout(5_000L) {
+                vm.uiSnapshotState.first {
+                    it.snapshotState == VersionedSnapshotState.SuppressedImportInProgress(ImportPhase.ACTIVE)
+                }
+            }
+            assertTrue(activeUi.isImportInProgress)
+            assertEquals(0L, activeUi.displayedGeneration)
+            assertEquals("Alice Student", activeUi.snapshot?.userProfile?.displayName)
+            assertEquals(listOf(aliceTaskId), activeUi.allTasks.map { it.id })
+            assertEquals(setOf(aliceTaskId), activeUi.allLoggedTaskIds)
+            assertEquals(mapOf(aliceTaskId to 25), activeUi.loggedMinutesByTaskId)
+            assertEquals(1, activeUi.activeBacklogsCount)
+
+            // Commit import -> atomic transition to Bob (generation 1L)
+            releaseActiveTx.complete(Unit)
+            importJob.join()
+
+            val bobUi = withTimeout(5_000L) {
+                vm.uiSnapshotState.first {
+                    !it.isImportInProgress && it.displayedGeneration == 1L
+                }
+            }
+            assertEquals(VersionedSnapshotState.Ready(bobUi.snapshot!!), bobUi.snapshotState)
+            assertEquals("Bob Student", bobUi.snapshot?.userProfile?.displayName)
+            assertEquals(listOf(bobTaskId), bobUi.tasksForToday.map { it.id })
+            assertEquals(listOf(bobTaskId), bobUi.tasksForSelectedDate.map { it.id })
+            assertEquals(listOf(bobTaskId), bobUi.allTasks.map { it.id })
+            assertEquals(setOf(bobTaskId), bobUi.allLoggedTaskIds)
+            assertEquals(mapOf(bobTaskId to 40), bobUi.loggedMinutesByTaskId)
+            assertEquals(listOf(40), bobUi.studyLogsForToday.map { it.sessionMinutes })
+            assertEquals(3, bobUi.activeBacklogsCount)
+        } finally {
+            collectJob.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    // 5. Failed import restores consistent observation.
+    // 6. Cancelled import restores consistent observation.
+    @Test
+    fun uiSnapshotState_restoresConsistentObservationAfterCancelledAndFailedImports() = runBlocking {
+        val db = createDatabase()
+        val today = LocalDate.now().toString()
+        seedDataset(db, tag = "Base", today = today)
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        val repository = StudyRepository(db)
+
+        val mainDispatcher = UnconfinedTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val (vm, store) = createViewModel(repository)
+        val collectJob = launch { vm.uiSnapshotState.collect {} }
+
+        try {
+            withTimeout(5_000L) {
+                vm.uiSnapshotState.first { it.displayedGeneration == 0L }
+            }
+
+            // Cancelled import
+            val cancelSession = (coordinator.beginImport() as ImportBeginResult.Acquired).session
+            withTimeout(5_000L) {
+                vm.uiSnapshotState.first { it.isImportInProgress }
+            }
+            coordinator.endImportAfterFailureOrCancellation(cancelSession)
+            val afterCancel = withTimeout(5_000L) {
+                vm.uiSnapshotState.first {
+                    !it.isImportInProgress && it.snapshotState is VersionedSnapshotState.Ready
+                }
+            }
+            assertEquals(0L, afterCancel.displayedGeneration)
+            assertEquals("Base Student", afterCancel.snapshot?.userProfile?.displayName)
+
+            // Failed import during ACTIVE SQLite transaction
+            val failSession = (coordinator.beginImport() as ImportBeginResult.Acquired).session
+            withTimeout(5_000L) {
+                vm.uiSnapshotState.first { it.isImportInProgress }
+            }
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    coordinator.activateImportAndRunTransaction(db, failSession) {
+                        db.clearAllTables()
+                        throw IllegalStateException("Simulated import failure")
+                    }
+                }
+            }
+            val afterFailure = withTimeout(5_000L) {
+                vm.uiSnapshotState.first {
+                    !it.isImportInProgress && it.snapshotState is VersionedSnapshotState.Ready
+                }
+            }
+            assertEquals(0L, afterFailure.displayedGeneration)
+            assertEquals("Base Student", afterFailure.snapshot?.userProfile?.displayName)
+
+            // Post-failure strict mutation succeeds and propagates cleanly
+            vm.createTask(
+                subjectId = "physics",
+                title = "PostFailureTask",
+                description = "",
+                taskType = "PRACTICE",
+                priority = "MEDIUM",
+                scheduledDate = today,
+                scheduledStartTime = "14:00",
+                estimatedMinutes = 30,
+                expectedGeneration = 0L
+            )
+            val updatedUi = withTimeout(5_000L) {
+                vm.uiSnapshotState.first { state ->
+                    state.allTasks.any { it.title == "PostFailureTask" }
+                }
+            }
+            assertEquals(0L, updatedUi.displayedGeneration)
+            assertEquals(2, updatedUi.allTasks.size)
+        } finally {
+            collectJob.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    // 7. Every strict UI action rejects stale generations.
+    // 8. Every strict UI action rejects import suppression.
+    @Test
+    fun allFifteenStrictUiActions_rejectStaleGenerationAndImportSuppressionWithoutMutatingDbOrState() = runBlocking {
+        val db = createDatabase()
+        val today = LocalDate.now().toString()
+        seedDataset(db, tag = "Gen0", today = today)
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        val ioDispatcher = CountingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val (vm, store) = createViewModel(repository)
+        val collectJob = launch { vm.uiSnapshotState.collect {} }
+
+        try {
+            withTimeout(5_000L) {
+                while (vm.uiSnapshotState.value.displayedGeneration != 0L) {
+                    mainDispatcher.scheduler.runCurrent()
+                    kotlinx.coroutines.yield()
+                }
+            }
+
+            // Advance DB to generation 1L
+            replaceDatasetDuringImport(db, coordinator, tag = "Gen1", today = today, extraBacklogs = 2)
+            withTimeout(5_000L) {
+                while (vm.uiSnapshotState.value.displayedGeneration != 1L) {
+                    mainDispatcher.scheduler.runCurrent()
+                    kotlinx.coroutines.yield()
+                }
+            }
+
+            val gen1Snapshot = vm.uiSnapshotState.value.snapshot!!
+            val gen1Task = gen1Snapshot.tasks.single()
+            val gen1Chapter = gen1Snapshot.chapters.single()
+            val gen1Backlog = gen1Snapshot.backlogs.first()
+            val dispatchesBeforeStale = ioDispatcher.dispatchCount.get()
+
+            fun assertAllRejected(expectedRejection: MutationResult.Rejected, passedGeneration: Long) {
+                val actions: List<Pair<String, () -> Unit>> = listOf(
+                    "saveOnboarding" to {
+                        vm.saveOnboarding("Hacker", "11th", "PCB", listOf("NEET"), 2028, 8f, "X", passedGeneration)
+                    },
+                    "updateProfileSettings" to {
+                        vm.updateProfileSettings("Hacker", "X", 8f, passedGeneration)
+                    },
+                    "resetOnboarding" to {
+                        vm.resetOnboarding(passedGeneration)
+                    },
+                    "createTask" to {
+                        vm.createTask("physics", "StaleTask", "", "PRACTICE", "HIGH", today, "11:00", 30, passedGeneration)
+                    },
+                    "toggleTask" to {
+                        vm.toggleTask(gen1Task, passedGeneration)
+                    },
+                    "deleteTask" to {
+                        vm.deleteTask(gen1Task, passedGeneration)
+                    },
+                    "addBacklog" to {
+                        vm.addBacklog("physics", "Electrostatics", "Gauss Law", "CRITICAL", "HARD", 2f, "Missed Class", passedGeneration)
+                    },
+                    "markBacklogCleared" to {
+                        vm.markBacklogCleared(gen1Backlog, passedGeneration)
+                    },
+                    "updateChapterProgress" to {
+                        vm.updateChapterProgress(gen1Chapter, "MASTERED", 5, passedGeneration)
+                    },
+                    "sendChatMessage" to {
+                        vm.sendChatMessage("Stale question", passedGeneration)
+                    },
+                    "clearChat" to {
+                        vm.clearChat(passedGeneration)
+                    },
+                    "openCreateTaskDialog" to {
+                        vm.openCreateTaskDialog(expectedGeneration = passedGeneration, date = today)
+                    },
+                    "openEditTaskDialog" to {
+                        vm.openEditTaskDialog(gen1Task, passedGeneration)
+                    },
+                    "generateBacklogRecoveryPlan" to {
+                        vm.generateBacklogRecoveryPlan(passedGeneration)
+                    },
+                    "startPomodoroForTask" to {
+                        vm.startPomodoroForTask(gen1Task, expectedGeneration = passedGeneration, durationMinutes = 25)
+                    }
+                )
+                assertEquals(15, actions.size)
+                actions.forEach { (name, invokeAction) ->
+                    invokeAction()
+                    mainDispatcher.scheduler.runCurrent()
+                    assertEquals(
+                        "Action '$name' did not record expected rejection",
+                        expectedRejection,
+                        vm.lastMutationRejection.value
+                    )
+                    assertNull("Action '$name' must not open taskDialogState", vm.taskDialogState.value)
+                    assertFalse("Action '$name' must not start Pomodoro", vm.hasActivePomodoroSession.value)
+                    assertNull("Action '$name' must not set recovery plan", vm.generatedRecoveryPlan.value)
+                    assertFalse("Action '$name' must not leave AI loading true", vm.isAiLoading.value)
+                }
+            }
+
+            // Part A: All 15 strict UI actions reject stale generation 0L when DB is at 1L
+            assertAllRejected(MutationResult.Rejected.StaleGeneration(expected = 0L, actual = 1L), passedGeneration = 0L)
+            assertEquals(dispatchesBeforeStale, ioDispatcher.dispatchCount.get())
+
+            // Verify gen=1 DB state remained untouched across all 7 tables
+            assertEquals("Gen1 Student", db.userProfileDao().getProfile()?.displayName)
+            assertEquals(true, db.userProfileDao().getProfile()?.onboardingCompleted)
+            assertEquals(listOf(gen1Task), db.taskDao().getAllTasksSync())
+            assertEquals(2, db.backlogDao().getAllBacklogsSync().size)
+            assertTrue(db.backlogDao().getAllBacklogsSync().none { it.status == "CLEARED" })
+            assertEquals("THEORY_IN_PROGRESS", db.chapterDao().getAllChaptersSync().single().status)
+            assertEquals(listOf("Gen1 question"), db.chatDao().getAllMessagesSync().map { it.content })
+
+            // Part B: All 15 strict UI actions reject ImportInProgress during PENDING import
+            val session = (coordinator.beginImport() as ImportBeginResult.Acquired).session
+            mainDispatcher.scheduler.runCurrent()
+            val dispatchesBeforeImport = ioDispatcher.dispatchCount.get()
+
+            assertAllRejected(MutationResult.Rejected.ImportInProgress(ImportPhase.PENDING), passedGeneration = 1L)
+            assertEquals(dispatchesBeforeImport, ioDispatcher.dispatchCount.get())
+
+            coordinator.endImportAfterFailureOrCancellation(session)
+        } finally {
+            collectJob.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    // 9. Missing displayed generation cannot initiate a strict UI action.
+    @Test
+    fun missingDisplayedGeneration_cannotInitiateStrictActionOrOpenDialog() = runBlocking {
+        val db = createDatabase()
+        val today = LocalDate.now().toString()
+        seedDataset(db, tag = "Cold", today = today)
+        val ioDispatcher = CountingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+
+        val (vm, store) = createViewModel(repository)
+        try {
+            // Part A: While ViewModel is Loading (no displayed generation yet), strict actions do not mutate or open dialogs
+            assertEquals(VersionedSnapshotState.Loading, vm.uiSnapshotState.value.snapshotState)
+            assertNull(vm.uiSnapshotState.value.displayedGeneration)
+
+            val dbTask = db.taskDao().getAllTasksSync().single()
+            var callbackExecuted = false
+            val dispatched = dispatchWithDisplayedGeneration(vm.uiSnapshotState.value.displayedGeneration) { gen ->
+                callbackExecuted = true
+                vm.openCreateTaskDialog(expectedGeneration = gen, date = today)
+            }
+            assertFalse(dispatched)
+            assertFalse(callbackExecuted)
+
+            // Even if called directly during Loading, strict methods never manufacture a generation or launch writes
+            vm.openCreateTaskDialog(expectedGeneration = 0L, date = today)
+            vm.startPomodoroForTask(dbTask, expectedGeneration = 0L, durationMinutes = 25)
+            vm.toggleTask(dbTask, expectedGeneration = 0L)
+            mainDispatcher.scheduler.runCurrent()
+            assertNull(vm.taskDialogState.value)
+            assertFalse(vm.hasActivePomodoroSession.value)
+            assertEquals(0, ioDispatcher.dispatchCount.get())
+
+            // Part B: Even when ViewModel has Ready(0L), null displayedGeneration cannot fall back to current generation
+            val collectJob = launch { vm.uiSnapshotState.collect {} }
+            try {
+                withTimeout(5_000L) {
+                    while (vm.uiSnapshotState.value.displayedGeneration != 0L) {
+                        mainDispatcher.scheduler.runCurrent()
+                        kotlinx.coroutines.yield()
+                    }
+                }
+                val dispatchesWhileReady = ioDispatcher.dispatchCount.get()
+                var strictInvoked = false
+                val dispatchedNull = dispatchWithDisplayedGeneration(null) { gen ->
+                    strictInvoked = true
+                    vm.toggleTask(dbTask, expectedGeneration = gen)
+                }
+                assertFalse(dispatchedNull)
+                assertFalse(strictInvoked)
+                assertEquals(dispatchesWhileReady, ioDispatcher.dispatchCount.get())
+                assertEquals("PENDING", db.taskDao().getTaskById(dbTask.id)?.status)
+            } finally {
+                collectJob.cancelAndJoin()
+            }
+        } finally {
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    // 10. Stale deletion does not delete the task.
+    // 11. Stale deletion does not detach the active Pomodoro task.
+    // 12. Stale deletion preserves the active Pomodoro session.
+    @Test
+    fun staleGenerationDeleteTask_rejectsBeforeDetachingActivePomodoroAndPreservesDbAndSession() = runBlocking {
+        val db = createDatabase()
+        val today = LocalDate.now().toString()
+        val activeTaskId = seedDataset(db, tag = "Pomo", today = today, loggedMinutes = 0)
+        val activeTask = db.taskDao().getTaskById(activeTaskId)!!
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        val ioDispatcher = CountingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val (vm, store) = createViewModel(repository)
+        val collectJob = launch { vm.uiSnapshotState.collect {} }
+
+        try {
+            withTimeout(5_000L) {
+                while (vm.uiSnapshotState.value.displayedGeneration != 0L) {
+                    mainDispatcher.scheduler.runCurrent()
+                    kotlinx.coroutines.yield()
+                }
+            }
+
+            // Start Pomodoro at generation 0L and advance 1 minute
+            vm.startPomodoroForTask(activeTask, expectedGeneration = 0L, durationMinutes = 25)
+            mainDispatcher.scheduler.advanceTimeBy(60_000L)
+            mainDispatcher.scheduler.runCurrent()
+
+            assertTrue(vm.hasActivePomodoroSession.value)
+            assertTrue(vm.isPomodoroRunning.value)
+            assertEquals(activeTaskId, vm.activePomodoroTask.value?.id)
+            assertEquals("physics", vm.activePomodoroSubjectId.value)
+            assertEquals(25 * 60, vm.pomodoroTotalSeconds.value)
+            assertEquals(24 * 60, vm.pomodoroRemainingSeconds.value)
+
+            // Import advances coordinator generation 0L -> 1L while keeping activeTaskId in DB
+            val session = (coordinator.beginImport() as ImportBeginResult.Acquired).session
+            coordinator.activateImportAndRunTransaction(db, session) {
+                // Keep task row intact in gen=1L so any accidental deletion would be observable in Room
+            }
+            withTimeout(5_000L) {
+                while (vm.uiSnapshotState.value.displayedGeneration != 1L) {
+                    mainDispatcher.scheduler.runCurrent()
+                    kotlinx.coroutines.yield()
+                }
+            }
+
+            val dispatchesBeforeDelete = ioDispatcher.dispatchCount.get()
+
+            // Simulate user click on stale gen=0L delete button
+            vm.deleteTask(activeTask, expectedGeneration = 0L)
+            mainDispatcher.scheduler.runCurrent()
+
+            // Verify zero IO write dispatch, task still in DB, active task still attached, session unchanged, rejection recorded
+            assertEquals(dispatchesBeforeDelete, ioDispatcher.dispatchCount.get())
+            assertNotNull("Stale delete must keep task in Room", db.taskDao().getTaskById(activeTaskId))
+            assertEquals(activeTaskId, vm.activePomodoroTask.value?.id)
+            assertEquals("physics", vm.activePomodoroSubjectId.value)
+            assertTrue(vm.hasActivePomodoroSession.value)
+            assertTrue(vm.isPomodoroRunning.value)
+            assertEquals(25 * 60, vm.pomodoroTotalSeconds.value)
+            assertEquals(24 * 60, vm.pomodoroRemainingSeconds.value)
+            assertEquals(
+                MutationResult.Rejected.StaleGeneration(expected = 0L, actual = 1L),
+                vm.lastMutationRejection.value
+            )
+
+            // Companion check: PENDING import also rejects before detaching active Pomodoro task
+            val pendingSession = (coordinator.beginImport() as ImportBeginResult.Acquired).session
+            mainDispatcher.scheduler.runCurrent()
+            vm.deleteTask(activeTask, expectedGeneration = 1L)
+            mainDispatcher.scheduler.runCurrent()
+
+            assertNotNull(db.taskDao().getTaskById(activeTaskId))
+            assertEquals(activeTaskId, vm.activePomodoroTask.value?.id)
+            assertTrue(vm.hasActivePomodoroSession.value)
+            assertEquals(
+                MutationResult.Rejected.ImportInProgress(ImportPhase.PENDING),
+                vm.lastMutationRejection.value
+            )
+
+            coordinator.endImportAfterFailureOrCancellation(pendingSession)
+            vm.dismissPomodoro()
+        } finally {
+            collectJob.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    // 13. Pomodoro start rejects stale and import-suppressed generations.
+    // 14. Pomodoro cached study-log calculations work without collecting legacy studyLogs.
+    @Test
+    fun pomodoroStrictStart_rejectsStaleAndImportAndComputesCachedDurationWithoutCollectingLegacyStudyLogs() = runBlocking {
+        val db = createDatabase()
+        val today = LocalDate.now().toString()
+        val taskId = seedDataset(
+            db,
+            tag = "Duration",
+            today = today,
+            taskMinutesEstimated = 60,
+            loggedMinutes = 25
+        )
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        val ioDispatcher = CountingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val (vm, store) = createViewModel(repository)
+        // Only collect uiSnapshotState — intentionally NEVER collect legacy vm.studyLogs!
+        val collectJob = launch { vm.uiSnapshotState.collect {} }
+
+        try {
+            withTimeout(5_000L) {
+                while (vm.uiSnapshotState.value.displayedGeneration != 0L) {
+                    mainDispatcher.scheduler.runCurrent()
+                    kotlinx.coroutines.yield()
+                }
+            }
+            assertTrue("Legacy studyLogs StateFlow stays uncollected", vm.studyLogs.value.isEmpty())
+
+            val task = vm.uiSnapshotState.value.allTasks.single { it.id == taskId }
+            val dispatchesBeforeStart = ioDispatcher.dispatchCount.get()
+
+            // Start Pomodoro strictly with displayedGeneration = 0L: computes 60 - 25 = 35m from atomic snapshot synchronously!
+            vm.startPomodoroForTask(task, expectedGeneration = 0L)
+            assertTrue(vm.hasActivePomodoroSession.value)
+            assertEquals(35 * 60, vm.pomodoroTotalSeconds.value)
+            assertEquals(35 * 60, vm.pomodoroRemainingSeconds.value)
+            mainDispatcher.scheduler.runCurrent()
+            // No cold DB query needed because atomic snapshot already loaded studyLogs
+            assertEquals(dispatchesBeforeStart, ioDispatcher.dispatchCount.get())
+            vm.dismissPomodoro()
+
+            // Reject during PENDING import
+            val pendingSession = (coordinator.beginImport() as ImportBeginResult.Acquired).session
+            mainDispatcher.scheduler.runCurrent()
+            vm.startPomodoroForTask(task, expectedGeneration = 0L)
+            assertFalse(vm.hasActivePomodoroSession.value)
+            assertEquals(MutationResult.Rejected.ImportInProgress(ImportPhase.PENDING), vm.lastMutationRejection.value)
+            coordinator.endImportAfterFailureOrCancellation(pendingSession)
+
+            // Advance generation 0L -> 1L and verify stale start (expectedGeneration = 0L) rejects
+            replaceDatasetDuringImport(db, coordinator, tag = "Gen1", today = today)
+            withTimeout(5_000L) {
+                while (vm.uiSnapshotState.value.displayedGeneration != 1L) {
+                    mainDispatcher.scheduler.runCurrent()
+                    kotlinx.coroutines.yield()
+                }
+            }
+
+            vm.startPomodoroForTask(task, expectedGeneration = 0L)
+            assertFalse(vm.hasActivePomodoroSession.value)
+            assertEquals(MutationResult.Rejected.StaleGeneration(expected = 0L, actual = 1L), vm.lastMutationRejection.value)
+        } finally {
+            collectJob.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    // 15. Observer count remains exactly one under the verified collection combinations.
+    // 16. Observer cleanup occurs after collectors stop and ViewModel teardown.
+    @Test
+    fun invalidationObserverCount_isExactlyOneAcrossCollectionsAndCleansUpOnTimeoutAndTeardown() = runBlocking {
+        val db = createDatabase()
+        seedDataset(db, tag = "Obs")
+        val repository = StudyRepository(db)
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+
+        try {
+            assertEquals(0, countRegisteredInvalidationObservers(db))
+
+            // Case A: Only uiSnapshotState collected -> 1 observer; virtual 5000ms expiration -> 0 observers (no 10s chaining)
+            val (vm1, store1) = createViewModel(repository)
+            val uiJob = launch { vm1.uiSnapshotState.collect {} }
+            withTimeout(5_000L) {
+                while (vm1.uiSnapshotState.value.displayedGeneration != 0L) {
+                    mainDispatcher.scheduler.runCurrent()
+                    kotlinx.coroutines.yield()
+                }
+            }
+            assertEquals(1, countRegisteredInvalidationObservers(db))
+
+            uiJob.cancelAndJoin()
+            // Still alive just before 5000ms WhileSubscribed grace window expires
+            mainDispatcher.scheduler.advanceTimeBy(4_900L)
+            mainDispatcher.scheduler.runCurrent()
+            assertEquals(1, countRegisteredInvalidationObservers(db))
+
+            // Drops to 0 immediately once the single 5000ms upstream timeout finishes (proving uiSnapshotState uses stopTimeoutMillis = 0L)
+            mainDispatcher.scheduler.advanceTimeBy(200L)
+            mainDispatcher.scheduler.runCurrent()
+            withTimeout(5_000L) {
+                while (countRegisteredInvalidationObservers(db) != 0) {
+                    kotlinx.coroutines.yield()
+                }
+            }
+            assertEquals(0, countRegisteredInvalidationObservers(db))
+            store1.clear()
+
+            // Case B: uiSnapshotState + ALL 10 legacy compatibility StateFlows collected together -> still ONLY 1 observer
+            val (vm2, store2) = createViewModel(repository)
+            val allJobs = listOf(
+                launch { vm2.uiSnapshotState.collect {} },
+                launch { vm2.userProfile.collect {} },
+                launch { vm2.subjects.collect {} },
+                launch { vm2.chapters.collect {} },
+                launch { vm2.tasksForToday.collect {} },
+                launch { vm2.studyLogsForToday.collect {} },
+                launch { vm2.tasksForSelectedDate.collect {} },
+                launch { vm2.allTasks.collect {} },
+                launch { vm2.backlogs.collect {} },
+                launch { vm2.studyLogs.collect {} },
+                launch { vm2.chatMessages.collect {} }
+            )
+            withTimeout(5_000L) {
+                while (vm2.uiSnapshotState.value.displayedGeneration != 0L) {
+                    mainDispatcher.scheduler.runCurrent()
+                    kotlinx.coroutines.yield()
+                }
+            }
+            assertEquals(1, countRegisteredInvalidationObservers(db))
+
+            allJobs.forEach { it.cancelAndJoin() }
+            store2.clear()
+            withTimeout(5_000L) {
+                while (countRegisteredInvalidationObservers(db) != 0) {
+                    kotlinx.coroutines.yield()
+                }
+            }
+            assertEquals(0, countRegisteredInvalidationObservers(db))
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    // 17. MainActivity retains its loading screen behavior and does not flash loading during an import when a valid snapshot exists.
+    @Test
+    fun mainActivity_retainsLoadingGateInitiallyAndNeverFlashesLoadingDuringPendingOrActiveImport() {
+        val db = createDatabase()
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        val repository = StudyRepository(db)
+        val (vm, store) = createViewModel(repository)
+
+        try {
+            // Hold a PENDING import before seeding so initial state stays without a profile and renders loading gate
+            val initialSession = runBlocking {
+                (coordinator.beginImport() as ImportBeginResult.Acquired).session
+            }
+
+            composeTestRule.setContent {
+                MyApplicationTheme {
+                    SmartStudyApp(viewModel = vm)
+                }
+            }
+
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("loading_profile_indicator")
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("loading_profile_indicator").assertIsDisplayed()
+
+            // Cancel initial hold & seed Alice (gen=0L) -> Dashboard renders with Alice & 1 observer
+            val today = LocalDate.now().toString()
+            runBlocking {
+                coordinator.endImportAfterFailureOrCancellation(initialSession)
+                seedDataset(db, tag = "Alice", today = today, extraBacklogs = 1)
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("dashboard_screen")
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            assertEquals(1, countRegisteredInvalidationObservers(db))
+            composeTestRule.onAllNodesWithTag("loading_profile_indicator").assertCountEquals(0)
+            composeTestRule.onNodeWithText("Namaste, Alice Student", substring = true).assertIsDisplayed()
+
+            // Begin PENDING import -> loading indicator MUST NOT flash; Alice stays rendered
+            val importSession = runBlocking {
+                (coordinator.beginImport() as ImportBeginResult.Acquired).session
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.uiSnapshotState.value.isImportInProgress
+            }
+            composeTestRule.waitForIdle()
+            composeTestRule.onAllNodesWithTag("loading_profile_indicator").assertCountEquals(0)
+            composeTestRule.onNodeWithTag("dashboard_screen").assertIsDisplayed()
+            composeTestRule.onNodeWithText("Namaste, Alice Student", substring = true).assertIsDisplayed()
+
+            // ACTIVE import mid-transaction replacing tables with Bob -> STILL no loading flash & STILL Alice
+            val insideActive = CompletableDeferred<Unit>()
+            val releaseActive = CompletableDeferred<Unit>()
+            val importJob = runBlocking {
+                val job = kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                    coordinator.activateImportAndRunTransaction(db, importSession) {
+                        db.clearAllTables()
+                        seedDataset(db, tag = "Bob", today = today, extraBacklogs = 2)
+                        insideActive.complete(Unit)
+                        releaseActive.await()
+                    }
+                }
+                insideActive.await()
+                job
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.uiSnapshotState.value.snapshotState ==
+                    VersionedSnapshotState.SuppressedImportInProgress(ImportPhase.ACTIVE)
+            }
+            composeTestRule.waitForIdle()
+            composeTestRule.onAllNodesWithTag("loading_profile_indicator").assertCountEquals(0)
+            composeTestRule.onNodeWithText("Namaste, Alice Student", substring = true).assertIsDisplayed()
+            composeTestRule.onAllNodesWithText("Namaste, Bob Student", substring = true).assertCountEquals(0)
+
+            // Commit ACTIVE import -> Bob renders atomically without loading flash
+            releaseActive.complete(Unit)
+            runBlocking { importJob.join() }
+
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithText("Namaste, Bob Student", substring = true)
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onAllNodesWithTag("loading_profile_indicator").assertCountEquals(0)
+            composeTestRule.onNodeWithText("Namaste, Bob Student", substring = true).assertIsDisplayed()
+        } finally {
+            store.clear()
+        }
+    }
+
+    // 18. MainActivity callbacks propagate the displayed generation (stale rendered callback rejects when DB moves ahead).
+    @Test
+    fun mainActivity_callbacksPropagateDisplayedGenerationAndRejectStaleFrameClickBeforeRecomposition() {
+        val db = createDatabase()
+        val today = LocalDate.now().toString()
+        val aliceTaskId = runBlocking {
+            seedDataset(db, tag = "Alice", today = today, loggedMinutes = 0)
+        }
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        val repository = StudyRepository(db)
+        val (vm, store) = createViewModel(repository)
+
+        try {
+            composeTestRule.setContent {
+                MyApplicationTheme {
+                    SmartStudyApp(viewModel = vm)
+                }
+            }
+
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("dashboard_screen")
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("dashboard_screen")
+                .performScrollToNode(hasTestTag("task_checkbox_$aliceTaskId"))
+
+            // Capture the exact onClick semantics action bound in the gen=0L rendered Compose tree
+            val staleToggleAction = composeTestRule.onNodeWithTag("task_checkbox_$aliceTaskId")
+                .fetchSemanticsNode()
+                .config[SemanticsActions.OnClick]
+                .action!!
+
+            // Pause Compose frame auto-advance, commit import 0L -> 1L so ViewModel reaches Ready(1L),
+            // and invoke the stale gen=0L UI callback BEFORE Compose recomposes the gen=1L frame.
+            composeTestRule.mainClock.autoAdvance = false
+            runBlocking {
+                replaceDatasetDuringImport(db, coordinator, tag = "Bob", today = today)
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                val state = vm.versionedSnapshotState.value
+                state is VersionedSnapshotState.Ready && state.snapshot.generation == 1L
+            }
+
+            composeTestRule.runOnUiThread {
+                staleToggleAction.invoke()
+            }
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+            // MainActivity's gen=0L callback passed expectedGeneration=0L and was cleanly rejected as StaleGeneration(0L, 1L)
+            assertEquals(
+                MutationResult.Rejected.StaleGeneration(expected = 0L, actual = 1L),
+                vm.lastMutationRejection.value
+            )
+            val bobTask = runBlocking { db.taskDao().getAllTasksSync().single() }
+            assertEquals("PENDING", bobTask.status)
+
+            // Also verify PENDING import rejection through rendered UI Pomodoro & Backlog callbacks
+            composeTestRule.mainClock.autoAdvance = true
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.uiSnapshotState.value.snapshot?.userProfile?.displayName == "Bob Student"
+            }
+            composeTestRule.waitForIdle()
+
+            val pendingSession = runBlocking {
+                (coordinator.beginImport() as ImportBeginResult.Acquired).session
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.uiSnapshotState.value.isImportInProgress
+            }
+
+            composeTestRule.onNodeWithTag("dashboard_screen")
+                .performScrollToNode(hasTestTag("start_pomodoro_next_up_button"))
+            composeTestRule.onNodeWithTag("start_pomodoro_next_up_button").performClick()
+            composeTestRule.runOnIdle {
+                assertFalse(vm.hasActivePomodoroSession.value)
+                assertEquals(
+                    MutationResult.Rejected.ImportInProgress(ImportPhase.PENDING),
+                    vm.lastMutationRejection.value
+                )
+            }
+            composeTestRule.onAllNodesWithTag("pomodoro_dialog").assertCountEquals(0)
+
+            runBlocking { coordinator.endImportAfterFailureOrCancellation(pendingSession) }
+        } finally {
+            store.clear()
+        }
+    }
+
+    // 19. Successful UI actions continue to work.
+    // 20. Existing navigation, Dashboard, Planner, Tasks, Subjects, Backlog and AI Mentor functionality remains intact.
+    @Test
+    fun mainActivity_navigationOnboardingAndSuccessfulUiActionsWorkAcrossAllScreens() {
+        val db = createDatabase()
+        val today = LocalDate.now().toString()
+        val initialTaskId = runBlocking {
+            seedDataset(
+                db = db,
+                tag = "Aryan",
+                onboardingCompleted = false,
+                today = today,
+                taskMinutesEstimated = 60,
+                loggedMinutes = 25,
+                extraBacklogs = 1
+            )
+        }
+        val repository = StudyRepository(
+            database = db,
+            aiResponseProvider = { Result.success("Deterministic academic explanation") }
+        )
+        val (vm, store) = createViewModel(repository)
+
+        try {
+            composeTestRule.setContent {
+                MyApplicationTheme {
+                    SmartStudyApp(viewModel = vm)
+                }
+            }
+
+            // Onboarding flow -> complete with displayedGeneration=0L
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("onboarding_screen")
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("name_input").performTextReplacement("Aryan Updated")
+            composeTestRule.onNodeWithTag("launch_command_center_button")
+                .performScrollTo()
+                .performClick()
+
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("dashboard_screen")
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithText("Namaste, Aryan Updated", substring = true).assertIsDisplayed()
+
+            // Dashboard: start Pomodoro using cached 35:00 remaining (60 - 25), verify dialog opens, then dismiss
+            composeTestRule.onNodeWithTag("dashboard_screen")
+                .performScrollToNode(hasTestTag("start_pomodoro_next_up_button"))
+            composeTestRule.onNodeWithTag("start_pomodoro_next_up_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("pomodoro_dialog")
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("pomodoro_dialog").assertIsDisplayed()
+            assertEquals(35 * 60, vm.pomodoroTotalSeconds.value)
+            composeTestRule.onAllNodesWithText("35:00")[0].assertIsDisplayed()
+            composeTestRule.onNodeWithTag("pomodoro_dismiss_session_button")
+                .performScrollTo()
+                .performClick()
+            composeTestRule.waitForIdle()
+            assertFalse(vm.hasActivePomodoroSession.value)
+
+            // Dashboard: toggle task completion
+            composeTestRule.onNodeWithTag("dashboard_screen")
+                .performScrollToNode(hasTestTag("task_checkbox_$initialTaskId"))
+            composeTestRule.onNodeWithTag("task_checkbox_$initialTaskId").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.uiSnapshotState.value.allTasks.firstOrNull { it.id == initialTaskId }?.status == "COMPLETED"
+            }
+
+            // Planner: open Create Task Dialog and save a new task
+            composeTestRule.onNodeWithTag("nav_planner").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("planner_screen")
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("add_task_fab").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("create_task_dialog")
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("new_task_title_input").performTextReplacement("Planner Atomic Task")
+            composeTestRule.onNodeWithTag("save_new_task_button")
+                .performScrollTo()
+                .performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.uiSnapshotState.value.allTasks.any { it.title == "Planner Atomic Task" }
+            }
+
+            // Tasks tab: renders tasks atomically
+            val plannerTask = vm.uiSnapshotState.value.allTasks.single { it.title == "Planner Atomic Task" }
+            composeTestRule.onNodeWithTag("nav_tasks").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("tasks_screen")
+                    .fetchSemanticsNodes().isNotEmpty() &&
+                    (composeTestRule.onAllNodesWithTag("task_card_${plannerTask.id}").fetchSemanticsNodes().isNotEmpty() ||
+                        composeTestRule.onAllNodesWithTag("task_card_$initialTaskId").fetchSemanticsNodes().isNotEmpty())
+            }
+            if (composeTestRule.onAllNodesWithTag("task_card_${plannerTask.id}").fetchSemanticsNodes().isEmpty()) {
+                composeTestRule.onNode(
+                    SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange) and
+                        hasAnyAncestor(hasTestTag("tasks_screen"))
+                ).performScrollToNode(hasTestTag("task_card_${plannerTask.id}"))
+            }
+            composeTestRule.onNodeWithTag("task_card_${plannerTask.id}").assertIsDisplayed()
+            composeTestRule.onNodeWithText("Planner Atomic Task").assertIsDisplayed()
+
+            // Backlogs tab: clear backlog & verify badge count updates cleanly
+            composeTestRule.onNodeWithTag("nav_backlogs").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("backlog_screen")
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            val backlogListNode = composeTestRule.onNode(
+                SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange) and
+                    hasAnyAncestor(hasTestTag("backlog_screen"))
+            )
+            backlogListNode.performScrollToNode(hasTestTag("clear_backlog_button_bl_Aryan_1"))
+            backlogListNode.performTouchInput { swipeUp() }
+            composeTestRule.onNodeWithTag("clear_backlog_button_bl_Aryan_1").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.uiSnapshotState.value.activeBacklogsCount == 0
+            }
+
+            // AI Mentor tab: send message & clear chat
+            composeTestRule.onNodeWithTag("nav_ai_mentor").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("ai_mentor_screen")
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("chat_input_field").performTextReplacement("Explain rotational inertia")
+            composeTestRule.onNodeWithTag("send_chat_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                !vm.isAiLoading.value &&
+                    vm.uiSnapshotState.value.snapshot?.chatMessages?.any {
+                        it.content == "Deterministic academic explanation"
+                    } == true
+            }
+            composeTestRule.onNodeWithTag("clear_chat_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.uiSnapshotState.value.snapshot?.chatMessages?.isEmpty() == true
+            }
+
+            // Subjects, Analytics, Settings TopAppBar shortcuts
+            composeTestRule.onNodeWithTag("topbar_subjects_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("subjects_screen")
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("topbar_analytics_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("analytics_screen")
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("topbar_settings_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("settings_screen")
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("settings_screen")
+                .performScrollToNode(hasTestTag("settings_name_input"))
+            composeTestRule.onNodeWithTag("settings_name_input").performTextReplacement("Aryan Final")
+            composeTestRule.onNodeWithTag("settings_screen")
+                .performScrollToNode(hasTestTag("save_profile_button"))
+            composeTestRule.onNodeWithTag("save_profile_button")
+                .performScrollTo()
+                .assertIsDisplayed()
+                .performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.uiSnapshotState.value.snapshot?.userProfile?.displayName == "Aryan Final"
+            }
+        } finally {
+            store.clear()
+        }
+    }
+}

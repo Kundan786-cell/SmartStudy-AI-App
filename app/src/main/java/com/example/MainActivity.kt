@@ -101,18 +101,12 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
     val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
-    val profile by viewModel.userProfile.collectAsStateWithLifecycle()
-    val subjects by viewModel.subjects.collectAsStateWithLifecycle()
-    val chapters by viewModel.chapters.collectAsStateWithLifecycle()
-    val selectedDate by viewModel.selectedDate.collectAsStateWithLifecycle()
-    val todayDate by viewModel.todayDate.collectAsStateWithLifecycle()
-    val tasksForToday by viewModel.tasksForToday.collectAsStateWithLifecycle()
-    val todayStudyLogs by viewModel.studyLogsForToday.collectAsStateWithLifecycle()
-    val tasksForDate by viewModel.tasksForSelectedDate.collectAsStateWithLifecycle()
-    val allTasks by viewModel.allTasks.collectAsStateWithLifecycle()
-    val backlogs by viewModel.backlogs.collectAsStateWithLifecycle()
-    val studyLogs by viewModel.studyLogs.collectAsStateWithLifecycle()
-    val chatMessages by viewModel.chatMessages.collectAsStateWithLifecycle()
+    val uiState by viewModel.uiSnapshotState.collectAsStateWithLifecycle()
+    val snapshot = uiState.snapshot
+    val profile = snapshot?.userProfile
+    val displayedGeneration = uiState.displayedGeneration
+    val todayDate = uiState.todayDate
+    val selectedDate = uiState.selectedDate
     val isAiLoading by viewModel.isAiLoading.collectAsStateWithLifecycle()
     val generatedRecoveryPlan by viewModel.generatedRecoveryPlan.collectAsStateWithLifecycle()
     val backlogDailyBufferHours by viewModel.backlogDailyBufferHours.collectAsStateWithLifecycle()
@@ -187,7 +181,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
     }
 
     // Loading Gate while initial Room profile seeds/loads
-    if (profile == null) {
+    if (snapshot == null || profile == null || displayedGeneration == null) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -200,18 +194,29 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
     }
 
     // Onboarding Gate: Show Onboarding until completed
-    if (!profile!!.onboardingCompleted) {
+    if (!profile.onboardingCompleted) {
         OnboardingScreen(
             initialProfile = profile,
             onComplete = { name, grade, stream, exams, year, hours, coaching ->
-                viewModel.saveOnboarding(name, grade, stream, exams, year, hours, coaching)
-                currentScreen = ScreenTab.DASHBOARD
+                dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                    viewModel.saveOnboarding(
+                        displayName = name,
+                        grade = grade,
+                        stream = stream,
+                        targetExams = exams,
+                        targetYear = year,
+                        dailyHours = hours,
+                        coaching = coaching,
+                        expectedGeneration = gen
+                    )
+                    currentScreen = ScreenTab.DASHBOARD
+                }
             }
         )
         return
     }
 
-    val activeBacklogsCount = backlogs.count { it.status != "CLEARED" }
+    val activeBacklogsCount = uiState.activeBacklogsCount
 
     Scaffold(
         modifier = Modifier
@@ -430,91 +435,141 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            val allLoggedTaskIds = remember(studyLogs) {
-                studyLogs.mapNotNull { it.taskId }.toHashSet()
-            }
-            val loggedMinutesByTaskId = remember(studyLogs) {
-                studyLogs
-                    .filter { it.taskId != null }
-                    .groupBy { it.taskId!! }
-                    .mapValues { (_, logs) -> logs.sumOf { it.sessionMinutes.coerceAtLeast(0) } }
-            }
             when (currentScreen) {
                 ScreenTab.DASHBOARD -> DashboardScreen(
                     profile = profile,
-                    tasks = tasksForToday,
-                    todayStudyLogs = todayStudyLogs,
-                    allLoggedTaskIds = allLoggedTaskIds,
-                    loggedMinutesByTaskId = loggedMinutesByTaskId,
-                    backlogs = backlogs,
-                    chapters = chapters,
-                    onToggleTask = { viewModel.toggleTask(it) },
-                    onStartPomodoro = {
-                        viewModel.startPomodoroForTask(it)
-                        showPomodoroDialog = true
+                    tasks = uiState.tasksForToday,
+                    todayStudyLogs = uiState.studyLogsForToday,
+                    allLoggedTaskIds = uiState.allLoggedTaskIds,
+                    loggedMinutesByTaskId = uiState.loggedMinutesByTaskId,
+                    backlogs = snapshot.backlogs,
+                    chapters = snapshot.chapters,
+                    onToggleTask = { task ->
+                        dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                            viewModel.toggleTask(task, expectedGeneration = gen)
+                        }
+                    },
+                    onStartPomodoro = { task ->
+                        dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                            viewModel.startPomodoroForTask(task, expectedGeneration = gen)
+                            if (viewModel.hasActivePomodoroSession.value) {
+                                showPomodoroDialog = true
+                            }
+                        }
                     },
                     onNavigateToBacklogs = { currentScreen = ScreenTab.BACKLOGS },
                     onNavigateToAiMentor = { currentScreen = ScreenTab.AI_MENTOR },
                     onNavigateToPlanner = { currentScreen = ScreenTab.PLANNER },
-                    onAddTaskClick = { viewModel.openCreateTaskDialog(date = todayDate) }
+                    onAddTaskClick = {
+                        dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                            viewModel.openCreateTaskDialog(expectedGeneration = gen, date = todayDate)
+                        }
+                    }
                 )
 
                 ScreenTab.PLANNER -> PlannerScreen(
                     selectedDate = selectedDate,
                     onSelectDate = { viewModel.setSelectedDate(it) },
-                    tasks = tasksForDate,
-                    loggedMinutesByTaskId = loggedMinutesByTaskId,
-                    onToggleTask = { viewModel.toggleTask(it) },
-                    onStartPomodoro = {
-                        viewModel.startPomodoroForTask(it)
-                        showPomodoroDialog = true
+                    tasks = uiState.tasksForSelectedDate,
+                    loggedMinutesByTaskId = uiState.loggedMinutesByTaskId,
+                    onToggleTask = { task ->
+                        dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                            viewModel.toggleTask(task, expectedGeneration = gen)
+                        }
                     },
-                    onAddTaskClick = { viewModel.openCreateTaskDialog(date = selectedDate) },
+                    onStartPomodoro = { task ->
+                        dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                            viewModel.startPomodoroForTask(task, expectedGeneration = gen)
+                            if (viewModel.hasActivePomodoroSession.value) {
+                                showPomodoroDialog = true
+                            }
+                        }
+                    },
+                    onAddTaskClick = {
+                        dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                            viewModel.openCreateTaskDialog(expectedGeneration = gen, date = selectedDate)
+                        }
+                    },
                     onAddTaskAtSlot = { date, time ->
-                        viewModel.openCreateTaskDialog(date = date, time = time)
+                        dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                            viewModel.openCreateTaskDialog(
+                                expectedGeneration = gen,
+                                date = date,
+                                time = time
+                            )
+                        }
                     },
                     onEditTask = { task ->
-                        viewModel.openEditTaskDialog(task)
+                        dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                            viewModel.openEditTaskDialog(task, expectedGeneration = gen)
+                        }
                     }
                 )
 
                 ScreenTab.TASKS -> TasksScreen(
-                    tasks = allTasks,
-                    subjects = subjects,
-                    loggedMinutesByTaskId = loggedMinutesByTaskId,
-                    onToggleTask = { viewModel.toggleTask(it) },
-                    onDeleteTask = { viewModel.deleteTask(it) },
-                    onStartPomodoro = {
-                        viewModel.startPomodoroForTask(it)
-                        showPomodoroDialog = true
+                    tasks = uiState.allTasks,
+                    subjects = snapshot.subjects,
+                    loggedMinutesByTaskId = uiState.loggedMinutesByTaskId,
+                    onToggleTask = { task ->
+                        dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                            viewModel.toggleTask(task, expectedGeneration = gen)
+                        }
+                    },
+                    onDeleteTask = { task ->
+                        dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                            viewModel.deleteTask(task, expectedGeneration = gen)
+                        }
+                    },
+                    onStartPomodoro = { task ->
+                        dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                            viewModel.startPomodoroForTask(task, expectedGeneration = gen)
+                            if (viewModel.hasActivePomodoroSession.value) {
+                                showPomodoroDialog = true
+                            }
+                        }
                     },
                     onOpenCreateTask = {
-                        viewModel.openCreateTaskDialog(date = selectedDate)
+                        dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                            viewModel.openCreateTaskDialog(expectedGeneration = gen, date = selectedDate)
+                        }
                     },
                     onEditTask = { task ->
-                        viewModel.openEditTaskDialog(task)
+                        dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                            viewModel.openEditTaskDialog(task, expectedGeneration = gen)
+                        }
                     }
                 )
 
                 ScreenTab.SUBJECTS -> SubjectsScreen(
-                    subjects = subjects,
-                    chapters = chapters,
+                    subjects = snapshot.subjects,
+                    chapters = snapshot.chapters,
                     onUpdateChapterProgress = { chapter, status, conf ->
-                        viewModel.updateChapterProgress(chapter, status, conf)
+                        dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                            viewModel.updateChapterProgress(
+                                chapter = chapter,
+                                newStatus = status,
+                                confidence = conf,
+                                expectedGeneration = gen
+                            )
+                        }
                     }
                 )
 
                 ScreenTab.BACKLOGS -> BacklogScreen(
-                    backlogs = backlogs,
-                    subjects = subjects,
-                    productiveTimeSlotsCsv = profile?.productiveTimeSlots.orEmpty(),
+                    backlogs = snapshot.backlogs,
+                    subjects = snapshot.subjects,
+                    productiveTimeSlotsCsv = profile.productiveTimeSlots,
                     dailyBufferHours = backlogDailyBufferHours,
                     onDailyBufferHoursChange = { viewModel.setBacklogDailyBufferHours(it) },
                     generatedPlan = generatedRecoveryPlan,
                     isAiLoading = isAiLoading,
                     isCommittingPlan = isCommittingPlan,
                     commitResult = backlogCommitResult,
-                    onGeneratePlan = { viewModel.generateBacklogRecoveryPlan() },
+                    onGeneratePlan = {
+                        dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                            viewModel.generateBacklogRecoveryPlan(expectedGeneration = gen)
+                        }
+                    },
                     onDismissPlan = { viewModel.dismissRecoveryPlan() },
                     onDismissCommitFeedback = { viewModel.dismissBacklogCommitFeedback() },
                     onApplyPlan = {
@@ -522,39 +577,67 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                             currentScreen = ScreenTab.PLANNER
                         }
                     },
-                    onClearBacklog = { viewModel.markBacklogCleared(it) },
+                    onClearBacklog = { backlog ->
+                        dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                            viewModel.markBacklogCleared(backlog, expectedGeneration = gen)
+                        }
+                    },
                     onAddBacklog = { sub, ch, topic, urg, diff, hrs, reason ->
-                        viewModel.addBacklog(sub, ch, topic, urg, diff, hrs, reason)
+                        dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                            viewModel.addBacklog(
+                                subjectId = sub,
+                                chapterName = ch,
+                                topicTitle = topic,
+                                urgency = urg,
+                                difficulty = diff,
+                                estimatedHours = hrs,
+                                reason = reason,
+                                expectedGeneration = gen
+                            )
+                        }
                     }
                 )
 
                 ScreenTab.AI_MENTOR -> AiMentorScreen(
-                    messages = chatMessages,
+                    messages = snapshot.chatMessages,
                     isAiLoading = isAiLoading,
-                    onSendMessage = { viewModel.sendChatMessage(it) },
-                    onClearChat = { viewModel.clearChat() }
+                    onSendMessage = { text ->
+                        dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                            viewModel.sendChatMessage(text, expectedGeneration = gen)
+                        }
+                    },
+                    onClearChat = {
+                        dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                            viewModel.clearChat(expectedGeneration = gen)
+                        }
+                    }
                 )
 
                 ScreenTab.ANALYTICS -> AnalyticsScreen(
                     profile = profile,
-                    subjects = subjects,
-                    chapters = chapters,
-                    tasks = allTasks,
-                    studyLogs = studyLogs,
+                    subjects = snapshot.subjects,
+                    chapters = snapshot.chapters,
+                    tasks = uiState.allTasks,
+                    studyLogs = snapshot.studyLogs,
                     todayDate = todayDate
                 )
 
                 ScreenTab.SETTINGS -> SettingsScreen(
                     profile = profile,
-                    onUpdateProfile = {
-                        viewModel.updateProfileSettings(
-                            displayName = it.displayName,
-                            schoolOrCoaching = it.schoolOrCoaching,
-                            dailyHours = it.dailyTargetHours
-                        )
+                    onUpdateProfile = { updatedProfile ->
+                        dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                            viewModel.updateProfileSettings(
+                                displayName = updatedProfile.displayName,
+                                schoolOrCoaching = updatedProfile.schoolOrCoaching,
+                                dailyHours = updatedProfile.dailyTargetHours,
+                                expectedGeneration = gen
+                            )
+                        }
                     },
                     onResetOnboarding = {
-                        viewModel.resetOnboarding()
+                        dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                            viewModel.resetOnboarding(expectedGeneration = gen)
+                        }
                     },
                     themeMode = themeMode,
                     onSelectThemeMode = { mode ->
@@ -583,7 +666,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
     // Task Create / Edit Dialog
     taskDialogState?.let { dialogState ->
         TaskEditorDialog(
-            subjects = subjects,
+            subjects = snapshot.subjects,
             initialDate = dialogState.initialDate,
             initialTime = dialogState.initialTime,
             editingTask = dialogState.editingTask,
@@ -615,4 +698,13 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
             }
         )
     }
+}
+
+internal inline fun dispatchWithDisplayedGeneration(
+    displayedGeneration: Long?,
+    action: (Long) -> Unit
+): Boolean {
+    if (displayedGeneration == null) return false
+    action(displayedGeneration)
+    return true
 }

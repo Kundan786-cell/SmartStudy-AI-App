@@ -6,6 +6,9 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.viewModelScope
 import com.example.data.db.AppDatabase
+import com.example.data.db.ImportPhase
+import com.example.data.db.MutationResult
+import com.example.data.db.SnapshotReadResult
 import com.example.data.export.StudyDataExporter
 import com.example.data.export.StudyExportFailureReason
 import com.example.data.export.StudyExportResult
@@ -33,7 +36,24 @@ import java.time.temporal.ChronoUnit
 data class TaskDialogState(
     val initialDate: String,
     val initialTime: String,
-    val editingTask: TaskEntity? = null
+    val editingTask: TaskEntity? = null,
+    val capturedGeneration: Long? = null
+)
+
+data class StudyUiSnapshotState(
+    val snapshotState: VersionedSnapshotState = VersionedSnapshotState.Loading,
+    val snapshot: VersionedStudySnapshot? = null,
+    val displayedGeneration: Long? = snapshot?.generation,
+    val isImportInProgress: Boolean = snapshotState is VersionedSnapshotState.SuppressedImportInProgress,
+    val todayDate: String = LocalDate.now().toString(),
+    val selectedDate: String = LocalDate.now().toString(),
+    val tasksForToday: List<TaskEntity> = emptyList(),
+    val studyLogsForToday: List<StudyLogEntity> = emptyList(),
+    val tasksForSelectedDate: List<TaskEntity> = emptyList(),
+    val allTasks: List<TaskEntity> = emptyList(),
+    val allLoggedTaskIds: Set<Long> = emptySet(),
+    val loggedMinutesByTaskId: Map<Long, Int> = emptyMap(),
+    val activeBacklogsCount: Int = 0
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -56,28 +76,102 @@ class StudyViewModel internal constructor(
     val themeMode: StateFlow<ThemeMode> = themePreferencesRepository.themeModeFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, ThemeMode.SYSTEM)
 
-    val userProfile: StateFlow<UserProfileEntity?> = repository.getProfileFlow()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+    private val _lastValidSnapshot = MutableStateFlow<VersionedStudySnapshot?>(null)
+    private val _hasLoadedStudyLogs = MutableStateFlow(false)
 
-    val subjects: StateFlow<List<SubjectEntity>> = repository.getAllSubjects()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val versionedSnapshotState: StateFlow<VersionedSnapshotState> =
+        repository.observeVersionedSnapshot()
+            .onEach { state ->
+                if (state is VersionedSnapshotState.Ready) {
+                    val previous = _lastValidSnapshot.value
+                    if (previous == null || state.snapshot.generation >= previous.generation) {
+                        _lastValidSnapshot.value = state.snapshot
+                        _hasLoadedStudyLogs.value = true
+                    }
+                }
+            }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(5000),
+                initialValue = VersionedSnapshotState.Loading
+            )
 
-    val chapters: StateFlow<List<ChapterEntity>> = repository.getAllChapters()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    private val activeOrPreservedSnapshot: Flow<VersionedStudySnapshot?> =
+        versionedSnapshotState
+            .map { state ->
+                when (state) {
+                    is VersionedSnapshotState.Ready -> state.snapshot
+                    is VersionedSnapshotState.Loading,
+                    is VersionedSnapshotState.SuppressedImportInProgress -> _lastValidSnapshot.value
+                }
+            }
+            .distinctUntilChanged()
 
     private val _todayDate = MutableStateFlow(LocalDate.now().toString())
     val todayDate: StateFlow<String> = _todayDate.asStateFlow()
 
-    val tasksForToday: StateFlow<List<TaskEntity>> = _todayDate.flatMapLatest { date ->
-        repository.getTasksForDate(date)
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-    val studyLogsForToday: StateFlow<List<StudyLogEntity>> = _todayDate.flatMapLatest { date ->
-        repository.getLogsForDate(date)
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
     private val _selectedDate = MutableStateFlow(LocalDate.now().toString())
     val selectedDate: StateFlow<String> = _selectedDate.asStateFlow()
+
+    val uiSnapshotState: StateFlow<StudyUiSnapshotState> = combine(
+        versionedSnapshotState,
+        _todayDate,
+        _selectedDate
+    ) { state, today, selected ->
+        val activeSnapshot = when (state) {
+            is VersionedSnapshotState.Ready -> state.snapshot
+            is VersionedSnapshotState.Loading,
+            is VersionedSnapshotState.SuppressedImportInProgress -> _lastValidSnapshot.value
+        }
+        buildUiSnapshotState(
+            snapshotState = state,
+            snapshot = activeSnapshot,
+            todayDate = today,
+            selectedDate = selected
+        )
+    }
+        .distinctUntilChanged()
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(stopTimeoutMillis = 0L),
+            initialValue = StudyUiSnapshotState(
+                todayDate = _todayDate.value,
+                selectedDate = _selectedDate.value
+            )
+        )
+
+    val userProfile: StateFlow<UserProfileEntity?> = activeOrPreservedSnapshot
+        .map { it?.userProfile }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    val subjects: StateFlow<List<SubjectEntity>> = activeOrPreservedSnapshot
+        .map { it?.subjects.orEmpty() }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val chapters: StateFlow<List<ChapterEntity>> = activeOrPreservedSnapshot
+        .map { it?.chapters.orEmpty() }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val tasksForToday: StateFlow<List<TaskEntity>> = combine(
+        activeOrPreservedSnapshot,
+        _todayDate
+    ) { snapshot, date ->
+        filterAndSortTasksForDate(snapshot?.tasks.orEmpty(), date)
+    }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val studyLogsForToday: StateFlow<List<StudyLogEntity>> = combine(
+        activeOrPreservedSnapshot,
+        _todayDate
+    ) { snapshot, date ->
+        snapshot?.studyLogs.orEmpty().filter { it.sessionDate == date }
+    }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private val _selectedSlotTime = MutableStateFlow(TaskPlannerManager.defaultDynamicTime())
     val selectedSlotTime: StateFlow<String> = _selectedSlotTime.asStateFlow()
@@ -85,24 +179,33 @@ class StudyViewModel internal constructor(
     private val _taskDialogState = MutableStateFlow<TaskDialogState?>(null)
     val taskDialogState: StateFlow<TaskDialogState?> = _taskDialogState.asStateFlow()
 
-    val tasksForSelectedDate: StateFlow<List<TaskEntity>> = _selectedDate.flatMapLatest { date ->
-        repository.getTasksForDate(date)
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-    val allTasks: StateFlow<List<TaskEntity>> = repository.getAllTasks()
-        .map { TaskPlannerManager.sortTasksChronologically(it) }
+    val tasksForSelectedDate: StateFlow<List<TaskEntity>> = combine(
+        activeOrPreservedSnapshot,
+        _selectedDate
+    ) { snapshot, date ->
+        filterAndSortTasksForDate(snapshot?.tasks.orEmpty(), date)
+    }
+        .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val backlogs: StateFlow<List<BacklogEntity>> = repository.getAllBacklogs()
+    val allTasks: StateFlow<List<TaskEntity>> = activeOrPreservedSnapshot
+        .map { TaskPlannerManager.sortTasksChronologically(it?.tasks.orEmpty()) }
+        .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    private val _hasLoadedStudyLogs = MutableStateFlow(false)
-
-    val studyLogs: StateFlow<List<StudyLogEntity>> = repository.getAllLogs()
-        .onEach { _hasLoadedStudyLogs.value = true }
+    val backlogs: StateFlow<List<BacklogEntity>> = activeOrPreservedSnapshot
+        .map { it?.backlogs.orEmpty() }
+        .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val chatMessages: StateFlow<List<ChatMessageEntity>> = repository.getChatMessages()
+    val studyLogs: StateFlow<List<StudyLogEntity>> = activeOrPreservedSnapshot
+        .map { it?.studyLogs.orEmpty() }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val chatMessages: StateFlow<List<ChatMessageEntity>> = activeOrPreservedSnapshot
+        .map { it?.chatMessages.orEmpty() }
+        .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private val _isAiLoading = MutableStateFlow(false)
@@ -148,15 +251,99 @@ class StudyViewModel internal constructor(
     private val _exportResult = MutableStateFlow<StudyExportResult?>(null)
     val exportResult: StateFlow<StudyExportResult?> = _exportResult.asStateFlow()
 
+    private val _lastMutationRejection = MutableStateFlow<MutationResult.Rejected?>(null)
+    val lastMutationRejection: StateFlow<MutationResult.Rejected?> = _lastMutationRejection.asStateFlow()
+
+    private var _generatedRecoveryPlanGeneration: Long? = null
+    private var activePomodoroGeneration: Long? = null
     private var pomodoroJob: Job? = null
+
+    internal var startupJob: Job? = null
+        private set
 
     init {
         if (autoInitialize) {
-            viewModelScope.launch {
-                repository.initializeDatabaseIfEmpty()
-                repository.reconcileSubjectCounts()
-                repository.reconcileStreakForToday()
+            ensureStartupInitialized()
+        }
+    }
+
+    internal fun ensureStartupInitialized() {
+        if (startupJob != null) return
+        startupJob = viewModelScope.launch {
+            val initialOutcome = runStartupPass()
+            recordMutationOutcome(initialOutcome)
+            if (shouldAttemptStartupRecovery(initialOutcome)) {
+                repository.awaitImportIdle()
+                val recoveryOutcome = runStartupPass()
+                recordMutationOutcome(recoveryOutcome)
             }
+        }
+    }
+
+    private suspend fun runStartupPass(): MutationResult<Unit> {
+        val seedResult = repository.initializeDatabaseIfEmpty()
+        if (seedResult is MutationResult.Rejected) {
+            return seedResult
+        }
+        val startupGeneration = (seedResult as MutationResult.Success).resultingGeneration
+        val countsResult = repository.reconcileSubjectCounts(startupGeneration)
+        if (countsResult is MutationResult.Rejected) {
+            return countsResult
+        }
+        return repository.reconcileStreakForToday(expectedGeneration = startupGeneration)
+    }
+
+    private fun currentReadySnapshot(): VersionedStudySnapshot? =
+        (versionedSnapshotState.value as? VersionedSnapshotState.Ready)?.snapshot
+
+    private fun requireReadySnapshotForAction(): VersionedStudySnapshot? {
+        val currentPhase = repository.importPhase.value
+        if (currentPhase != ImportPhase.IDLE) {
+            _lastMutationRejection.value = MutationResult.Rejected.ImportInProgress(currentPhase)
+            return null
+        }
+        return when (val state = versionedSnapshotState.value) {
+            is VersionedSnapshotState.Ready -> state.snapshot
+            is VersionedSnapshotState.SuppressedImportInProgress -> {
+                _lastMutationRejection.value = MutationResult.Rejected.ImportInProgress(state.phase)
+                null
+            }
+            is VersionedSnapshotState.Loading -> null
+        }
+    }
+
+    private fun requireReadySnapshotForExpectedGeneration(
+        expectedGeneration: Long
+    ): VersionedStudySnapshot? {
+        val currentPhase = repository.importPhase.value
+        if (currentPhase != ImportPhase.IDLE) {
+            _lastMutationRejection.value = MutationResult.Rejected.ImportInProgress(currentPhase)
+            return null
+        }
+        return when (val state = versionedSnapshotState.value) {
+            is VersionedSnapshotState.SuppressedImportInProgress -> {
+                _lastMutationRejection.value = MutationResult.Rejected.ImportInProgress(state.phase)
+                null
+            }
+            is VersionedSnapshotState.Loading -> null
+            is VersionedSnapshotState.Ready -> {
+                if (state.snapshot.generation != expectedGeneration) {
+                    _lastMutationRejection.value = MutationResult.Rejected.StaleGeneration(
+                        expected = expectedGeneration,
+                        actual = state.snapshot.generation
+                    )
+                    null
+                } else {
+                    state.snapshot
+                }
+            }
+        }
+    }
+
+    private fun recordMutationOutcome(result: MutationResult<*>) {
+        when (result) {
+            is MutationResult.Success -> _lastMutationRejection.value = null
+            is MutationResult.Rejected -> _lastMutationRejection.value = result
         }
     }
 
@@ -170,8 +357,13 @@ class StudyViewModel internal constructor(
         val currentStr = current.toString()
         if (shouldRefreshTodayDate(_todayDate.value, current)) {
             _todayDate.value = currentStr
+            val readySnapshot = currentReadySnapshot() ?: return
             viewModelScope.launch {
-                repository.reconcileStreakForToday(current)
+                val result = repository.reconcileStreakForToday(
+                    expectedGeneration = readySnapshot.generation,
+                    today = current
+                )
+                recordMutationOutcome(result)
             }
         }
     }
@@ -189,26 +381,64 @@ class StudyViewModel internal constructor(
     }
 
     fun openCreateTaskDialog(
+        expectedGeneration: Long,
         date: String = _selectedDate.value,
         time: String? = null
+    ) {
+        val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
+        openCreateTaskDialogWithGeneration(
+            capturedGeneration = readySnapshot.generation,
+            date = date,
+            time = time
+        )
+    }
+
+    @Deprecated("Use openCreateTaskDialog(expectedGeneration, date, time) with displayed snapshot generation")
+    fun openCreateTaskDialog(
+        date: String = _selectedDate.value,
+        time: String? = null
+    ) {
+        val readySnapshot = requireReadySnapshotForAction() ?: return
+        openCreateTaskDialogWithGeneration(
+            capturedGeneration = readySnapshot.generation,
+            date = date,
+            time = time
+        )
+    }
+
+    private fun openCreateTaskDialogWithGeneration(
+        capturedGeneration: Long,
+        date: String,
+        time: String?
     ) {
         val state = resolveCreateDialogState(
             currentSelectedDate = _selectedDate.value,
             currentSelectedTime = _selectedSlotTime.value,
             requestedDate = date,
             requestedTime = time
-        )
+        ).copy(capturedGeneration = capturedGeneration)
         _selectedDate.value = state.initialDate
         _selectedSlotTime.value = state.initialTime
         _taskDialogState.value = state
     }
 
-    fun openEditTaskDialog(task: TaskEntity) {
+    fun openEditTaskDialog(task: TaskEntity, expectedGeneration: Long) {
+        val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
         _taskDialogState.value = resolveEditDialogState(
             task = task,
             fallbackDate = _selectedDate.value,
             fallbackTime = _selectedSlotTime.value
-        )
+        ).copy(capturedGeneration = readySnapshot.generation)
+    }
+
+    @Deprecated("Use openEditTaskDialog(task, expectedGeneration) with displayed snapshot generation")
+    fun openEditTaskDialog(task: TaskEntity) {
+        val readySnapshot = requireReadySnapshotForAction() ?: return
+        _taskDialogState.value = resolveEditDialogState(
+            task = task,
+            fallbackDate = _selectedDate.value,
+            fallbackTime = _selectedSlotTime.value
+        ).copy(capturedGeneration = readySnapshot.generation)
     }
 
     fun dismissTaskDialog() {
@@ -216,17 +446,34 @@ class StudyViewModel internal constructor(
     }
 
     fun saveTaskFromDialog(valid: TaskValidationResult.Valid) {
-        val currentEditing = _taskDialogState.value?.editingTask
-        _selectedDate.value = valid.scheduledDate
-        _selectedSlotTime.value = valid.scheduledStartTime
+        val dialogState = _taskDialogState.value ?: return
+        val capturedGeneration = dialogState.capturedGeneration
         _taskDialogState.value = null
+        if (capturedGeneration == null) {
+            (versionedSnapshotState.value as? VersionedSnapshotState.SuppressedImportInProgress)?.let { suppressed ->
+                _lastMutationRejection.value = MutationResult.Rejected.ImportInProgress(suppressed.phase)
+            }
+            return
+        }
+        val currentEditing = dialogState.editingTask
 
         viewModelScope.launch {
-            if (currentEditing != null) {
-                repository.updateTask(TaskPlannerManager.applyTaskEdit(currentEditing, valid))
+            val result = if (currentEditing != null) {
+                repository.updateTask(
+                    TaskPlannerManager.applyTaskEdit(currentEditing, valid),
+                    expectedGeneration = capturedGeneration
+                )
             } else {
-                repository.addTask(TaskPlannerManager.buildNewTask(valid))
+                repository.addTask(
+                    TaskPlannerManager.buildNewTask(valid),
+                    expectedGeneration = capturedGeneration
+                )
             }
+            if (result is MutationResult.Success) {
+                _selectedDate.value = valid.scheduledDate
+                _selectedSlotTime.value = valid.scheduledStartTime
+            }
+            recordMutationOutcome(result)
         }
     }
 
@@ -237,11 +484,15 @@ class StudyViewModel internal constructor(
         targetExams: List<String>,
         targetYear: Int,
         dailyHours: Float,
-        coaching: String
+        coaching: String,
+        expectedGeneration: Long
     ) {
+        val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
+        val sourceProfile = readySnapshot.userProfile
+        val capturedGeneration = readySnapshot.generation
         viewModelScope.launch {
             val updated = applyOnboarding(
-                current = userProfile.value,
+                current = sourceProfile,
                 displayName = displayName,
                 grade = grade,
                 stream = stream,
@@ -250,30 +501,41 @@ class StudyViewModel internal constructor(
                 dailyHours = dailyHours,
                 coaching = coaching
             )
-            repository.updateProfile(updated)
+            recordMutationOutcome(repository.updateProfile(updated, expectedGeneration = capturedGeneration))
         }
     }
 
     fun updateProfileSettings(
         displayName: String,
         schoolOrCoaching: String,
-        dailyHours: Float
+        dailyHours: Float,
+        expectedGeneration: Long
     ) {
+        val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
+        val sourceProfile = readySnapshot.userProfile ?: return
+        val capturedGeneration = readySnapshot.generation
         viewModelScope.launch {
-            val current = userProfile.value ?: return@launch
             val updated = applyProfileSettings(
-                current = current,
+                current = sourceProfile,
                 displayName = displayName,
                 schoolOrCoaching = schoolOrCoaching,
                 dailyHours = dailyHours
             )
-            repository.updateProfile(updated)
+            recordMutationOutcome(repository.updateProfile(updated, expectedGeneration = capturedGeneration))
         }
     }
 
-    fun resetOnboarding() {
+    fun resetOnboarding(expectedGeneration: Long) {
+        val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
+        val sourceProfile = readySnapshot.userProfile
+        val capturedGeneration = readySnapshot.generation
         viewModelScope.launch {
-            repository.updateProfile(applyResetOnboarding(userProfile.value))
+            recordMutationOutcome(
+                repository.updateProfile(
+                    applyResetOnboarding(sourceProfile),
+                    expectedGeneration = capturedGeneration
+                )
+            )
         }
     }
 
@@ -285,10 +547,13 @@ class StudyViewModel internal constructor(
         priority: String,
         scheduledDate: String,
         scheduledStartTime: String,
-        estimatedMinutes: Int
+        estimatedMinutes: Int,
+        expectedGeneration: Long
     ) {
+        val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
+        val capturedGeneration = readySnapshot.generation
         viewModelScope.launch {
-            repository.addTask(
+            val result = repository.addTask(
                 TaskEntity(
                     subjectId = subjectId,
                     title = title,
@@ -299,25 +564,48 @@ class StudyViewModel internal constructor(
                     scheduledStartTime = scheduledStartTime,
                     estimatedMinutes = estimatedMinutes,
                     status = "PENDING"
-                )
+                ),
+                expectedGeneration = capturedGeneration
+            )
+            recordMutationOutcome(result)
+        }
+    }
+
+    fun toggleTask(task: TaskEntity, expectedGeneration: Long) {
+        val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
+        val capturedGeneration = readySnapshot.generation
+        viewModelScope.launch {
+            recordMutationOutcome(
+                repository.toggleTaskCompletion(task, expectedGeneration = capturedGeneration)
             )
         }
     }
 
-    fun toggleTask(task: TaskEntity) {
-        viewModelScope.launch {
-            repository.toggleTaskCompletion(task)
-        }
+    fun deleteTask(task: TaskEntity, expectedGeneration: Long) {
+        val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
+        deleteTaskWithReadySnapshot(task, readySnapshot)
     }
 
+    @Deprecated("Use deleteTask(task, expectedGeneration) with displayed snapshot generation")
     fun deleteTask(task: TaskEntity) {
+        val readySnapshot = requireReadySnapshotForAction() ?: return
+        deleteTaskWithReadySnapshot(task, readySnapshot)
+    }
+
+    private fun deleteTaskWithReadySnapshot(
+        task: TaskEntity,
+        readySnapshot: VersionedStudySnapshot
+    ) {
+        val capturedGeneration = readySnapshot.generation
         val activeTask = _activePomodoroTask.value
         if (activeTask != null && activeTask.id == task.id) {
             _activePomodoroSubjectId.value = activeTask.subjectId.ifBlank { "general" }
             _activePomodoroTask.value = null
         }
         viewModelScope.launch {
-            repository.deleteTask(task)
+            recordMutationOutcome(
+                repository.deleteTask(task, expectedGeneration = capturedGeneration)
+            )
         }
     }
 
@@ -334,7 +622,8 @@ class StudyViewModel internal constructor(
         urgency: String,
         difficulty: String,
         estimatedHours: Float,
-        reason: String
+        reason: String,
+        expectedGeneration: Long
     ) {
         val validation = BacklogRecoveryManager.validateBacklogInput(
             subjectId = subjectId,
@@ -347,35 +636,77 @@ class StudyViewModel internal constructor(
         )
         if (validation !is BacklogValidationResult.Valid) return
 
+        val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
+        val capturedGeneration = readySnapshot.generation
         viewModelScope.launch {
             val item = BacklogRecoveryManager.buildBacklogEntity(validation)
-            repository.addBacklog(item)
-            _backlogCommitResult.value = null
+            val result = repository.addBacklog(item, expectedGeneration = capturedGeneration)
+            if (result is MutationResult.Success) {
+                _backlogCommitResult.value = null
+            }
+            recordMutationOutcome(result)
         }
     }
 
-    fun markBacklogCleared(backlog: BacklogEntity) {
+    fun markBacklogCleared(backlog: BacklogEntity, expectedGeneration: Long) {
+        val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
+        val capturedGeneration = readySnapshot.generation
         viewModelScope.launch {
             val updated = backlog.copy(status = "CLEARED", recoveredHours = backlog.estimatedHoursToClear)
-            repository.updateBacklog(updated)
-            val existingPlan = _generatedRecoveryPlan.value
-            if (existingPlan != null && existingPlan.scheduledItems.any { it.backlogId == backlog.id }) {
-                _generatedRecoveryPlan.value = null
+            val result = repository.updateBacklog(updated, expectedGeneration = capturedGeneration)
+            if (result is MutationResult.Success) {
+                val existingPlan = _generatedRecoveryPlan.value
+                if (existingPlan != null && existingPlan.scheduledItems.any { it.backlogId == backlog.id }) {
+                    _generatedRecoveryPlan.value = null
+                    _generatedRecoveryPlanGeneration = null
+                }
             }
+            recordMutationOutcome(result)
         }
     }
 
+    fun generateBacklogRecoveryPlan(expectedGeneration: Long) {
+        val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
+        generateBacklogRecoveryPlanFromSnapshot(readySnapshot)
+    }
+
+    @Deprecated("Use generateBacklogRecoveryPlan(expectedGeneration) with displayed snapshot generation")
     fun generateBacklogRecoveryPlan() {
+        val readySnapshot = requireReadySnapshotForAction() ?: return
+        generateBacklogRecoveryPlanFromSnapshot(readySnapshot)
+    }
+
+    private fun generateBacklogRecoveryPlanFromSnapshot(readySnapshot: VersionedStudySnapshot) {
+        val snapshotGeneration = readySnapshot.generation
+        val activeBacklogs = readySnapshot.backlogs.filter { it.status != "CLEARED" }
         viewModelScope.launch {
             _isAiLoading.value = true
             _backlogCommitResult.value = null
             try {
-                val activeBacklogs = backlogs.value.filter { it.status != "CLEARED" }
-                val plan = repository.generateBacklogRecoveryPlan(
-                    backlogs = activeBacklogs,
-                    dailyBufferHours = _backlogDailyBufferHours.value
-                )
-                _generatedRecoveryPlan.value = plan
+                when (
+                    val planResult = repository.generateBacklogRecoveryPlan(
+                        backlogs = activeBacklogs,
+                        dailyBufferHours = _backlogDailyBufferHours.value
+                    )
+                ) {
+                    is SnapshotReadResult.Available -> {
+                        if (planResult.generation == snapshotGeneration) {
+                            _generatedRecoveryPlan.value = planResult.value
+                            _generatedRecoveryPlanGeneration = planResult.generation
+                            _lastMutationRejection.value = null
+                        } else {
+                            _generatedRecoveryPlan.value = null
+                            _generatedRecoveryPlanGeneration = null
+                            _lastMutationRejection.value = MutationResult.Rejected.StaleGeneration(
+                                expected = snapshotGeneration,
+                                actual = planResult.generation
+                            )
+                        }
+                    }
+                    is SnapshotReadResult.SuppressedImportInProgress -> {
+                        _lastMutationRejection.value = MutationResult.Rejected.ImportInProgress(planResult.phase)
+                    }
+                }
             } finally {
                 _isAiLoading.value = false
             }
@@ -384,6 +715,7 @@ class StudyViewModel internal constructor(
 
     fun dismissRecoveryPlan() {
         _generatedRecoveryPlan.value = null
+        _generatedRecoveryPlanGeneration = null
     }
 
     fun dismissBacklogCommitFeedback() {
@@ -393,22 +725,32 @@ class StudyViewModel internal constructor(
     fun applyRecoveryPlan(onCleanSuccess: () -> Unit = {}) {
         if (_isCommittingPlan.value) return
         val plan = _generatedRecoveryPlan.value ?: return
+        val capturedGeneration = _generatedRecoveryPlanGeneration ?: return
         if (plan.scheduledItems.isEmpty() && plan.missedTaskIdsByBacklog.isEmpty()) return
 
         viewModelScope.launch {
             _isCommittingPlan.value = true
             try {
-                val result = repository.commitBacklogPlanToTasks(plan)
-                _backlogCommitResult.value = result
-                val hasChanges = result.createdTasksCount > 0 ||
-                    result.rescheduledTasksCount > 0 ||
-                    result.reconciledMissedTasksCount > 0 ||
-                    result.skippedDuplicatesCount > 0
-                if (!result.hasPartialFailure && hasChanges) {
-                    _generatedRecoveryPlan.value = null
-                }
-                if ((result.createdTasksCount > 0 || result.rescheduledTasksCount > 0) && !result.hasPartialFailure) {
-                    onCleanSuccess()
+                when (val mutationResult = repository.commitBacklogPlanToTasks(plan, capturedGeneration)) {
+                    is MutationResult.Success -> {
+                        _lastMutationRejection.value = null
+                        val result = mutationResult.value
+                        _backlogCommitResult.value = result
+                        val hasChanges = result.createdTasksCount > 0 ||
+                            result.rescheduledTasksCount > 0 ||
+                            result.reconciledMissedTasksCount > 0 ||
+                            result.skippedDuplicatesCount > 0
+                        if (!result.hasPartialFailure && hasChanges) {
+                            _generatedRecoveryPlan.value = null
+                            _generatedRecoveryPlanGeneration = null
+                        }
+                        if ((result.createdTasksCount > 0 || result.rescheduledTasksCount > 0) && !result.hasPartialFailure) {
+                            onCleanSuccess()
+                        }
+                    }
+                    is MutationResult.Rejected -> {
+                        _lastMutationRejection.value = mutationResult
+                    }
                 }
             } finally {
                 _isCommittingPlan.value = false
@@ -416,34 +758,104 @@ class StudyViewModel internal constructor(
         }
     }
 
-    fun updateChapterProgress(chapter: ChapterEntity, newStatus: String, confidence: Int) {
+    fun updateChapterProgress(
+        chapter: ChapterEntity,
+        newStatus: String,
+        confidence: Int,
+        expectedGeneration: Long
+    ) {
+        val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
+        val capturedGeneration = readySnapshot.generation
         viewModelScope.launch {
             val updated = chapter.copy(status = newStatus, confidenceLevel = confidence)
-            repository.updateChapterStatus(updated)
+            recordMutationOutcome(
+                repository.updateChapterStatus(updated, expectedGeneration = capturedGeneration)
+            )
         }
     }
 
-    fun sendChatMessage(text: String) {
+    fun sendChatMessage(text: String, expectedGeneration: Long) {
+        val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
+        val capturedGeneration = readySnapshot.generation
         viewModelScope.launch {
             _isAiLoading.value = true
-            repository.sendChatMessage(text)
-            _isAiLoading.value = false
+            try {
+                recordMutationOutcome(
+                    repository.sendChatMessage(text, expectedGeneration = capturedGeneration)
+                )
+            } finally {
+                _isAiLoading.value = false
+            }
         }
     }
 
-    fun clearChat() {
+    fun clearChat(expectedGeneration: Long) {
+        val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
+        val capturedGeneration = readySnapshot.generation
         viewModelScope.launch {
-            repository.clearChat()
+            recordMutationOutcome(
+                repository.clearChat(expectedGeneration = capturedGeneration)
+            )
         }
     }
 
     // Pomodoro Timer Controls
     fun startPomodoroForTask(
         task: TaskEntity?,
+        expectedGeneration: Long,
         durationMinutes: Int? = null
     ) {
+        val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
+        startPomodoroSessionInternal(
+            task = task,
+            durationMinutes = durationMinutes,
+            startGeneration = readySnapshot.generation,
+            snapshotStudyLogs = readySnapshot.studyLogs,
+            allowColdDbLogLookup = false
+        )
+    }
+
+    @Deprecated("Use startPomodoroForTask(task, expectedGeneration, durationMinutes) with displayed snapshot generation")
+    fun startPomodoroForTask(
+        task: TaskEntity?,
+        durationMinutes: Int? = null
+    ) {
+        val currentImportPhase = repository.importPhase.value
+        if (currentImportPhase != ImportPhase.IDLE) {
+            _lastMutationRejection.value = MutationResult.Rejected.ImportInProgress(currentImportPhase)
+            return
+        }
+        val snapshotState = versionedSnapshotState.value
+        if (snapshotState is VersionedSnapshotState.SuppressedImportInProgress) {
+            _lastMutationRejection.value = MutationResult.Rejected.ImportInProgress(snapshotState.phase)
+            return
+        }
+
+        val readySnapshot = (snapshotState as? VersionedSnapshotState.Ready)?.snapshot
+        val availableLogs = readySnapshot?.studyLogs
+            ?: _lastValidSnapshot.value?.studyLogs
+            ?: studyLogs.value
+
+        startPomodoroSessionInternal(
+            task = task,
+            durationMinutes = durationMinutes,
+            startGeneration = readySnapshot?.generation,
+            snapshotStudyLogs = availableLogs,
+            allowColdDbLogLookup = !_hasLoadedStudyLogs.value
+        )
+    }
+
+    private fun startPomodoroSessionInternal(
+        task: TaskEntity?,
+        durationMinutes: Int?,
+        startGeneration: Long?,
+        snapshotStudyLogs: List<StudyLogEntity>,
+        allowColdDbLogLookup: Boolean
+    ) {
+        activePomodoroGeneration = startGeneration
+
         val cachedLogged = if (task != null) {
-            studyLogs.value
+            snapshotStudyLogs
                 .filter { it.taskId == task.id }
                 .sumOf { it.sessionMinutes.coerceAtLeast(0) }
         } else {
@@ -462,17 +874,30 @@ class StudyViewModel internal constructor(
 
         pomodoroJob?.cancel()
         pomodoroJob = viewModelScope.launch {
-            if (durationMinutes == null && task != null && task.id > 0L && !_hasLoadedStudyLogs.value) {
-                val repoLogged = repository.getLoggedMinutesForTask(task.id)
-                val resolvedMinutes = BacklogRecoveryManager
-                    .resolvePomodoroDurationMinutes(task, repoLogged)
-                    .coerceAtLeast(1)
-                if (resolvedMinutes != initialMinutes &&
-                    _hasActivePomodoroSession.value &&
-                    _activePomodoroTask.value?.id == task.id
-                ) {
-                    _pomodoroTotalSeconds.value = resolvedMinutes * 60
-                    _pomodoroRemainingSeconds.value = resolvedMinutes * 60
+            if (durationMinutes == null && task != null && task.id > 0L && allowColdDbLogLookup) {
+                when (val loggedResult = repository.getLoggedMinutesForTask(task.id)) {
+                    is SnapshotReadResult.Available -> {
+                        if (activePomodoroGeneration == null &&
+                            _hasActivePomodoroSession.value &&
+                            _activePomodoroTask.value?.id == task.id
+                        ) {
+                            activePomodoroGeneration = loggedResult.generation
+                        }
+                        val resolvedMinutes = BacklogRecoveryManager
+                            .resolvePomodoroDurationMinutes(task, loggedResult.value)
+                            .coerceAtLeast(1)
+                        if (resolvedMinutes != initialMinutes &&
+                            _hasActivePomodoroSession.value &&
+                            _activePomodoroTask.value?.id == task.id
+                        ) {
+                            _pomodoroTotalSeconds.value = resolvedMinutes * 60
+                            _pomodoroRemainingSeconds.value = resolvedMinutes * 60
+                        }
+                    }
+                    is SnapshotReadResult.SuppressedImportInProgress -> {
+                        _lastMutationRejection.value =
+                            MutationResult.Rejected.ImportInProgress(loggedResult.phase)
+                    }
                 }
             }
             while (_pomodoroRemainingSeconds.value > 0 && _isPomodoroRunning.value) {
@@ -521,12 +946,32 @@ class StudyViewModel internal constructor(
         val subject = task?.subjectId?.takeIf { it.isNotBlank() }
             ?: _activePomodoroSubjectId.value.ifBlank { "general" }
         val minutesStudied = (_pomodoroTotalSeconds.value - _pomodoroRemainingSeconds.value) / 60
+        val capturedGeneration = activePomodoroGeneration
+        activePomodoroGeneration = null
         _pomodoroRemainingSeconds.value = _pomodoroTotalSeconds.value
         _activePomodoroTask.value = null
         _activePomodoroSubjectId.value = "general"
         if (minutesStudied > 0) {
+            if (capturedGeneration == null) {
+                val activeImportPhase = repository.importPhase.value
+                if (activeImportPhase != ImportPhase.IDLE) {
+                    _lastMutationRejection.value = MutationResult.Rejected.ImportInProgress(activeImportPhase)
+                } else {
+                    (versionedSnapshotState.value as? VersionedSnapshotState.SuppressedImportInProgress)?.let { suppressed ->
+                        _lastMutationRejection.value = MutationResult.Rejected.ImportInProgress(suppressed.phase)
+                    }
+                }
+                return
+            }
             viewModelScope.launch {
-                repository.recordStudySession(task?.id, subject, minutesStudied)
+                recordMutationOutcome(
+                    repository.recordStudySession(
+                        taskId = task?.id,
+                        subjectId = subject,
+                        minutes = minutesStudied,
+                        expectedGeneration = capturedGeneration
+                    )
+                )
             }
         }
     }
@@ -535,6 +980,7 @@ class StudyViewModel internal constructor(
         _isPomodoroRunning.value = false
         _hasActivePomodoroSession.value = false
         pomodoroJob?.cancel()
+        activePomodoroGeneration = null
         _pomodoroRemainingSeconds.value = _pomodoroTotalSeconds.value
         _activePomodoroTask.value = null
         _activePomodoroSubjectId.value = "general"
@@ -700,6 +1146,57 @@ class StudyViewModel internal constructor(
                 isRunning ||
                 activeTask != null ||
                 (remainingSeconds in 1 until totalSeconds)
+        }
+
+        internal fun shouldAttemptStartupRecovery(outcome: MutationResult<*>): Boolean =
+            when (outcome) {
+                is MutationResult.Rejected.ImportInProgress,
+                is MutationResult.Rejected.StaleGeneration -> true
+                is MutationResult.Success -> false
+            }
+
+        private fun filterAndSortTasksForDate(
+            tasks: List<TaskEntity>,
+            date: String
+        ): List<TaskEntity> = tasks
+            .filter { it.scheduledDate == date }
+            .sortedWith(
+                compareBy<TaskEntity>(
+                    { it.scheduledStartTime },
+                    { it.id }
+                )
+            )
+
+        internal fun buildUiSnapshotState(
+            snapshotState: VersionedSnapshotState,
+            snapshot: VersionedStudySnapshot?,
+            todayDate: String,
+            selectedDate: String
+        ): StudyUiSnapshotState {
+            val tasks = snapshot?.tasks.orEmpty()
+            val logs = snapshot?.studyLogs.orEmpty()
+            val backlogs = snapshot?.backlogs.orEmpty()
+            val loggedTaskIds = logs.mapNotNull { it.taskId }.toHashSet()
+            val loggedMinutes = logs
+                .filter { it.taskId != null }
+                .groupBy { it.taskId!! }
+                .mapValues { (_, taskLogs) -> taskLogs.sumOf { it.sessionMinutes.coerceAtLeast(0) } }
+
+            return StudyUiSnapshotState(
+                snapshotState = snapshotState,
+                snapshot = snapshot,
+                displayedGeneration = snapshot?.generation,
+                isImportInProgress = snapshotState is VersionedSnapshotState.SuppressedImportInProgress,
+                todayDate = todayDate,
+                selectedDate = selectedDate,
+                tasksForToday = filterAndSortTasksForDate(tasks, todayDate),
+                studyLogsForToday = logs.filter { it.sessionDate == todayDate },
+                tasksForSelectedDate = filterAndSortTasksForDate(tasks, selectedDate),
+                allTasks = TaskPlannerManager.sortTasksChronologically(tasks),
+                allLoggedTaskIds = loggedTaskIds,
+                loggedMinutesByTaskId = loggedMinutes,
+                activeBacklogsCount = backlogs.count { it.status != "CLEARED" }
+            )
         }
     }
 }

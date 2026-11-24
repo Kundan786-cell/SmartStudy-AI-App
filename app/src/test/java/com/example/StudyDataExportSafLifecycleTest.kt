@@ -33,6 +33,7 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.example.data.db.AppDatabase
+import com.example.data.db.MutationResult
 import com.example.data.export.CleanupStatus
 import com.example.data.export.ExportRecordCounts
 import com.example.data.export.StudyDataExporter
@@ -131,7 +132,7 @@ class StudyDataExportSafLifecycleTest {
 
     @Test
     fun safExportSucceedsOnEmptyPlaceholderDocumentAndReadsBackValidJson() = runBlocking {
-        repository.initializeDatabaseIfEmpty()
+        assertTrue(repository.initializeDatabaseIfEmpty() is MutationResult.Success)
         registerTestDocumentsProvider()
         val docId = "doc_success"
         val docUri = TestSafDocumentsProvider.putEmptyDocument(docId, "smartstudy-backup.json", supportsDelete = true)
@@ -155,7 +156,7 @@ class StudyDataExportSafLifecycleTest {
 
     @Test
     fun safExportDeletesZeroBytePlaceholderWhenPreWriteValidationFails() = runBlocking {
-        repository.initializeDatabaseIfEmpty()
+        assertTrue(repository.initializeDatabaseIfEmpty() is MutationResult.Success)
         val beforeSubjects = database.subjectDao().getAllSubjectsSync()
         registerTestDocumentsProvider()
         val docId = "doc_prewrite_fail"
@@ -181,7 +182,7 @@ class StudyDataExportSafLifecycleTest {
 
     @Test
     fun safExportDeletesPartialDocumentAfterMidWriteIOException() = runBlocking {
-        repository.initializeDatabaseIfEmpty()
+        assertTrue(repository.initializeDatabaseIfEmpty() is MutationResult.Success)
         val beforeTasks = database.taskDao().getAllTasks().first()
         registerTestDocumentsProvider()
         val docId = "doc_midwrite_fail"
@@ -210,7 +211,7 @@ class StudyDataExportSafLifecycleTest {
 
     @Test
     fun safExportReportsUnsupportedCleanupWhenProviderLacksDeleteFlag() = runBlocking {
-        repository.initializeDatabaseIfEmpty()
+        assertTrue(repository.initializeDatabaseIfEmpty() is MutationResult.Success)
         val beforeSubjects = database.subjectDao().getAllSubjectsSync()
         val beforeTasks = database.taskDao().getAllTasks().first()
         registerTestDocumentsProvider()
@@ -243,7 +244,7 @@ class StudyDataExportSafLifecycleTest {
 
     @Test
     fun safExportSkipsDeletionWhenColumnFlagsIsNullAndPreservesOriginalFailureReason() = runBlocking {
-        repository.initializeDatabaseIfEmpty()
+        assertTrue(repository.initializeDatabaseIfEmpty() is MutationResult.Success)
         val beforeSubjects = database.subjectDao().getAllSubjectsSync()
         val beforeTasks = database.taskDao().getAllTasks().first()
         registerTestDocumentsProvider()
@@ -276,7 +277,7 @@ class StudyDataExportSafLifecycleTest {
 
     @Test
     fun safExportRejectsZeroSizeWithUnreadableInputStreamWithoutOpeningWriteOrDeleting() = runBlocking {
-        repository.initializeDatabaseIfEmpty()
+        assertTrue(repository.initializeDatabaseIfEmpty() is MutationResult.Success)
         val beforeSubjects = database.subjectDao().getAllSubjectsSync()
         val beforeTasks = database.taskDao().getAllTasks().first()
         registerTestDocumentsProvider()
@@ -302,7 +303,7 @@ class StudyDataExportSafLifecycleTest {
 
     @Test
     fun safExportReportsCleanupFailedWhenDeleteDocumentReturnsFalse() = runBlocking {
-        repository.initializeDatabaseIfEmpty()
+        assertTrue(repository.initializeDatabaseIfEmpty() is MutationResult.Success)
         registerTestDocumentsProvider()
         val docId = "doc_delete_fails"
         val docUri = TestSafDocumentsProvider.putEmptyDocument(
@@ -356,7 +357,7 @@ class StudyDataExportSafLifecycleTest {
 
     @Test
     fun safExportAbortsWithDestinationUnverifiedWhenProviderSizeIsNullAndReadIsBlocked() = runBlocking {
-        repository.initializeDatabaseIfEmpty()
+        assertTrue(repository.initializeDatabaseIfEmpty() is MutationResult.Success)
         registerTestDocumentsProvider()
         val docId = "doc_unreadable"
         val docUri = TestSafDocumentsProvider.putUnreadableDocument(
@@ -380,7 +381,7 @@ class StudyDataExportSafLifecycleTest {
 
     @Test
     fun safExportRefusesNonEmptyExistingSafDocumentWithoutDeletingIt() = runBlocking {
-        repository.initializeDatabaseIfEmpty()
+        assertTrue(repository.initializeDatabaseIfEmpty() is MutationResult.Success)
         registerTestDocumentsProvider()
         val docId = "doc_nonempty"
         val existingJson = """{"formatVersion":1,"preserved":true}"""
@@ -403,7 +404,7 @@ class StudyDataExportSafLifecycleTest {
 
     @Test
     fun viewModelPreventsDuplicatePickerLaunchesAndConcurrentExports() {
-        runBlocking { repository.initializeDatabaseIfEmpty() }
+        runBlocking { assertTrue(repository.initializeDatabaseIfEmpty() is MutationResult.Success) }
         val app = context as Application
         val blockWriteGate = CompletableDeferred<Unit>()
         val gatedDispatcher = object : CoroutineDispatcher() {

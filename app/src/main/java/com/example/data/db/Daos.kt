@@ -63,6 +63,9 @@ interface TaskDao {
     @Query("SELECT * FROM tasks ORDER BY scheduledDate DESC, scheduledStartTime ASC, id DESC")
     fun getAllTasks(): Flow<List<TaskEntity>>
 
+    @Query("SELECT * FROM tasks ORDER BY scheduledDate DESC, scheduledStartTime ASC, id DESC")
+    suspend fun getAllTasksSync(): List<TaskEntity>
+
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertTask(task: TaskEntity): Long
 
@@ -92,6 +95,9 @@ interface TaskDao {
 interface BacklogDao {
     @Query("SELECT * FROM backlogs ORDER BY CASE urgency WHEN 'CRITICAL' THEN 1 WHEN 'HIGH' THEN 2 ELSE 3 END, createdAt DESC")
     fun getAllBacklogs(): Flow<List<BacklogEntity>>
+
+    @Query("SELECT * FROM backlogs ORDER BY CASE urgency WHEN 'CRITICAL' THEN 1 WHEN 'HIGH' THEN 2 ELSE 3 END, createdAt DESC")
+    suspend fun getAllBacklogsSync(): List<BacklogEntity>
 
     @Query("SELECT * FROM backlogs WHERE status != 'CLEARED'")
     fun getActiveBacklogs(): Flow<List<BacklogEntity>>
@@ -143,6 +149,9 @@ interface StudyLogDao {
 interface ChatDao {
     @Query("SELECT * FROM chat_messages ORDER BY timestamp ASC")
     fun getAllMessages(): Flow<List<ChatMessageEntity>>
+
+    @Query("SELECT * FROM chat_messages ORDER BY timestamp ASC")
+    suspend fun getAllMessagesSync(): List<ChatMessageEntity>
 
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertMessage(message: ChatMessageEntity)
