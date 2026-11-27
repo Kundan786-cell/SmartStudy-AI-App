@@ -793,9 +793,15 @@ class RoomDataIntegrityTest {
             val app = ApplicationProvider.getApplicationContext<Application>()
             val viewModel = StudyViewModel(app, repository, autoInitialize = false)
             snapshotCollectorJob = awaitViewModelReady(viewModel, mainDispatcher)
+            val displayedGeneration = (viewModel.versionedSnapshotState.value as VersionedSnapshotState.Ready)
+                .snapshot.generation
 
             // Start 25m Pomodoro on activeTask and let 2 minutes elapse
-            viewModel.startPomodoroForTask(activeTask, durationMinutes = 25)
+            viewModel.startPomodoroForTask(
+                activeTask,
+                expectedGeneration = displayedGeneration,
+                durationMinutes = 25
+            )
             mainDispatcher.scheduler.advanceTimeBy(120_000L)
             mainDispatcher.scheduler.runCurrent()
 
@@ -806,7 +812,7 @@ class RoomDataIntegrityTest {
             assertEquals("chemistry", viewModel.activePomodoroSubjectId.value)
 
             // Deleting a DIFFERENT task must not affect the active Pomodoro session
-            viewModel.deleteTask(otherTask)
+            viewModel.deleteTask(otherTask, expectedGeneration = displayedGeneration)
             mainDispatcher.scheduler.runCurrent()
             assertEquals(activeTaskId, viewModel.activePomodoroTask.value?.id)
             assertEquals("chemistry", viewModel.activePomodoroSubjectId.value)
@@ -814,7 +820,7 @@ class RoomDataIntegrityTest {
             assertEquals(23 * 60, viewModel.pomodoroRemainingSeconds.value)
 
             // Delete the ACTIVE Pomodoro task -> timer keeps running, remaining/total preserved, subject preserved, task detached
-            viewModel.deleteTask(activeTask)
+            viewModel.deleteTask(activeTask, expectedGeneration = displayedGeneration)
             mainDispatcher.scheduler.runCurrent()
             assertNull("Active task association must be detached", viewModel.activePomodoroTask.value)
             assertEquals("chemistry", viewModel.activePomodoroSubjectId.value)
@@ -1249,9 +1255,11 @@ class RoomDataIntegrityTest {
             val app = ApplicationProvider.getApplicationContext<Application>()
             val viewModel = StudyViewModel(app, repository, autoInitialize = false)
             snapshotCollectorJob = awaitViewModelReady(viewModel, mainDispatcher)
+            val displayedGeneration = (viewModel.versionedSnapshotState.value as VersionedSnapshotState.Ready)
+                .snapshot.generation
 
             // Default Pomodoro duration uses 35m remaining instead of full 60m
-            viewModel.startPomodoroForTask(task)
+            viewModel.startPomodoroForTask(task, expectedGeneration = displayedGeneration)
             assertEquals(35 * 60, viewModel.pomodoroTotalSeconds.value)
             assertEquals(35 * 60, viewModel.pomodoroRemainingSeconds.value)
             assertTrue(viewModel.hasActivePomodoroSession.value)
@@ -1261,7 +1269,7 @@ class RoomDataIntegrityTest {
             assertFalse(viewModel.isPomodoroRunning.value)
             assertEquals(35 * 60, viewModel.pomodoroRemainingSeconds.value)
 
-            viewModel.deleteTask(task)
+            viewModel.deleteTask(task, expectedGeneration = displayedGeneration)
             mainDispatcher.scheduler.runCurrent()
 
             assertNull(viewModel.activePomodoroTask.value)
@@ -1318,9 +1326,11 @@ class RoomDataIntegrityTest {
                 expectedGeneration = currentGeneration()
             ).requireSuccess()
             val secondTask = database.taskDao().getTaskById(secondTaskId)!!
-            viewModel.startPomodoroForTask(secondTask)
+            val secondGeneration = (viewModel.versionedSnapshotState.value as VersionedSnapshotState.Ready)
+                .snapshot.generation
+            viewModel.startPomodoroForTask(secondTask, expectedGeneration = secondGeneration)
             viewModel.togglePomodoroPause()
-            viewModel.deleteTask(secondTask)
+            viewModel.deleteTask(secondTask, expectedGeneration = secondGeneration)
             mainDispatcher.scheduler.runCurrent()
             assertTrue(viewModel.hasActivePomodoroSession.value)
 
@@ -1391,7 +1401,13 @@ class RoomDataIntegrityTest {
 
         // Launch Pomodoro from ViewModel, immediately pause at 0s elapsed, close modal, delete task -> pill must stay visible
         composeTestRule.runOnIdle {
-            viewModel.startPomodoroForTask(seededTask, durationMinutes = 35)
+            val readyGeneration = (viewModel.versionedSnapshotState.value as VersionedSnapshotState.Ready)
+                .snapshot.generation
+            viewModel.startPomodoroForTask(
+                seededTask,
+                expectedGeneration = readyGeneration,
+                durationMinutes = 35
+            )
             viewModel.togglePomodoroPause()
         }
         composeTestRule.waitUntil(timeoutMillis = 5_000L) {
@@ -1400,7 +1416,9 @@ class RoomDataIntegrityTest {
         composeTestRule.onNodeWithTag("close_pomodoro_button").performClick()
 
         composeTestRule.runOnIdle {
-            viewModel.deleteTask(seededTask)
+            val readyGeneration = (viewModel.versionedSnapshotState.value as VersionedSnapshotState.Ready)
+                .snapshot.generation
+            viewModel.deleteTask(seededTask, expectedGeneration = readyGeneration)
         }
         composeTestRule.waitForIdle()
 
@@ -1745,8 +1763,10 @@ class RoomDataIntegrityTest {
             val app = ApplicationProvider.getApplicationContext<Application>()
             val viewModel = StudyViewModel(app, repository, autoInitialize = false)
             snapshotCollectorJob = awaitViewModelReady(viewModel, mainDispatcher)
+            val displayedGeneration = (viewModel.versionedSnapshotState.value as VersionedSnapshotState.Ready)
+                .snapshot.generation
             val taskB = database.taskDao().getTaskById(secondId)!!
-            viewModel.openEditTaskDialog(taskB)
+            viewModel.openEditTaskDialog(taskB, expectedGeneration = displayedGeneration)
             viewModel.saveTaskFromDialog(
                 TaskValidationResult.Valid(
                     subjectId = taskB.subjectId,
@@ -1863,58 +1883,74 @@ class RoomDataIntegrityTest {
 
             val app = ApplicationProvider.getApplicationContext<Application>()
 
-            // A) Direct invocation BEFORE studyLogs StateFlow is collected -> falls back to repository DB query cleanly
+            // A) Cold ViewModel in Loading state -> rejects Pomodoro start (both default and explicit duration)
+            //    with zero active session and zero study logs written.
             val coldVm = StudyViewModel(app, repository, autoInitialize = false)
-            coldVm.startPomodoroForTask(taskHistOnly)
-            repeat(50) {
-                mainDispatcher.scheduler.runCurrent()
-                if (coldVm.pomodoroTotalSeconds.value == 35 * 60) return@repeat
-                Thread.sleep(20)
-            }
-            assertEquals(35 * 60, coldVm.pomodoroTotalSeconds.value)
-            assertEquals(35 * 60, coldVm.pomodoroRemainingSeconds.value)
-            coldVm.dismissPomodoro()
+            assertEquals(VersionedSnapshotState.Loading, coldVm.versionedSnapshotState.value)
 
-            coldVm.startPomodoroForTask(taskBothPartial)
-            repeat(50) {
-                mainDispatcher.scheduler.runCurrent()
-                if (coldVm.pomodoroTotalSeconds.value == 35 * 60) return@repeat
-                Thread.sleep(20)
-            }
-            assertEquals(35 * 60, coldVm.pomodoroTotalSeconds.value)
-            coldVm.dismissPomodoro()
-
-            assertEquals(0, BacklogRecoveryManager.resolveRemainingTaskMinutes(taskZeroRem, 60))
-            coldVm.startPomodoroForTask(taskZeroRem)
-            repeat(50) {
-                mainDispatcher.scheduler.runCurrent()
-                if (coldVm.pomodoroTotalSeconds.value == 15 * 60) return@repeat
-                Thread.sleep(20)
-            }
-            assertEquals(15 * 60, coldVm.pomodoroTotalSeconds.value)
-            coldVm.dismissPomodoro()
-
-            // Explicit durationMinutes override must always win
-            coldVm.startPomodoroForTask(taskHistOnly, durationMinutes = 40)
+            coldVm.startPomodoroForTask(taskHistOnly, expectedGeneration = 0L)
+            mainDispatcher.scheduler.advanceTimeBy(120_000L)
             mainDispatcher.scheduler.runCurrent()
-            assertEquals(40 * 60, coldVm.pomodoroTotalSeconds.value)
-            coldVm.dismissPomodoro()
+            coldVm.finishPomodoroSession()
+            mainDispatcher.scheduler.advanceUntilIdle()
+            assertFalse(coldVm.hasActivePomodoroSession.value)
+            assertFalse(coldVm.isPomodoroRunning.value)
+            assertNull(coldVm.activePomodoroTask.value)
+            assertEquals(3, database.studyLogDao().getAllLogsSync().size)
 
-            // B) Collected studyLogs StateFlow -> resolves synchronously with 0 delay/DB wait
+            coldVm.startPomodoroForTask(taskHistOnly, expectedGeneration = 0L, durationMinutes = 40)
+            mainDispatcher.scheduler.advanceTimeBy(60_000L)
+            mainDispatcher.scheduler.runCurrent()
+            coldVm.finishPomodoroSession()
+            mainDispatcher.scheduler.advanceUntilIdle()
+            assertFalse(coldVm.hasActivePomodoroSession.value)
+            assertFalse(coldVm.isPomodoroRunning.value)
+            assertNull(coldVm.activePomodoroTask.value)
+            assertEquals(3, database.studyLogDao().getAllLogsSync().size)
+
+            // B) Collected versionedSnapshotState (Ready) -> resolves historical logged duration synchronously
+            //    and rejects stale-generation starts cleanly.
             val warmVm = StudyViewModel(app, repository, autoInitialize = false)
-            val collectJob = launch { warmVm.studyLogs.collect {} }
+            val collectJob = launch { warmVm.versionedSnapshotState.collect {} }
             repeat(100) {
                 mainDispatcher.scheduler.runCurrent()
-                if (warmVm.studyLogs.value.size == 3) return@repeat
+                val ready = warmVm.versionedSnapshotState.value as? VersionedSnapshotState.Ready
+                if (ready != null && ready.snapshot.studyLogs.size == 3) return@repeat
                 kotlinx.coroutines.delay(20)
             }
-            assertEquals(3, warmVm.studyLogs.value.size)
+            val readySnapshot = (warmVm.versionedSnapshotState.value as VersionedSnapshotState.Ready).snapshot
+            assertEquals(3, readySnapshot.studyLogs.size)
+            val readyGen = readySnapshot.generation
 
-            warmVm.startPomodoroForTask(taskHistOnly)
-            // Synchronous immediately before scheduler.runCurrent():
+            warmVm.startPomodoroForTask(taskHistOnly, expectedGeneration = readyGen)
+            assertTrue(warmVm.hasActivePomodoroSession.value)
             assertEquals(35 * 60, warmVm.pomodoroTotalSeconds.value)
             assertEquals(35 * 60, warmVm.pomodoroRemainingSeconds.value)
             warmVm.dismissPomodoro()
+
+            warmVm.startPomodoroForTask(taskBothPartial, expectedGeneration = readyGen)
+            assertEquals(35 * 60, warmVm.pomodoroTotalSeconds.value)
+            warmVm.dismissPomodoro()
+
+            assertEquals(0, BacklogRecoveryManager.resolveRemainingTaskMinutes(taskZeroRem, 60))
+            warmVm.startPomodoroForTask(taskZeroRem, expectedGeneration = readyGen)
+            assertEquals(15 * 60, warmVm.pomodoroTotalSeconds.value)
+            warmVm.dismissPomodoro()
+
+            // Explicit durationMinutes override must win on Ready snapshot
+            warmVm.startPomodoroForTask(taskHistOnly, expectedGeneration = readyGen, durationMinutes = 40)
+            assertEquals(40 * 60, warmVm.pomodoroTotalSeconds.value)
+            warmVm.dismissPomodoro()
+
+            // Stale expectedGeneration on Ready snapshot must reject without starting session
+            warmVm.startPomodoroForTask(taskHistOnly, expectedGeneration = readyGen + 1L, durationMinutes = 25)
+            assertFalse(warmVm.hasActivePomodoroSession.value)
+            assertNull(warmVm.activePomodoroTask.value)
+            assertEquals(
+                MutationResult.Rejected.StaleGeneration(expected = readyGen + 1L, actual = readyGen),
+                warmVm.lastMutationRejection.value
+            )
+
             collectJob.cancel()
         } finally {
             Dispatchers.resetMain()

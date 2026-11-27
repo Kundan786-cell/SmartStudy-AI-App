@@ -10,11 +10,18 @@ import android.provider.OpenableColumns
 import androidx.room.withTransaction
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.example.data.db.AppDatabase
+import com.example.data.db.DatabaseCoordinatorRegistry
+import com.example.data.db.ImportPhase
+import com.example.data.db.SnapshotReadResult
 import com.squareup.moshi.JsonAdapter
 import com.squareup.moshi.JsonReader
 import com.squareup.moshi.Moshi
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okio.BufferedSink
 import okio.buffer
@@ -34,7 +41,8 @@ sealed class StudyExportResult {
         val roomSchemaVersion: Int,
         val exportedAt: String,
         val byteCount: Long,
-        val recordCounts: ExportRecordCounts
+        val recordCounts: ExportRecordCounts,
+        val exportedGeneration: Long? = null
     ) : StudyExportResult()
 
     data object Cancelled : StudyExportResult()
@@ -53,7 +61,8 @@ enum class StudyExportFailureReason {
     DESTINATION_UNVERIFIED,
     SERIALIZATION_OR_VALIDATION_ERROR,
     STORAGE_WRITE_ERROR,
-    DATABASE_READ_ERROR
+    DATABASE_READ_ERROR,
+    IMPORT_IN_PROGRESS
 }
 
 enum class CleanupStatus {
@@ -65,8 +74,26 @@ enum class CleanupStatus {
 
 internal data class ExportDatabaseSnapshot(
     val roomSchemaVersion: Int,
+    val generation: Long,
     val tables: ExportTablesData
 )
+
+private sealed class ReadSnapshotOutcome {
+    data class Ready(val snapshot: ExportDatabaseSnapshot) : ReadSnapshotOutcome()
+    data class ImportInProgress(val phase: ImportPhase) : ReadSnapshotOutcome()
+}
+
+private sealed class BuildExportOutcome {
+    data class Ready(
+        val document: StudyDataExportDocument,
+        val exportedGeneration: Long
+    ) : BuildExportOutcome()
+
+    data class ImportInProgress(val phase: ImportPhase) : BuildExportOutcome()
+}
+
+private class ExportSuppressedByImportException(val phase: ImportPhase) :
+    IllegalStateException("Export suppressed while backup import is ${phase.name}.")
 
 private sealed class DestinationTarget {
     data class NewLocalFile(val file: File) : DestinationTarget()
@@ -156,8 +183,20 @@ class StudyDataExporter internal constructor(
         moshi.adapter(ExportChatMessage::class.java).serializeNulls()
     }
 
-    suspend fun buildExportDocument(): StudyDataExportDocument = withContext(ioDispatcher) {
-        val snapshot = readAtomicDatabaseSnapshot()
+    suspend fun buildExportDocument(): StudyDataExportDocument {
+        return when (val outcome = buildExportDocumentInternal()) {
+            is BuildExportOutcome.Ready -> outcome.document
+            is BuildExportOutcome.ImportInProgress -> throw ExportSuppressedByImportException(outcome.phase)
+        }
+    }
+
+    private suspend fun buildExportDocumentInternal(): BuildExportOutcome = withContext(ioDispatcher) {
+        val snapshot = when (val readOutcome = readAtomicDatabaseSnapshot()) {
+            is ReadSnapshotOutcome.Ready -> readOutcome.snapshot
+            is ReadSnapshotOutcome.ImportInProgress -> {
+                return@withContext BuildExportOutcome.ImportInProgress(readOutcome.phase)
+            }
+        }
         val nowMillis = clockMillis()
         val exportedAtIso = Instant.ofEpochMilli(nowMillis).toString()
         val tables = snapshot.tables
@@ -170,14 +209,17 @@ class StudyDataExporter internal constructor(
             studyLogs = tables.studyLogs.size,
             chatMessages = tables.chatMessages.size
         )
-        StudyDataExportDocument(
-            formatVersion = StudyDataExportDocument.CURRENT_FORMAT_VERSION,
-            formatId = StudyDataExportDocument.FORMAT_ID,
-            exportedAt = exportedAtIso,
-            exportedAtEpochMillis = nowMillis,
-            roomSchemaVersion = snapshot.roomSchemaVersion,
-            recordCounts = counts,
-            data = tables
+        BuildExportOutcome.Ready(
+            document = StudyDataExportDocument(
+                formatVersion = StudyDataExportDocument.CURRENT_FORMAT_VERSION,
+                formatId = StudyDataExportDocument.FORMAT_ID,
+                exportedAt = exportedAtIso,
+                exportedAtEpochMillis = nowMillis,
+                roomSchemaVersion = snapshot.roomSchemaVersion,
+                recordCounts = counts,
+                data = tables
+            ),
+            exportedGeneration = snapshot.generation
         )
     }
 
@@ -185,6 +227,8 @@ class StudyDataExporter internal constructor(
         contentResolver: ContentResolver,
         destinationUri: Uri
     ): StudyExportResult = withContext(ioDispatcher) {
+        currentCoroutineContext().ensureActive()
+
         val target = when (destinationUri.scheme) {
             ContentResolver.SCHEME_FILE -> {
                 val targetFile = destinationUri.path?.takeIf { it.isNotBlank() }?.let(::File)
@@ -258,8 +302,14 @@ class StudyDataExporter internal constructor(
             }
         }
 
-        val document = try {
-            buildExportDocument()
+        val buildOutcome = try {
+            currentCoroutineContext().ensureActive()
+            buildExportDocumentInternal()
+        } catch (ce: CancellationException) {
+            withContext(NonCancellable) {
+                cleanupSafIfPlaceholder(contentResolver, destinationUri, target)
+            }
+            throw ce
         } catch (t: Throwable) {
             val (cleanupStatus, cleanupNote) = cleanupSafIfPlaceholder(contentResolver, destinationUri, target)
             return@withContext buildFailureWithCleanup(
@@ -270,8 +320,27 @@ class StudyDataExporter internal constructor(
             )
         }
 
+        val (document, exportedGeneration) = when (buildOutcome) {
+            is BuildExportOutcome.Ready -> buildOutcome.document to buildOutcome.exportedGeneration
+            is BuildExportOutcome.ImportInProgress -> {
+                val (cleanupStatus, cleanupNote) = cleanupSafIfPlaceholder(contentResolver, destinationUri, target)
+                return@withContext buildFailureWithCleanup(
+                    reason = StudyExportFailureReason.IMPORT_IN_PROGRESS,
+                    baseMessage = "Export cannot start while a backup import is in progress (${buildOutcome.phase.name}).",
+                    cleanupStatus = cleanupStatus,
+                    cleanupNote = cleanupNote
+                )
+            }
+        }
+
         val stagingFile = try {
+            currentCoroutineContext().ensureActive()
             createAndValidateStagedJsonFile(document)
+        } catch (ce: CancellationException) {
+            withContext(NonCancellable) {
+                cleanupSafIfPlaceholder(contentResolver, destinationUri, target)
+            }
+            throw ce
         } catch (t: Throwable) {
             val (cleanupStatus, cleanupNote) = cleanupSafIfPlaceholder(contentResolver, destinationUri, target)
             return@withContext buildFailureWithCleanup(
@@ -284,6 +353,7 @@ class StudyDataExporter internal constructor(
 
         var createdLocalFile = false
         try {
+            currentCoroutineContext().ensureActive()
             when (target) {
                 is DestinationTarget.NewLocalFile -> {
                     val parent = target.file.parentFile
@@ -292,6 +362,8 @@ class StudyDataExporter internal constructor(
                     }
                     val created = try {
                         target.file.createNewFile()
+                    } catch (ce: CancellationException) {
+                        throw ce
                     } catch (t: Throwable) {
                         return@withContext StudyExportResult.Failure(
                             reason = StudyExportFailureReason.STORAGE_WRITE_ERROR,
@@ -328,25 +400,20 @@ class StudyDataExporter internal constructor(
             }
 
             val bytesWritten = try {
+                currentCoroutineContext().ensureActive()
                 writeValidatedFileToUri(contentResolver, destinationUri, stagingFile)
-            } catch (t: Throwable) {
-                val (cleanupStatus, cleanupNote) = when {
-                    createdLocalFile && target is DestinationTarget.NewLocalFile -> {
-                        if (target.file.delete()) {
-                            CleanupStatus.DELETED_INCOMPLETE_DESTINATION to
-                                "Incomplete local destination file was deleted."
-                        } else {
-                            CleanupStatus.CLEANUP_FAILED to
-                                "Failed to delete incomplete local destination file."
-                        }
-                    }
-
-                    target is DestinationTarget.SafPlaceholder -> {
-                        cleanupSafPlaceholder(contentResolver, destinationUri, target.documentFlags)
-                    }
-
-                    else -> CleanupStatus.NOT_NEEDED to null
+            } catch (ce: CancellationException) {
+                withContext(NonCancellable) {
+                    cleanupIncompleteDestination(contentResolver, destinationUri, target, createdLocalFile)
                 }
+                throw ce
+            } catch (t: Throwable) {
+                val (cleanupStatus, cleanupNote) = cleanupIncompleteDestination(
+                    contentResolver,
+                    destinationUri,
+                    target,
+                    createdLocalFile
+                )
                 return@withContext buildFailureWithCleanup(
                     reason = StudyExportFailureReason.STORAGE_WRITE_ERROR,
                     baseMessage = "Failed to write export file to storage: ${t.message ?: "I/O error"}.",
@@ -365,18 +432,29 @@ class StudyDataExporter internal constructor(
                 roomSchemaVersion = document.roomSchemaVersion,
                 exportedAt = document.exportedAt,
                 byteCount = bytesWritten,
-                recordCounts = document.recordCounts
+                recordCounts = document.recordCounts,
+                exportedGeneration = exportedGeneration
             )
+        } catch (ce: CancellationException) {
+            withContext(NonCancellable) {
+                cleanupIncompleteDestination(contentResolver, destinationUri, target, createdLocalFile)
+            }
+            throw ce
         } finally {
-            stagingFile.delete()
+            withContext(NonCancellable) {
+                stagingFile.delete()
+            }
         }
     }
 
     internal suspend fun exportToStream(
         outputStreamProvider: () -> OutputStream?
     ): StudyExportResult = withContext(ioDispatcher) {
-        val document = try {
-            buildExportDocument()
+        val buildOutcome = try {
+            currentCoroutineContext().ensureActive()
+            buildExportDocumentInternal()
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             return@withContext StudyExportResult.Failure(
                 reason = StudyExportFailureReason.DATABASE_READ_ERROR,
@@ -384,8 +462,21 @@ class StudyDataExporter internal constructor(
             )
         }
 
+        val (document, exportedGeneration) = when (buildOutcome) {
+            is BuildExportOutcome.Ready -> buildOutcome.document to buildOutcome.exportedGeneration
+            is BuildExportOutcome.ImportInProgress -> {
+                return@withContext StudyExportResult.Failure(
+                    reason = StudyExportFailureReason.IMPORT_IN_PROGRESS,
+                    message = "Export cannot start while a backup import is in progress (${buildOutcome.phase.name})."
+                )
+            }
+        }
+
         val stagingFile = try {
+            currentCoroutineContext().ensureActive()
             createAndValidateStagedJsonFile(document)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             return@withContext StudyExportResult.Failure(
                 reason = StudyExportFailureReason.SERIALIZATION_OR_VALIDATION_ERROR,
@@ -394,6 +485,7 @@ class StudyDataExporter internal constructor(
         }
 
         try {
+            currentCoroutineContext().ensureActive()
             val out = outputStreamProvider()
                 ?: return@withContext StudyExportResult.Failure(
                     reason = StudyExportFailureReason.STORAGE_WRITE_ERROR,
@@ -408,15 +500,20 @@ class StudyDataExporter internal constructor(
                 roomSchemaVersion = document.roomSchemaVersion,
                 exportedAt = document.exportedAt,
                 byteCount = bytesWritten,
-                recordCounts = document.recordCounts
+                recordCounts = document.recordCounts,
+                exportedGeneration = exportedGeneration
             )
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             StudyExportResult.Failure(
                 reason = StudyExportFailureReason.STORAGE_WRITE_ERROR,
                 message = "Failed to write export stream: ${t.message ?: "I/O error"}."
             )
         } finally {
-            stagingFile.delete()
+            withContext(NonCancellable) {
+                stagingFile.delete()
+            }
         }
     }
 
@@ -750,11 +847,37 @@ class StudyDataExporter internal constructor(
         )
     }
 
-    private fun writeValidatedFileToUri(
+    private fun cleanupIncompleteDestination(
+        contentResolver: ContentResolver,
+        destinationUri: Uri,
+        target: DestinationTarget,
+        createdLocalFile: Boolean
+    ): Pair<CleanupStatus, String?> {
+        return when {
+            createdLocalFile && target is DestinationTarget.NewLocalFile -> {
+                if (target.file.delete()) {
+                    CleanupStatus.DELETED_INCOMPLETE_DESTINATION to
+                        "Incomplete local destination file was deleted."
+                } else {
+                    CleanupStatus.CLEANUP_FAILED to
+                        "Failed to delete incomplete local destination file."
+                }
+            }
+
+            target is DestinationTarget.SafPlaceholder -> {
+                cleanupSafPlaceholder(contentResolver, destinationUri, target.documentFlags)
+            }
+
+            else -> CleanupStatus.NOT_NEEDED to null
+        }
+    }
+
+    private suspend fun writeValidatedFileToUri(
         contentResolver: ContentResolver,
         destinationUri: Uri,
         stagingFile: File
     ): Long {
+        currentCoroutineContext().ensureActive()
         val rawStream = contentResolver.openOutputStream(destinationUri)
             ?: throw IOException("ContentResolver returned null OutputStream for destination URI.")
         val outputStream = outputStreamWrapper?.invoke(rawStream) ?: rawStream
@@ -763,45 +886,60 @@ class StudyDataExporter internal constructor(
         }
     }
 
-    private fun copyFileToOutputStream(sourceFile: File, outputStream: OutputStream): Long {
+    private suspend fun copyFileToOutputStream(sourceFile: File, outputStream: OutputStream): Long {
         var totalBytes = 0L
         val buffer = ByteArray(DEFAULT_COPY_BUFFER_SIZE)
         sourceFile.inputStream().use { input ->
             while (true) {
+                currentCoroutineContext().ensureActive()
                 val read = input.read(buffer)
                 if (read <= 0) break
                 outputStream.write(buffer, 0, read)
                 totalBytes += read
             }
         }
+        currentCoroutineContext().ensureActive()
         outputStream.flush()
         return totalBytes
     }
 
-    private suspend fun readAtomicDatabaseSnapshot(): ExportDatabaseSnapshot {
-        return database.withTransaction {
-            val db = database.openHelper.writableDatabase
-            val schemaVersion = db.version
-            val profiles = readUserProfiles(db)
-            val subjects = readSubjects(db)
-            val chapters = readChapters(db)
-            val tasks = readTasks(db)
-            val backlogs = readBacklogs(db)
-            val studyLogs = readStudyLogs(db)
-            val chatMessages = readChatMessages(db)
+    private suspend fun readAtomicDatabaseSnapshot(): ReadSnapshotOutcome {
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(database)
+        val currentPhase = coordinator.importPhase.value
+        if (currentPhase != ImportPhase.IDLE) {
+            return ReadSnapshotOutcome.ImportInProgress(currentPhase)
+        }
+        return when (
+            val lockResult = coordinator.withNormalReadLock(database) { lockedGeneration ->
+                database.withTransaction {
+                    val db = database.openHelper.writableDatabase
+                    val schemaVersion = db.version
+                    val profiles = readUserProfiles(db)
+                    val subjects = readSubjects(db)
+                    val chapters = readChapters(db)
+                    val tasks = readTasks(db)
+                    val backlogs = readBacklogs(db)
+                    val studyLogs = readStudyLogs(db)
+                    val chatMessages = readChatMessages(db)
 
-            ExportDatabaseSnapshot(
-                roomSchemaVersion = schemaVersion,
-                tables = ExportTablesData(
-                    userProfiles = profiles,
-                    subjects = subjects,
-                    chapters = chapters,
-                    tasks = tasks,
-                    backlogs = backlogs,
-                    studyLogs = studyLogs,
-                    chatMessages = chatMessages
-                )
-            )
+                    ExportDatabaseSnapshot(
+                        roomSchemaVersion = schemaVersion,
+                        generation = lockedGeneration,
+                        tables = ExportTablesData(
+                            userProfiles = profiles,
+                            subjects = subjects,
+                            chapters = chapters,
+                            tasks = tasks,
+                            backlogs = backlogs,
+                            studyLogs = studyLogs,
+                            chatMessages = chatMessages
+                        )
+                    )
+                }
+            }
+        ) {
+            is SnapshotReadResult.Available -> ReadSnapshotOutcome.Ready(lockResult.value)
+            is SnapshotReadResult.SuppressedImportInProgress -> ReadSnapshotOutcome.ImportInProgress(lockResult.phase)
         }
     }
 

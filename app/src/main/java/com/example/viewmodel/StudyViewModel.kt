@@ -77,7 +77,6 @@ class StudyViewModel internal constructor(
         .stateIn(viewModelScope, SharingStarted.Eagerly, ThemeMode.SYSTEM)
 
     private val _lastValidSnapshot = MutableStateFlow<VersionedStudySnapshot?>(null)
-    private val _hasLoadedStudyLogs = MutableStateFlow(false)
 
     val versionedSnapshotState: StateFlow<VersionedSnapshotState> =
         repository.observeVersionedSnapshot()
@@ -86,7 +85,6 @@ class StudyViewModel internal constructor(
                     val previous = _lastValidSnapshot.value
                     if (previous == null || state.snapshot.generation >= previous.generation) {
                         _lastValidSnapshot.value = state.snapshot
-                        _hasLoadedStudyLogs.value = true
                     }
                 }
             }
@@ -296,22 +294,6 @@ class StudyViewModel internal constructor(
     private fun currentReadySnapshot(): VersionedStudySnapshot? =
         (versionedSnapshotState.value as? VersionedSnapshotState.Ready)?.snapshot
 
-    private fun requireReadySnapshotForAction(): VersionedStudySnapshot? {
-        val currentPhase = repository.importPhase.value
-        if (currentPhase != ImportPhase.IDLE) {
-            _lastMutationRejection.value = MutationResult.Rejected.ImportInProgress(currentPhase)
-            return null
-        }
-        return when (val state = versionedSnapshotState.value) {
-            is VersionedSnapshotState.Ready -> state.snapshot
-            is VersionedSnapshotState.SuppressedImportInProgress -> {
-                _lastMutationRejection.value = MutationResult.Rejected.ImportInProgress(state.phase)
-                null
-            }
-            is VersionedSnapshotState.Loading -> null
-        }
-    }
-
     private fun requireReadySnapshotForExpectedGeneration(
         expectedGeneration: Long
     ): VersionedStudySnapshot? {
@@ -393,19 +375,6 @@ class StudyViewModel internal constructor(
         )
     }
 
-    @Deprecated("Use openCreateTaskDialog(expectedGeneration, date, time) with displayed snapshot generation")
-    fun openCreateTaskDialog(
-        date: String = _selectedDate.value,
-        time: String? = null
-    ) {
-        val readySnapshot = requireReadySnapshotForAction() ?: return
-        openCreateTaskDialogWithGeneration(
-            capturedGeneration = readySnapshot.generation,
-            date = date,
-            time = time
-        )
-    }
-
     private fun openCreateTaskDialogWithGeneration(
         capturedGeneration: Long,
         date: String,
@@ -424,16 +393,6 @@ class StudyViewModel internal constructor(
 
     fun openEditTaskDialog(task: TaskEntity, expectedGeneration: Long) {
         val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
-        _taskDialogState.value = resolveEditDialogState(
-            task = task,
-            fallbackDate = _selectedDate.value,
-            fallbackTime = _selectedSlotTime.value
-        ).copy(capturedGeneration = readySnapshot.generation)
-    }
-
-    @Deprecated("Use openEditTaskDialog(task, expectedGeneration) with displayed snapshot generation")
-    fun openEditTaskDialog(task: TaskEntity) {
-        val readySnapshot = requireReadySnapshotForAction() ?: return
         _taskDialogState.value = resolveEditDialogState(
             task = task,
             fallbackDate = _selectedDate.value,
@@ -586,12 +545,6 @@ class StudyViewModel internal constructor(
         deleteTaskWithReadySnapshot(task, readySnapshot)
     }
 
-    @Deprecated("Use deleteTask(task, expectedGeneration) with displayed snapshot generation")
-    fun deleteTask(task: TaskEntity) {
-        val readySnapshot = requireReadySnapshotForAction() ?: return
-        deleteTaskWithReadySnapshot(task, readySnapshot)
-    }
-
     private fun deleteTaskWithReadySnapshot(
         task: TaskEntity,
         readySnapshot: VersionedStudySnapshot
@@ -667,12 +620,6 @@ class StudyViewModel internal constructor(
 
     fun generateBacklogRecoveryPlan(expectedGeneration: Long) {
         val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
-        generateBacklogRecoveryPlanFromSnapshot(readySnapshot)
-    }
-
-    @Deprecated("Use generateBacklogRecoveryPlan(expectedGeneration) with displayed snapshot generation")
-    fun generateBacklogRecoveryPlan() {
-        val readySnapshot = requireReadySnapshotForAction() ?: return
         generateBacklogRecoveryPlanFromSnapshot(readySnapshot)
     }
 
@@ -810,47 +757,15 @@ class StudyViewModel internal constructor(
             task = task,
             durationMinutes = durationMinutes,
             startGeneration = readySnapshot.generation,
-            snapshotStudyLogs = readySnapshot.studyLogs,
-            allowColdDbLogLookup = false
-        )
-    }
-
-    @Deprecated("Use startPomodoroForTask(task, expectedGeneration, durationMinutes) with displayed snapshot generation")
-    fun startPomodoroForTask(
-        task: TaskEntity?,
-        durationMinutes: Int? = null
-    ) {
-        val currentImportPhase = repository.importPhase.value
-        if (currentImportPhase != ImportPhase.IDLE) {
-            _lastMutationRejection.value = MutationResult.Rejected.ImportInProgress(currentImportPhase)
-            return
-        }
-        val snapshotState = versionedSnapshotState.value
-        if (snapshotState is VersionedSnapshotState.SuppressedImportInProgress) {
-            _lastMutationRejection.value = MutationResult.Rejected.ImportInProgress(snapshotState.phase)
-            return
-        }
-
-        val readySnapshot = (snapshotState as? VersionedSnapshotState.Ready)?.snapshot
-        val availableLogs = readySnapshot?.studyLogs
-            ?: _lastValidSnapshot.value?.studyLogs
-            ?: studyLogs.value
-
-        startPomodoroSessionInternal(
-            task = task,
-            durationMinutes = durationMinutes,
-            startGeneration = readySnapshot?.generation,
-            snapshotStudyLogs = availableLogs,
-            allowColdDbLogLookup = !_hasLoadedStudyLogs.value
+            snapshotStudyLogs = readySnapshot.studyLogs
         )
     }
 
     private fun startPomodoroSessionInternal(
         task: TaskEntity?,
         durationMinutes: Int?,
-        startGeneration: Long?,
-        snapshotStudyLogs: List<StudyLogEntity>,
-        allowColdDbLogLookup: Boolean
+        startGeneration: Long,
+        snapshotStudyLogs: List<StudyLogEntity>
     ) {
         activePomodoroGeneration = startGeneration
 
@@ -874,32 +789,6 @@ class StudyViewModel internal constructor(
 
         pomodoroJob?.cancel()
         pomodoroJob = viewModelScope.launch {
-            if (durationMinutes == null && task != null && task.id > 0L && allowColdDbLogLookup) {
-                when (val loggedResult = repository.getLoggedMinutesForTask(task.id)) {
-                    is SnapshotReadResult.Available -> {
-                        if (activePomodoroGeneration == null &&
-                            _hasActivePomodoroSession.value &&
-                            _activePomodoroTask.value?.id == task.id
-                        ) {
-                            activePomodoroGeneration = loggedResult.generation
-                        }
-                        val resolvedMinutes = BacklogRecoveryManager
-                            .resolvePomodoroDurationMinutes(task, loggedResult.value)
-                            .coerceAtLeast(1)
-                        if (resolvedMinutes != initialMinutes &&
-                            _hasActivePomodoroSession.value &&
-                            _activePomodoroTask.value?.id == task.id
-                        ) {
-                            _pomodoroTotalSeconds.value = resolvedMinutes * 60
-                            _pomodoroRemainingSeconds.value = resolvedMinutes * 60
-                        }
-                    }
-                    is SnapshotReadResult.SuppressedImportInProgress -> {
-                        _lastMutationRejection.value =
-                            MutationResult.Rejected.ImportInProgress(loggedResult.phase)
-                    }
-                }
-            }
             while (_pomodoroRemainingSeconds.value > 0 && _isPomodoroRunning.value) {
                 delay(1000)
                 _pomodoroRemainingSeconds.value -= 1

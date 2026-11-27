@@ -856,19 +856,20 @@ class RepositoryMutationGenerationTest {
                     } as VersionedSnapshotState.Ready
                 }
                 val gen0Task = initialReady.snapshot.tasks.single()
+                val gen0 = initialReady.snapshot.generation
 
                 // 1) Open Create Task Dialog & Generate Recovery Plan & Start Pomodoro all at gen = 0
-                vm.openCreateTaskDialog(date = "2026-03-15", time = "09:00")
+                vm.openCreateTaskDialog(expectedGeneration = gen0, date = "2026-03-15", time = "09:00")
                 assertEquals(0L, vm.taskDialogState.value?.capturedGeneration)
 
-                vm.generateBacklogRecoveryPlan()
+                vm.generateBacklogRecoveryPlan(expectedGeneration = gen0)
                 withTimeout(5_000L) {
                     while (vm.generatedRecoveryPlan.value == null) {
                         kotlinx.coroutines.delay(5L)
                     }
                 }
 
-                vm.startPomodoroForTask(gen0Task, durationMinutes = 25)
+                vm.startPomodoroForTask(gen0Task, expectedGeneration = gen0, durationMinutes = 25)
                 vm.togglePomodoroPause()
 
                 // Now commit an import bumping DB from generation 0 -> 1
@@ -999,8 +1000,13 @@ class RepositoryMutationGenerationTest {
                     kotlinx.coroutines.delay(5L)
                 }
             }
-            val gen0Task = (pomVm.versionedSnapshotState.value as VersionedSnapshotState.Ready).snapshot.tasks.single()
-            pomVm.startPomodoroForTask(gen0Task, durationMinutes = 25)
+            val readySnapshot = (pomVm.versionedSnapshotState.value as VersionedSnapshotState.Ready).snapshot
+            val gen0Task = readySnapshot.tasks.single()
+            pomVm.startPomodoroForTask(
+                gen0Task,
+                expectedGeneration = readySnapshot.generation,
+                durationMinutes = 25
+            )
             standardDispatcher.scheduler.advanceTimeBy(120_000L)
             standardDispatcher.scheduler.runCurrent()
 

@@ -2,8 +2,18 @@ package com.example
 
 import android.app.Application
 import android.content.Context
+import android.content.Intent
+import android.content.pm.ProviderInfo
+import android.content.pm.ResolveInfo
+import android.database.Cursor
+import android.database.MatrixCursor
 import android.net.Uri
+import android.os.CancellationSignal
 import android.os.Looper
+import android.os.ParcelFileDescriptor
+import android.provider.DocumentsContract
+import android.provider.DocumentsProvider
+import android.provider.OpenableColumns
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -18,6 +28,9 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.example.data.db.AppDatabase
+import com.example.data.db.DatabaseCoordinatorRegistry
+import com.example.data.db.ImportBeginResult
+import com.example.data.db.ImportPhase
 import com.example.data.db.MutationResult
 import com.example.data.export.CleanupStatus
 import com.example.data.export.ExportBacklog
@@ -44,11 +57,15 @@ import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.MyApplicationTheme
 import com.example.viewmodel.StudyViewModel
 import com.squareup.moshi.Moshi
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Runnable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import okio.BufferedSink
 import org.json.JSONObject
 import org.junit.After
@@ -57,16 +74,23 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.OutputStream
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.CoroutineContext
 
 @RunWith(AndroidJUnit4::class)
@@ -95,6 +119,7 @@ class StudyDataExportTest {
     fun tearDown() {
         database.close()
         tempDir.deleteRecursively()
+        ExportTestSafDocumentsProvider.reset()
     }
 
     @Test
@@ -829,6 +854,420 @@ class StudyDataExportTest {
         assertFalse(negInfFile.exists())
     }
 
+    @Test
+    fun exportFailsWithImportInProgressDuringCoordinatorPendingAndCleansSafPlaceholder() = runBlocking {
+        assertTrue(repository.initializeDatabaseIfEmpty() is MutationResult.Success)
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(database)
+        registerExportTestSafProvider()
+
+        val docId = "pending_empty_doc"
+        val docUri = ExportTestSafDocumentsProvider.putEmptyDocument(docId, "pending_export.json")
+        val localFile = File(tempDir, "pending_export.json")
+
+        val session = (coordinator.beginImport() as ImportBeginResult.Acquired).session
+        assertEquals(ImportPhase.PENDING, coordinator.importPhase.value)
+
+        try {
+            val exporter = StudyDataExporter(
+                database = database,
+                cacheDir = tempDir,
+                appContext = context
+            )
+
+            val safResult = exporter.exportToUri(context.contentResolver, docUri)
+            assertTrue("Expected Failure during PENDING, got $safResult", safResult is StudyExportResult.Failure)
+            val safFailure = safResult as StudyExportResult.Failure
+            assertEquals(StudyExportFailureReason.IMPORT_IN_PROGRESS, safFailure.reason)
+            assertEquals(CleanupStatus.DELETED_INCOMPLETE_DESTINATION, safFailure.cleanupStatus)
+            assertFalse("Verified empty SAF placeholder must be cleaned up", ExportTestSafDocumentsProvider.hasDocument(docId))
+            assertEquals(1, ExportTestSafDocumentsProvider.deleteCalls.get())
+            assertEquals(0, ExportTestSafDocumentsProvider.writeOpenCalls.get())
+
+            val fileResult = exporter.exportToUri(context.contentResolver, Uri.fromFile(localFile))
+            assertTrue("Expected Failure during PENDING for file URI, got $fileResult", fileResult is StudyExportResult.Failure)
+            val fileFailure = fileResult as StudyExportResult.Failure
+            assertEquals(StudyExportFailureReason.IMPORT_IN_PROGRESS, fileFailure.reason)
+            assertEquals(CleanupStatus.NOT_NEEDED, fileFailure.cleanupStatus)
+            assertFalse(localFile.exists())
+            assertTrue(listStagingCacheFiles().isEmpty())
+        } finally {
+            coordinator.endImportAfterFailureOrCancellation(session)
+        }
+    }
+
+    @Test
+    fun exportFailsWithImportInProgressDuringCoordinatorActiveAndCleansSafPlaceholder() = runBlocking {
+        assertTrue(repository.initializeDatabaseIfEmpty() is MutationResult.Success)
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(database)
+        registerExportTestSafProvider()
+
+        val docId = "active_empty_doc"
+        val docUri = ExportTestSafDocumentsProvider.putEmptyDocument(docId, "active_export.json")
+
+        val session = (coordinator.beginImport() as ImportBeginResult.Acquired).session
+        val txEntered = CompletableDeferred<Unit>()
+        val releaseTx = CompletableDeferred<Unit>()
+
+        val importJob = async(Dispatchers.IO) {
+            coordinator.activateImportAndRunTransaction(database, session) {
+                txEntered.complete(Unit)
+                releaseTx.await()
+            }
+        }
+
+        try {
+            withTimeout(5_000) { txEntered.await() }
+            assertEquals(ImportPhase.ACTIVE, coordinator.importPhase.value)
+
+            val exporter = StudyDataExporter(
+                database = database,
+                cacheDir = tempDir,
+                appContext = context
+            )
+            val safResult = withTimeout(5_000) {
+                exporter.exportToUri(context.contentResolver, docUri)
+            }
+            assertTrue("Expected fail-fast Failure during ACTIVE, got $safResult", safResult is StudyExportResult.Failure)
+            val failure = safResult as StudyExportResult.Failure
+            assertEquals(StudyExportFailureReason.IMPORT_IN_PROGRESS, failure.reason)
+            assertEquals(CleanupStatus.DELETED_INCOMPLETE_DESTINATION, failure.cleanupStatus)
+            assertFalse("Verified empty SAF placeholder must be removed during ACTIVE failure", ExportTestSafDocumentsProvider.hasDocument(docId))
+            assertEquals(0, ExportTestSafDocumentsProvider.writeOpenCalls.get())
+
+            val streamResult = withTimeout(5_000) {
+                exporter.exportToStream { fail("OutputStream must not be opened when import is ACTIVE"); null }
+            }
+            assertTrue(streamResult is StudyExportResult.Failure)
+            assertEquals(StudyExportFailureReason.IMPORT_IN_PROGRESS, (streamResult as StudyExportResult.Failure).reason)
+            assertTrue(listStagingCacheFiles().isEmpty())
+        } finally {
+            releaseTx.complete(Unit)
+            importJob.await()
+        }
+        assertEquals(ImportPhase.IDLE, coordinator.importPhase.value)
+    }
+
+    @Test
+    fun exportNeverDeletesPreExistingNonEmptySafDocumentEvenDuringImport() = runBlocking {
+        assertTrue(repository.initializeDatabaseIfEmpty() is MutationResult.Success)
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(database)
+        registerExportTestSafProvider()
+
+        val existingBytes = """{"existing":"keep-me"}""".toByteArray(Charsets.UTF_8)
+        val docId = "populated_existing_doc"
+        val docUri = ExportTestSafDocumentsProvider.putPopulatedDocument(docId, "existing.json", existingBytes)
+        val session = (coordinator.beginImport() as ImportBeginResult.Acquired).session
+
+        try {
+            val exporter = StudyDataExporter(database = database, cacheDir = tempDir, appContext = context)
+            val result = exporter.exportToUri(context.contentResolver, docUri)
+            assertTrue(result is StudyExportResult.Failure)
+            val failure = result as StudyExportResult.Failure
+            assertEquals(StudyExportFailureReason.DESTINATION_NOT_EMPTY, failure.reason)
+            assertEquals(CleanupStatus.NOT_NEEDED, failure.cleanupStatus)
+            assertTrue(ExportTestSafDocumentsProvider.hasDocument(docId))
+            assertEquals(0, ExportTestSafDocumentsProvider.deleteCalls.get())
+            assertEquals(String(existingBytes, Charsets.UTF_8), ExportTestSafDocumentsProvider.getBackingFile(docId)?.readText())
+        } finally {
+            coordinator.endImportAfterFailureOrCancellation(session)
+        }
+    }
+
+    @Test
+    fun exportReleasesCoordinatorMutexBeforeSerializationAndSafOutputOperations() = runBlocking {
+        assertTrue(repository.initializeDatabaseIfEmpty() is MutationResult.Success)
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(database)
+        val generationAtStart = coordinator.dbGeneration.value
+
+        val serializeHookEntered = AtomicBoolean(false)
+        val mutationDuringSerialize = AtomicBoolean(false)
+        val streamHookEntered = AtomicBoolean(false)
+        val mutationDuringStreamWrite = AtomicBoolean(false)
+
+        val exporter = StudyDataExporter(
+            database = database,
+            cacheDir = tempDir,
+            appContext = context,
+            postSerializeHook = { _ ->
+                serializeHookEntered.set(true)
+                val outcome = runBlocking(Dispatchers.IO) {
+                    withTimeout(2_000) {
+                        coordinator.withMutation(database, expectedGeneration = generationAtStart) {
+                            "mutated-while-serializing"
+                        }
+                    }
+                }
+                mutationDuringSerialize.set(outcome is MutationResult.Success)
+            },
+            outputStreamWrapper = { delegate ->
+                object : OutputStream() {
+                    private var checkedOnce = false
+                    private fun verifyMutexReleased() {
+                        if (!checkedOnce) {
+                            checkedOnce = true
+                            streamHookEntered.set(true)
+                            val outcome = runBlocking(Dispatchers.IO) {
+                                withTimeout(2_000) {
+                                    repository.addTask(
+                                        TaskEntity(
+                                            subjectId = "physics",
+                                            title = "Task added during SAF stream write",
+                                            scheduledDate = "2026-03-14",
+                                            estimatedMinutes = 30
+                                        ),
+                                        expectedGeneration = generationAtStart
+                                    )
+                                }
+                            }
+                            mutationDuringStreamWrite.set(outcome is MutationResult.Success)
+                        }
+                    }
+
+                    override fun write(b: Int) {
+                        verifyMutexReleased()
+                        delegate.write(b)
+                    }
+
+                    override fun write(b: ByteArray, off: Int, len: Int) {
+                        verifyMutexReleased()
+                        delegate.write(b, off, len)
+                    }
+
+                    override fun flush() = delegate.flush()
+                    override fun close() = delegate.close()
+                }
+            }
+        )
+
+        val outFile = File(tempDir, "mutex_released_test.json")
+        val initialTasksCount = database.taskDao().getAllTasksSync().size
+        val result = exporter.exportToUri(context.contentResolver, Uri.fromFile(outFile))
+
+        assertTrue("Expected export success, got $result", result is StudyExportResult.Success)
+        assertTrue("Expected serialization hook to run", serializeHookEntered.get())
+        assertTrue("Coordinator mutex must be released before serialization", mutationDuringSerialize.get())
+        assertTrue("Expected output stream hook to run", streamHookEntered.get())
+        assertTrue("Coordinator mutex must be released before SAF/output writing", mutationDuringStreamWrite.get())
+
+        val success = result as StudyExportResult.Success
+        assertEquals(generationAtStart, success.exportedGeneration)
+        // Snapshot was captured before the task mutation occurred during SAF write
+        assertEquals(initialTasksCount, success.recordCounts.tasks)
+        assertEquals(initialTasksCount + 1, database.taskDao().getAllTasksSync().size)
+        assertTrue(listStagingCacheFiles().isEmpty())
+    }
+
+    @Test
+    fun exportCancellationDuringSerializationPropagatesCancellationExceptionAndCleansArtifacts() = runBlocking {
+        assertTrue(repository.initializeDatabaseIfEmpty() is MutationResult.Success)
+        registerExportTestSafProvider()
+        val docId = "cancel_during_serialize_doc"
+        val docUri = ExportTestSafDocumentsProvider.putEmptyDocument(docId, "cancel_serialize.json")
+
+        val enteredSerialize = CountDownLatch(1)
+        val allowSerializeReturn = CountDownLatch(1)
+        val exporter = StudyDataExporter(
+            database = database,
+            cacheDir = tempDir,
+            appContext = context,
+            postSerializeHook = { _ ->
+                enteredSerialize.countDown()
+                allowSerializeReturn.await(5, TimeUnit.SECONDS)
+            }
+        )
+
+        val job = async(Dispatchers.IO) {
+            exporter.exportToUri(context.contentResolver, docUri)
+        }
+        assertTrue(enteredSerialize.await(5, TimeUnit.SECONDS))
+        job.cancel()
+        allowSerializeReturn.countDown()
+
+        try {
+            job.await()
+            fail("Expected CancellationException to propagate from cancelled export")
+        } catch (_: CancellationException) {
+            // Expected
+        }
+
+        assertTrue("Temp staging files must be deleted after cancellation", listStagingCacheFiles().isEmpty())
+        assertFalse("Empty SAF placeholder must be cleaned up on cancellation", ExportTestSafDocumentsProvider.hasDocument(docId))
+        assertEquals(1, ExportTestSafDocumentsProvider.deleteCalls.get())
+        assertEquals(0, ExportTestSafDocumentsProvider.writeOpenCalls.get())
+    }
+
+    @Test
+    fun exportCancellationDuringStreamCopyPropagatesCancellationExceptionAndCleansPartialDestinations() = runBlocking {
+        // Seed enough records to span multiple 8 KiB copy iterations so ensureActive() inside copy loop triggers
+        database.userProfileDao().insertOrUpdate(
+            UserProfileEntity(id = 1L, displayName = "Cancel Stream User", onboardingCompleted = true)
+        )
+        database.subjectDao().insertAll(listOf(SubjectEntity("physics", "Physics", "#3B82F6", "atom", 10, 2, 5)))
+        val manyTasks = (1..250).map { i ->
+            TaskEntity(
+                id = i.toLong(),
+                subjectId = "physics",
+                title = "Cancel copy test task #$i with extra padding text",
+                description = "Detailed study notes for cancellation test #${i}_".repeat(4),
+                scheduledDate = "2026-03-14"
+            )
+        }
+        database.taskDao().insertTasks(manyTasks)
+
+        // 1. SAF destination cancellation mid-copy
+        registerExportTestSafProvider()
+        val safDocId = "cancel_during_copy_saf_doc"
+        val safDocUri = ExportTestSafDocumentsProvider.putEmptyDocument(safDocId, "cancel_copy.json")
+
+        val safFirstChunkWritten = CountDownLatch(1)
+        val releaseSafNextChunk = CountDownLatch(1)
+        val safWriteChunks = AtomicInteger(0)
+        val safExporter = StudyDataExporter(
+            database = database,
+            cacheDir = tempDir,
+            appContext = context,
+            outputStreamWrapper = { delegate ->
+                object : OutputStream() {
+                    override fun write(b: Int) = delegate.write(b)
+                    override fun write(b: ByteArray, off: Int, len: Int) {
+                        delegate.write(b, off, len)
+                        delegate.flush()
+                        if (safWriteChunks.incrementAndGet() == 1) {
+                            safFirstChunkWritten.countDown()
+                            releaseSafNextChunk.await(5, TimeUnit.SECONDS)
+                        }
+                    }
+
+                    override fun flush() = delegate.flush()
+                    override fun close() = delegate.close()
+                }
+            }
+        )
+
+        val safJob = async(Dispatchers.IO) {
+            safExporter.exportToUri(context.contentResolver, safDocUri)
+        }
+        assertTrue(safFirstChunkWritten.await(5, TimeUnit.SECONDS))
+        safJob.cancel()
+        releaseSafNextChunk.countDown()
+
+        try {
+            safJob.await()
+            fail("Expected CancellationException during SAF stream copy")
+        } catch (_: CancellationException) {
+            // Expected
+        }
+        assertFalse("Partial SAF document must be cleaned up on cancellation", ExportTestSafDocumentsProvider.hasDocument(safDocId))
+        assertTrue(listStagingCacheFiles().isEmpty())
+
+        // 2. Local file:// destination cancellation mid-copy
+        val localPartialFile = File(tempDir, "cancel_local_partial.json")
+        val localFirstChunkWritten = CountDownLatch(1)
+        val releaseLocalNextChunk = CountDownLatch(1)
+        val localWriteChunks = AtomicInteger(0)
+        val localExporter = StudyDataExporter(
+            database = database,
+            cacheDir = tempDir,
+            appContext = context,
+            outputStreamWrapper = { delegate ->
+                object : OutputStream() {
+                    override fun write(b: Int) = delegate.write(b)
+                    override fun write(b: ByteArray, off: Int, len: Int) {
+                        delegate.write(b, off, len)
+                        delegate.flush()
+                        if (localWriteChunks.incrementAndGet() == 1) {
+                            localFirstChunkWritten.countDown()
+                            releaseLocalNextChunk.await(5, TimeUnit.SECONDS)
+                        }
+                    }
+
+                    override fun flush() = delegate.flush()
+                    override fun close() = delegate.close()
+                }
+            }
+        )
+
+        val localJob = async(Dispatchers.IO) {
+            localExporter.exportToUri(context.contentResolver, Uri.fromFile(localPartialFile))
+        }
+        assertTrue(localFirstChunkWritten.await(5, TimeUnit.SECONDS))
+        localJob.cancel()
+        releaseLocalNextChunk.countDown()
+
+        try {
+            localJob.await()
+            fail("Expected CancellationException during local file stream copy")
+        } catch (_: CancellationException) {
+            // Expected
+        }
+        assertFalse("Incomplete local destination file must be deleted on cancellation", localPartialFile.exists())
+        assertTrue(listStagingCacheFiles().isEmpty())
+    }
+
+    @Test
+    fun exportRecordsCoordinatorGenerationWithoutModifyingFormatV1JsonContract() = runBlocking {
+        assertTrue(repository.initializeDatabaseIfEmpty() is MutationResult.Success)
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(database)
+        assertEquals(0L, coordinator.dbGeneration.value)
+
+        val exporter = StudyDataExporter(database = database, cacheDir = tempDir)
+        val gen0File = File(tempDir, "gen0_export.json")
+        val gen0Result = exporter.exportToUri(context.contentResolver, Uri.fromFile(gen0File))
+
+        assertTrue(gen0Result is StudyExportResult.Success)
+        val success0 = gen0Result as StudyExportResult.Success
+        assertEquals(0L, success0.exportedGeneration)
+        val gen0Keys = JSONObject(gen0File.readText()).keys().asSequence().toSet()
+        assertEquals(StudyDataExportDocument.ALLOWED_TOP_LEVEL_KEYS, gen0Keys)
+
+        val session = (coordinator.beginImport() as ImportBeginResult.Acquired).session
+        coordinator.activateImportAndRunTransaction(database, session) {
+            // Committed no-op transaction advances dbGeneration to 1
+        }
+        assertEquals(1L, coordinator.dbGeneration.value)
+
+        val gen1File = File(tempDir, "gen1_export.json")
+        val gen1Result = exporter.exportToUri(context.contentResolver, Uri.fromFile(gen1File))
+        assertTrue(gen1Result is StudyExportResult.Success)
+        val success1 = gen1Result as StudyExportResult.Success
+        assertEquals(1L, success1.exportedGeneration)
+        assertEquals(1, success1.formatVersion)
+        val gen1Json = JSONObject(gen1File.readText())
+        assertEquals(StudyDataExportDocument.ALLOWED_TOP_LEVEL_KEYS, gen1Json.keys().asSequence().toSet())
+        assertFalse(gen1Json.has("exportedGeneration"))
+    }
+
+    private fun listStagingCacheFiles(): List<File> =
+        tempDir.listFiles { _, name ->
+            name.startsWith("smartstudy_export_") && name.endsWith(".json")
+        }?.toList().orEmpty()
+
+    private fun registerExportTestSafProvider(
+        authority: String = EXPORT_TEST_SAF_AUTHORITY
+    ): ExportTestSafDocumentsProvider {
+        val providerInfo = ProviderInfo().apply {
+            this.authority = authority
+            this.packageName = context.packageName
+            this.name = ExportTestSafDocumentsProvider::class.java.name
+            this.exported = true
+            this.grantUriPermissions = true
+            this.readPermission = android.Manifest.permission.MANAGE_DOCUMENTS
+            this.writePermission = android.Manifest.permission.MANAGE_DOCUMENTS
+        }
+        val controller = Robolectric.buildContentProvider(ExportTestSafDocumentsProvider::class.java)
+            .create(providerInfo)
+        val provider = controller.get()
+
+        val resolveInfo = ResolveInfo().apply {
+            this.providerInfo = providerInfo
+        }
+        Shadows.shadowOf(context.packageManager).addResolveInfoForIntent(
+            Intent(DocumentsContract.PROVIDER_INTERFACE),
+            resolveInfo
+        )
+        return provider
+    }
+
     private fun UserProfileEntity.toTestDto() = ExportUserProfile(
         id = id,
         displayName = displayName,
@@ -916,4 +1355,117 @@ class StudyDataExportTest {
         content = content,
         timestamp = timestamp
     )
+
+    companion object {
+        const val EXPORT_TEST_SAF_AUTHORITY = "com.example.test.export.coordinator.documents"
+    }
+
+    class ExportTestSafDocumentsProvider : DocumentsProvider() {
+
+        data class DocEntry(
+            val docId: String,
+            val displayName: String,
+            val file: File,
+            val supportsDelete: Boolean = true
+        )
+
+        override fun onCreate(): Boolean = true
+
+        override fun queryRoots(projection: Array<out String>?): Cursor =
+            MatrixCursor(projection ?: arrayOf(DocumentsContract.Root.COLUMN_ROOT_ID))
+
+        override fun queryDocument(documentId: String, projection: Array<out String>?): Cursor {
+            val entry = entries[documentId] ?: throw FileNotFoundException("Missing doc $documentId")
+            val cols = projection ?: arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                OpenableColumns.DISPLAY_NAME,
+                OpenableColumns.SIZE,
+                DocumentsContract.Document.COLUMN_FLAGS,
+                DocumentsContract.Document.COLUMN_MIME_TYPE
+            )
+            val cursor = MatrixCursor(cols)
+            val row = cols.map<String, Any?> { col ->
+                when (col) {
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID -> entry.docId
+                    OpenableColumns.DISPLAY_NAME -> entry.displayName
+                    OpenableColumns.SIZE -> entry.file.length()
+                    DocumentsContract.Document.COLUMN_FLAGS ->
+                        if (entry.supportsDelete) DocumentsContract.Document.FLAG_SUPPORTS_DELETE else 0
+                    DocumentsContract.Document.COLUMN_MIME_TYPE -> "application/json"
+                    else -> null
+                }
+            }.toTypedArray()
+            cursor.addRow(row)
+            return cursor
+        }
+
+        override fun queryChildDocuments(
+            parentDocumentId: String?,
+            projection: Array<out String>?,
+            sortOrder: String?
+        ): Cursor = MatrixCursor(projection ?: arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID))
+
+        override fun openDocument(
+            documentId: String,
+            mode: String,
+            signal: CancellationSignal?
+        ): ParcelFileDescriptor {
+            val entry = entries[documentId] ?: throw FileNotFoundException("Missing doc $documentId")
+            if (mode.contains("w")) {
+                writeOpenCalls.incrementAndGet()
+                return ParcelFileDescriptor.open(
+                    entry.file,
+                    ParcelFileDescriptor.MODE_WRITE_ONLY or ParcelFileDescriptor.MODE_TRUNCATE
+                )
+            }
+            return ParcelFileDescriptor.open(entry.file, ParcelFileDescriptor.MODE_READ_ONLY)
+        }
+
+        override fun deleteDocument(documentId: String) {
+            deleteCalls.incrementAndGet()
+            val entry = entries.remove(documentId) ?: throw FileNotFoundException("Missing doc $documentId")
+            entry.file.delete()
+        }
+
+        companion object {
+            private val entries = ConcurrentHashMap<String, DocEntry>()
+            val deleteCalls = AtomicInteger(0)
+            val writeOpenCalls = AtomicInteger(0)
+            private val rootDir: File by lazy {
+                File(
+                    ApplicationProvider.getApplicationContext<Context>().cacheDir,
+                    "export_coordinator_saf_files"
+                ).apply { mkdirs() }
+            }
+
+            fun reset() {
+                entries.values.forEach { it.file.delete() }
+                entries.clear()
+                deleteCalls.set(0)
+                writeOpenCalls.set(0)
+            }
+
+            fun putEmptyDocument(docId: String, displayName: String, supportsDelete: Boolean = true): Uri {
+                val file = File(rootDir, "$docId.json").apply {
+                    parentFile?.mkdirs()
+                    writeBytes(ByteArray(0))
+                }
+                entries[docId] = DocEntry(docId, displayName, file, supportsDelete)
+                return DocumentsContract.buildDocumentUri(EXPORT_TEST_SAF_AUTHORITY, docId)
+            }
+
+            fun putPopulatedDocument(docId: String, displayName: String, content: ByteArray): Uri {
+                val file = File(rootDir, "$docId.json").apply {
+                    parentFile?.mkdirs()
+                    writeBytes(content)
+                }
+                entries[docId] = DocEntry(docId, displayName, file, supportsDelete = true)
+                return DocumentsContract.buildDocumentUri(EXPORT_TEST_SAF_AUTHORITY, docId)
+            }
+
+            fun hasDocument(docId: String): Boolean = entries.containsKey(docId)
+
+            fun getBackingFile(docId: String): File? = entries[docId]?.file
+        }
+    }
 }

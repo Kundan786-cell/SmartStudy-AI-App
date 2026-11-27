@@ -791,13 +791,18 @@ class StartupRecoveryViewModelTest {
                         as VersionedSnapshotState.Ready
                 }
                 val task = ready.snapshot.tasks.single()
+                val displayedGeneration = ready.snapshot.generation
                 val initialLogCount = db.studyLogDao().getAllLogsSync().size
 
                 // A. PENDING import rejects immediately via hot coordinator.importPhase
                 val pendingSession = (coordinator.beginImport() as ImportBeginResult.Acquired).session
                 assertEquals(ImportPhase.PENDING, coordinator.importPhase.value)
 
-                vm.startPomodoroForTask(task, durationMinutes = 25)
+                vm.startPomodoroForTask(
+                    task,
+                    expectedGeneration = displayedGeneration,
+                    durationMinutes = 25
+                )
                 assertFalse(vm.hasActivePomodoroSession.value)
                 assertFalse(vm.isPomodoroRunning.value)
                 assertNull(vm.activePomodoroTask.value)
@@ -819,7 +824,11 @@ class StartupRecoveryViewModelTest {
                 assertEquals(ImportPhase.ACTIVE, coordinator.importPhase.value)
 
                 // B. ACTIVE import also rejects immediately via hot coordinator.importPhase
-                vm.startPomodoroForTask(task, durationMinutes = null)
+                vm.startPomodoroForTask(
+                    task,
+                    expectedGeneration = displayedGeneration,
+                    durationMinutes = null
+                )
                 assertFalse(vm.hasActivePomodoroSession.value)
                 assertFalse(vm.isPomodoroRunning.value)
                 assertNull(vm.activePomodoroTask.value)
@@ -843,9 +852,9 @@ class StartupRecoveryViewModelTest {
         }
     }
 
-    // 10. Cold-ViewModel Pomodoro path preserves protected read generation and never fabricates generation on Loading+explicit duration.
+    // 10. Cold-ViewModel Pomodoro start during Loading is rejected cleanly (no session, no log); Ready-state resolves duration & captures generation.
     @Test
-    fun pomodoroColdViewModelPreservesReadGenerationAndNeverFabricatesOnExplicitDurationDuringLoading() = runBlocking {
+    fun pomodoroColdViewModelRejectsDuringLoadingAndResolvesAfterReady() = runBlocking {
         val db = createDatabase()
         val today = LocalDate.now()
         db.withTransaction {
@@ -888,34 +897,72 @@ class StartupRecoveryViewModelTest {
             val coldVm = createViewModel(store, repository, autoInitialize = false)
             assertEquals(VersionedSnapshotState.Loading, coldVm.versionedSnapshotState.value)
 
-            // Part A: durationMinutes == null runs protected getLoggedMinutesForTask, resolves 35m, captures gen=0L
-            coldVm.startPomodoroForTask(task, durationMinutes = null)
-            pumpUntil(mainDispatcher, ioDispatcher) {
-                coldVm.pomodoroTotalSeconds.value == 35 * 60
-            }
-
+            // Part A: Loading + durationMinutes == null MUST reject cleanly (no cold DB lookup, no session, no log)
+            coldVm.startPomodoroForTask(task, expectedGeneration = 0L, durationMinutes = null)
             mainDispatcher.scheduler.advanceTimeBy(120_000L)
             mainDispatcher.scheduler.runCurrent()
             coldVm.finishPomodoroSession()
-            pumpUntil(mainDispatcher, ioDispatcher) {
-                db.studyLogDao().getAllLogsSync().size == 2
-            }
+            mainDispatcher.scheduler.advanceUntilIdle()
 
-            assertNull(coldVm.lastMutationRejection.value)
-            val logsAfterColdFinish = db.studyLogDao().getAllLogsSync()
-            assertEquals(2, logsAfterColdFinish.size)
-            assertTrue(logsAfterColdFinish.any { it.taskId == task.id && it.sessionMinutes == 2 })
+            assertFalse(coldVm.hasActivePomodoroSession.value)
+            assertFalse(coldVm.isPomodoroRunning.value)
+            assertNull(coldVm.activePomodoroTask.value)
+            assertEquals(0, ioDispatcher.totalDispatches)
+            assertEquals(1, db.studyLogDao().getAllLogsSync().size)
 
-            // Part B: Loading + explicit durationMinutes = 40 does NOT fabricate generation -> finish cannot write to DB
-            coldVm.startPomodoroForTask(task, durationMinutes = 40)
-            mainDispatcher.scheduler.runCurrent()
-            assertEquals(40 * 60, coldVm.pomodoroTotalSeconds.value)
+            // Part B: Loading + explicit durationMinutes = 40 MUST also reject cleanly (no fabricated gen, no session, no log)
+            coldVm.startPomodoroForTask(task, expectedGeneration = 0L, durationMinutes = 40)
             mainDispatcher.scheduler.advanceTimeBy(60_000L)
             mainDispatcher.scheduler.runCurrent()
             coldVm.finishPomodoroSession()
             mainDispatcher.scheduler.advanceUntilIdle()
 
-            assertEquals(2, db.studyLogDao().getAllLogsSync().size)
+            assertFalse(coldVm.hasActivePomodoroSession.value)
+            assertFalse(coldVm.isPomodoroRunning.value)
+            assertNull(coldVm.activePomodoroTask.value)
+            assertEquals(1, db.studyLogDao().getAllLogsSync().size)
+
+            // Part C: Once Ready, valid expectedGeneration resolves 35m duration from snapshot and records 2m session;
+            // stale generation rejects cleanly.
+            val collectJob = launch(start = CoroutineStart.UNDISPATCHED) {
+                coldVm.versionedSnapshotState.collect {}
+            }
+            try {
+                pumpUntil(mainDispatcher, ioDispatcher) {
+                    coldVm.versionedSnapshotState.value is VersionedSnapshotState.Ready
+                }
+                val readySnapshot = (coldVm.versionedSnapshotState.value as VersionedSnapshotState.Ready).snapshot
+                val gen = readySnapshot.generation
+
+                // Stale expectedGeneration rejected before starting
+                coldVm.startPomodoroForTask(task, expectedGeneration = gen + 1L, durationMinutes = 25)
+                assertFalse(coldVm.hasActivePomodoroSession.value)
+                assertNull(coldVm.activePomodoroTask.value)
+                assertEquals(
+                    MutationResult.Rejected.StaleGeneration(expected = gen + 1L, actual = gen),
+                    coldVm.lastMutationRejection.value
+                )
+
+                // Valid Ready expectedGeneration starts with resolved 35m remaining and records 2m study log
+                coldVm.startPomodoroForTask(task, expectedGeneration = gen, durationMinutes = null)
+                assertTrue(coldVm.hasActivePomodoroSession.value)
+                assertEquals(35 * 60, coldVm.pomodoroTotalSeconds.value)
+
+                mainDispatcher.scheduler.advanceTimeBy(120_000L)
+                mainDispatcher.scheduler.runCurrent()
+                coldVm.finishPomodoroSession()
+                pumpUntil(mainDispatcher, ioDispatcher) {
+                    db.studyLogDao().getAllLogsSync().size == 2 &&
+                        coldVm.lastMutationRejection.value == null
+                }
+
+                assertNull(coldVm.lastMutationRejection.value)
+                val logsAfterFinish = db.studyLogDao().getAllLogsSync()
+                assertEquals(2, logsAfterFinish.size)
+                assertTrue(logsAfterFinish.any { it.taskId == task.id && it.sessionMinutes == 2 })
+            } finally {
+                collectJob.cancelAndJoin()
+            }
         } finally {
             store.clear()
             Dispatchers.resetMain()
@@ -943,9 +990,14 @@ class StartupRecoveryViewModelTest {
                 pumpUntil(mainDispatcher, ioDispatcher) {
                     vm.versionedSnapshotState.value is VersionedSnapshotState.Ready
                 }
-                val task = (vm.versionedSnapshotState.value as VersionedSnapshotState.Ready).snapshot.tasks.single()
+                val readySnapshot = (vm.versionedSnapshotState.value as VersionedSnapshotState.Ready).snapshot
+                val task = readySnapshot.tasks.single()
 
-                vm.startPomodoroForTask(task, durationMinutes = 25)
+                vm.startPomodoroForTask(
+                    task,
+                    expectedGeneration = readySnapshot.generation,
+                    durationMinutes = 25
+                )
                 assertTrue(vm.hasActivePomodoroSession.value)
                 mainDispatcher.scheduler.advanceTimeBy(120_000L)
                 mainDispatcher.scheduler.runCurrent()
