@@ -1158,6 +1158,17 @@ class StudyDataExportTest {
             // Expected
         }
         assertFalse("Partial SAF document must be cleaned up on cancellation", ExportTestSafDocumentsProvider.hasDocument(safDocId))
+        assertEquals(1, ExportTestSafDocumentsProvider.writeOpenCalls.get())
+        assertEquals(
+            "SAF destination deletion must occur exactly once on cancellation",
+            1,
+            ExportTestSafDocumentsProvider.deleteCalls.get()
+        )
+        assertEquals(
+            "SAF destination deletion must occur exactly once for $safDocId",
+            1,
+            ExportTestSafDocumentsProvider.deleteCallsFor(safDocId)
+        )
         assertTrue(listStagingCacheFiles().isEmpty())
 
         // 2. Local file:// destination cancellation mid-copy
@@ -1423,12 +1434,14 @@ class StudyDataExportTest {
 
         override fun deleteDocument(documentId: String) {
             deleteCalls.incrementAndGet()
+            deleteCallsByDocId.computeIfAbsent(documentId) { AtomicInteger(0) }.incrementAndGet()
             val entry = entries.remove(documentId) ?: throw FileNotFoundException("Missing doc $documentId")
             entry.file.delete()
         }
 
         companion object {
             private val entries = ConcurrentHashMap<String, DocEntry>()
+            private val deleteCallsByDocId = ConcurrentHashMap<String, AtomicInteger>()
             val deleteCalls = AtomicInteger(0)
             val writeOpenCalls = AtomicInteger(0)
             private val rootDir: File by lazy {
@@ -1441,6 +1454,7 @@ class StudyDataExportTest {
             fun reset() {
                 entries.values.forEach { it.file.delete() }
                 entries.clear()
+                deleteCallsByDocId.clear()
                 deleteCalls.set(0)
                 writeOpenCalls.set(0)
             }
@@ -1464,6 +1478,8 @@ class StudyDataExportTest {
             }
 
             fun hasDocument(docId: String): Boolean = entries.containsKey(docId)
+
+            fun deleteCallsFor(docId: String): Int = deleteCallsByDocId[docId]?.get() ?: 0
 
             fun getBackingFile(docId: String): File? = entries[docId]?.file
         }

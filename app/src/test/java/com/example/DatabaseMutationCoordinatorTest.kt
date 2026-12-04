@@ -31,6 +31,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -184,6 +185,7 @@ class DatabaseMutationCoordinatorTest {
     )
 
     @Test
+    @Config(sdk = [26])
     fun `coordinator is final with private constructor, private session, and stateless registry`() {
         val coordClass = DatabaseMutationCoordinator::class.java
         assertTrue(
@@ -256,6 +258,7 @@ class DatabaseMutationCoordinatorTest {
     }
 
     @Test
+    @Config(sdk = [26])
     fun `registry exposes no reset API and preserves live database entries across pruning`() {
         val registryMethods = DatabaseCoordinatorRegistry::class.java.declaredMethods
         val companionMethods = DatabaseMutationCoordinator.Companion::class.java.declaredMethods
@@ -278,6 +281,7 @@ class DatabaseMutationCoordinatorTest {
     }
 
     @Test
+    @Config(sdk = [26])
     fun `same live database returns exact same coordinator instance`() {
         val db = createInMemoryDb()
         val first = DatabaseCoordinatorRegistry.forDatabase(db)
@@ -290,6 +294,7 @@ class DatabaseMutationCoordinatorTest {
     }
 
     @Test
+    @Config(sdk = [26])
     fun `different database instances receive different coordinators`() {
         val db1 = createInMemoryDb()
         val db2 = createInMemoryDb()
@@ -303,6 +308,7 @@ class DatabaseMutationCoordinatorTest {
     }
 
     @Test
+    @Config(sdk = [26])
     fun `concurrent registry lookups do not create duplicate coordinators`() = runBlocking {
         val db = createInMemoryDb()
         val results = (1..32).map {
@@ -317,6 +323,7 @@ class DatabaseMutationCoordinatorTest {
     }
 
     @Test
+    @Config(sdk = [26])
     fun `coordinator rejects mismatched database before phase change, generation increment, or block execution`() =
         runBlocking {
             val dbA = createInMemoryDb()
@@ -395,6 +402,7 @@ class DatabaseMutationCoordinatorTest {
         }
 
     @Test
+    @Config(sdk = [26])
     fun `AppDatabase and coordinator are collected and stale coordinator rejects operations`() = runBlocking {
         val liveDb = createInMemoryDb()
         val liveCoord = DatabaseCoordinatorRegistry.forDatabase(liveDb)
@@ -472,6 +480,7 @@ class DatabaseMutationCoordinatorTest {
     }
 
     @Test
+    @Config(sdk = [26])
     fun `generation increments exactly once after successful commit`() = runBlocking {
         val db = createInMemoryDb()
         val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
@@ -504,6 +513,7 @@ class DatabaseMutationCoordinatorTest {
     }
 
     @Test
+    @Config(sdk = [26])
     fun `transaction exception rolls back Room writes and leaves generation unchanged`() = runBlocking {
         val db = createInMemoryDb()
         val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
@@ -530,6 +540,7 @@ class DatabaseMutationCoordinatorTest {
     }
 
     @Test
+    @Config(sdk = [26])
     fun `cancellation before commit handoff rolls back SQLite and leaves generation unchanged`() = runBlocking {
         val db = createInMemoryDb()
         val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
@@ -581,6 +592,7 @@ class DatabaseMutationCoordinatorTest {
     }
 
     @Test
+    @Config(sdk = [26])
     fun `cancellation immediately before handoff triggers Job complete false and rolls back transaction`() =
         runBlocking {
             val commitReached = AtomicBoolean(false)
@@ -662,6 +674,7 @@ class DatabaseMutationCoordinatorTest {
         }
 
     @Test
+    @Config(sdk = [26])
     fun `successful handoff wins over cancellation before SQLite commit and finalizes generation atomically`() =
         runBlocking {
             lateinit var jobRef: Job
@@ -719,6 +732,7 @@ class DatabaseMutationCoordinatorTest {
         }
 
     @Test
+    @Config(sdk = [26])
     fun `cancellation after SQLite commit cannot leave committed data with stale generation or let mutation sneak in`() =
         runBlocking {
             lateinit var jobRef: Job
@@ -805,6 +819,7 @@ class DatabaseMutationCoordinatorTest {
     }
 
     @Test
+    @Config(sdk = [26])
     fun `PENDING and ACTIVE cleanup restores IDLE and rejects subsequent wrong-session calls`() = runBlocking {
         val db = createInMemoryDb()
         val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
@@ -840,6 +855,7 @@ class DatabaseMutationCoordinatorTest {
     }
 
     @Test
+    @Config(sdk = [26])
     fun `expired, foreign, and forged ImportSession instances reject unauthorized operations`() = runBlocking {
         val db1 = createInMemoryDb()
         val db2 = createInMemoryDb()
@@ -897,6 +913,7 @@ class DatabaseMutationCoordinatorTest {
     }
 
     @Test
+    @Config(sdk = [26])
     fun `mutations, startup seed, normal reads, and pre-import safety reads enforce locking and generation`() =
         runBlocking {
             val db = createInMemoryDb()
@@ -969,6 +986,7 @@ class DatabaseMutationCoordinatorTest {
         }
 
     @Test
+    @Config(sdk = [26])
     fun `importStateRevision starts at zero and increments across beginImport, PENDING cleanup, ACTIVE rollback, and cancellation`() =
         runBlocking {
             val db = createInMemoryDb()
@@ -1048,6 +1066,7 @@ class DatabaseMutationCoordinatorTest {
         }
 
     @Test
+    @Config(sdk = [26])
     fun `successful ACTIVE commit increments revision and generation once and idempotent or stale cleanups are no-ops`() =
         runBlocking {
             val db1 = createInMemoryDb()
@@ -1118,6 +1137,7 @@ class DatabaseMutationCoordinatorTest {
         }
 
     @Test
+    @Config(sdk = [26])
     fun `conflated combined observer never misses final IDLE state after rapid failed or cancelled import`() =
         runBlocking {
             val db = createInMemoryDb()
@@ -1176,5 +1196,241 @@ class DatabaseMutationCoordinatorTest {
 
             observerJob.cancel()
             dispatcher.scheduler.advanceUntilIdle()
+        }
+
+    @Test
+    @Config(sdk = [26])
+    fun `beginImport rejects immediately with ACTIVE while first import transaction remains paused`() =
+        runBlocking {
+            val db = createInMemoryDb()
+            val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+            db.subjectDao().insertAll(listOf(sampleSubject("base", "Baseline")))
+
+            val session1 = (coordinator.beginImport() as ImportBeginResult.Acquired).session
+            assertEquals(ImportPhase.PENDING, coordinator.importPhase.value)
+            assertEquals(
+                ImportBeginResult.RejectedAlreadyInProgress(ImportPhase.PENDING),
+                coordinator.beginImport()
+            )
+            val revAfterPending = coordinator.importStateRevision.value
+
+            val txEntered = CompletableDeferred<Unit>()
+            val allowTxCommit = CompletableDeferred<Unit>()
+            val firstImport = async(Dispatchers.Default) {
+                coordinator.activateImportAndRunTransaction(db, session1) {
+                    db.subjectDao().insertAll(listOf(sampleSubject("chem", "Chemistry")))
+                    txEntered.complete(Unit)
+                    allowTxCommit.await()
+                    "committed"
+                }
+            }
+
+            try {
+                withTimeout(5_000L) { txEntered.await() }
+                assertEquals(ImportPhase.ACTIVE, coordinator.importPhase.value)
+                val revWhileActive = coordinator.importStateRevision.value
+                assertTrue(revWhileActive > revAfterPending)
+
+                // Must return immediately with ACTIVE without waiting on allowTxCommit
+                val rejectedDuringActive = withTimeout(5_000L) {
+                    coordinator.beginImport()
+                }
+                assertEquals(
+                    ImportBeginResult.RejectedAlreadyInProgress(ImportPhase.ACTIVE),
+                    rejectedDuringActive
+                )
+                assertEquals(ImportPhase.ACTIVE, coordinator.importPhase.value)
+                assertEquals(revWhileActive, coordinator.importStateRevision.value)
+                assertEquals(0L, coordinator.dbGeneration.value)
+            } finally {
+                allowTxCommit.complete(Unit)
+            }
+
+            assertEquals("committed", withTimeout(5_000L) { firstImport.await() })
+            assertEquals(ImportPhase.IDLE, coordinator.importPhase.value)
+            assertEquals(1L, coordinator.dbGeneration.value)
+            assertEquals(listOf("base", "chem"), db.subjectDao().getAllSubjectsSync().map { it.id })
+
+            val session2 = (coordinator.beginImport() as ImportBeginResult.Acquired).session
+            coordinator.endImportAfterFailureOrCancellation(session2)
+            assertEquals(ImportPhase.IDLE, coordinator.importPhase.value)
+        }
+
+    @Test
+    @Config(sdk = [26])
+    fun `beginImport waits safely while IDLE mutation holds mutex and acquires only after mutation completes`() =
+        runBlocking {
+            val db = createInMemoryDb()
+            val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+            val dispatcher = StandardTestDispatcher()
+
+            val mutationEntered = CompletableDeferred<Unit>()
+            val allowMutationFinish = CompletableDeferred<Unit>()
+            var phaseInsideMutation: ImportPhase? = null
+
+            val mutationJob = async(Dispatchers.Default) {
+                coordinator.withMutation(db, expectedGeneration = 0L) {
+                    mutationEntered.complete(Unit)
+                    allowMutationFinish.await()
+                    phaseInsideMutation = coordinator.importPhase.value
+                    db.subjectDao().insertAll(listOf(sampleSubject("phy", "Physics")))
+                    "mutated"
+                }
+            }
+
+            val beginImportJob = try {
+                withTimeout(5_000L) { mutationEntered.await() }
+                assertEquals(ImportPhase.IDLE, coordinator.importPhase.value)
+
+                async(dispatcher) {
+                    coordinator.beginImport()
+                }.also { job ->
+                    dispatcher.scheduler.runCurrent()
+                    assertFalse("beginImport must wait while IDLE mutation holds mutex", job.isCompleted)
+                    assertEquals(ImportPhase.IDLE, coordinator.importPhase.value)
+                }
+            } finally {
+                allowMutationFinish.complete(Unit)
+            }
+
+            assertEquals(MutationResult.Success("mutated", 0L), withTimeout(5_000L) { mutationJob.await() })
+            assertEquals(ImportPhase.IDLE, phaseInsideMutation)
+
+            dispatcher.scheduler.advanceUntilIdle()
+            val beginResult = withTimeout(5_000L) { beginImportJob.await() }
+            assertTrue("Expected Acquired after mutation release, got $beginResult", beginResult is ImportBeginResult.Acquired)
+            assertEquals(ImportPhase.PENDING, coordinator.importPhase.value)
+            assertEquals(listOf("phy"), db.subjectDao().getAllSubjectsSync().map { it.id })
+
+            coordinator.endImportAfterFailureOrCancellation((beginResult as ImportBeginResult.Acquired).session)
+            assertEquals(ImportPhase.IDLE, coordinator.importPhase.value)
+        }
+
+    @Test
+    @Config(sdk = [26])
+    fun `concurrent beginImport callers under contention yield exactly one session`() =
+        runBlocking {
+            val db = createInMemoryDb()
+            val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+            val dispatcher = StandardTestDispatcher()
+
+            val seedEntered = CompletableDeferred<Unit>()
+            val allowSeedFinish = CompletableDeferred<Unit>()
+
+            val seedJob = async(dispatcher) {
+                coordinator.withStartupSeed(db) {
+                    seedEntered.complete(Unit)
+                    allowSeedFinish.await()
+                    "seeded"
+                }
+            }
+            dispatcher.scheduler.runCurrent()
+            assertTrue(seedEntered.isCompleted)
+
+            val contenders = (1..8).map {
+                async(dispatcher) {
+                    coordinator.beginImport()
+                }
+            }
+            dispatcher.scheduler.runCurrent()
+            assertTrue(contenders.none { it.isCompleted })
+
+            allowSeedFinish.complete(Unit)
+            dispatcher.scheduler.advanceUntilIdle()
+
+            assertEquals(MutationResult.Success("seeded", 0L), seedJob.await())
+            val results = contenders.awaitAll()
+            val acquired = results.filterIsInstance<ImportBeginResult.Acquired>()
+            val rejected = results.filterIsInstance<ImportBeginResult.RejectedAlreadyInProgress>()
+
+            assertEquals(1, acquired.size)
+            assertEquals(7, rejected.size)
+            assertTrue(rejected.all { it.currentPhase == ImportPhase.PENDING })
+            assertEquals(ImportPhase.PENDING, coordinator.importPhase.value)
+            assertEquals(1L, coordinator.importStateRevision.value)
+
+            coordinator.endImportAfterFailureOrCancellation(acquired.single().session)
+            assertEquals(ImportPhase.IDLE, coordinator.importPhase.value)
+        }
+
+    @Test
+    @Config(sdk = [26])
+    fun `cancelling beginImport waiter and ACTIVE import preserves lock release and recoverability`() =
+        runBlocking {
+            val db = createInMemoryDb()
+            val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+            val dispatcher = StandardTestDispatcher()
+
+            // 1. Cancel a beginImport() caller waiting behind an IDLE mutation
+            val mutationEntered = CompletableDeferred<Unit>()
+            val allowMutationFinish = CompletableDeferred<Unit>()
+            val mutationJob = async(dispatcher) {
+                coordinator.withMutation(db, expectedGeneration = 0L) {
+                    mutationEntered.complete(Unit)
+                    allowMutationFinish.await()
+                    "ok"
+                }
+            }
+            try {
+                dispatcher.scheduler.runCurrent()
+                assertTrue(mutationEntered.isCompleted)
+
+                val waitingBegin = async(dispatcher) {
+                    coordinator.beginImport()
+                }
+                dispatcher.scheduler.runCurrent()
+                assertFalse(waitingBegin.isCompleted)
+
+                waitingBegin.cancel()
+                dispatcher.scheduler.runCurrent()
+                withTimeout(5_000L) { waitingBegin.join() }
+                assertTrue(waitingBegin.isCancelled)
+                assertTrue(waitingBegin.isCompleted)
+            } finally {
+                allowMutationFinish.complete(Unit)
+            }
+            dispatcher.scheduler.advanceUntilIdle()
+
+            assertEquals(MutationResult.Success("ok", 0L), withTimeout(5_000L) { mutationJob.await() })
+            assertEquals(ImportPhase.IDLE, coordinator.importPhase.value)
+            assertEquals(0L, coordinator.importStateRevision.value)
+
+            // 2. Reject concurrently during ACTIVE, cancel ACTIVE import, and recover cleanly
+            val session1 = (withTimeout(5_000L) {
+                coordinator.beginImport()
+            } as ImportBeginResult.Acquired).session
+            val activeEntered = CompletableDeferred<Unit>()
+            val activeJob = launch(Dispatchers.Default) {
+                try {
+                    coordinator.activateImportAndRunTransaction(db, session1) {
+                        db.subjectDao().insertAll(listOf(sampleSubject("tmp", "Temporary")))
+                        activeEntered.complete(Unit)
+                        CompletableDeferred<Unit>().await()
+                    }
+                } finally {
+                    coordinator.endImportAfterFailureOrCancellation(session1)
+                }
+            }
+
+            withTimeout(5_000L) { activeEntered.await() }
+            assertEquals(
+                ImportBeginResult.RejectedAlreadyInProgress(ImportPhase.ACTIVE),
+                withTimeout(5_000L) { coordinator.beginImport() }
+            )
+
+            withTimeout(5_000L) { activeJob.cancelAndJoin() }
+            assertEquals(ImportPhase.IDLE, coordinator.importPhase.value)
+            assertEquals(0L, coordinator.dbGeneration.value)
+            assertTrue(db.subjectDao().getAllSubjectsSync().isEmpty())
+
+            val session2 = withTimeout(5_000L) {
+                coordinator.beginImport()
+            } as ImportBeginResult.Acquired
+            coordinator.activateImportAndRunTransaction(db, session2.session) {
+                db.subjectDao().insertAll(listOf(sampleSubject("rec", "Recovered")))
+            }
+            assertEquals(1L, coordinator.dbGeneration.value)
+            assertEquals(ImportPhase.IDLE, coordinator.importPhase.value)
+            assertEquals(listOf("rec"), db.subjectDao().getAllSubjectsSync().map { it.id })
         }
 }

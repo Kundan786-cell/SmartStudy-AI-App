@@ -7,6 +7,18 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
+import android.system.StructStat
+import com.example.data.db.AppDatabase
+import com.example.data.model.BacklogEntity
+import com.example.data.model.ChapterEntity
+import com.example.data.model.ChatMessageEntity
+import com.example.data.model.StudyLogEntity
+import com.example.data.model.SubjectEntity
+import com.example.data.model.TaskEntity
+import com.example.data.model.UserProfileEntity
 import com.squareup.moshi.JsonDataException
 import com.squareup.moshi.JsonEncodingException
 import com.squareup.moshi.JsonReader
@@ -19,29 +31,38 @@ import kotlinx.coroutines.withContext
 import okio.BufferedSource
 import okio.buffer
 import okio.source
+import java.io.Closeable
 import java.io.EOFException
 import java.io.File
+import java.io.FileDescriptor
+import java.io.FileInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.security.MessageDigest
 import java.time.LocalDate
 import java.time.OffsetDateTime
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Stage 1 SAF staging, SHA-256 integrity verification, and strict streaming JSON validator
- * for SmartStudy AI format-v1 backups.
+ * plus Stage 2 pinned-FD bounded-batch transactional database replacement for SmartStudy AI
+ * format-v1 backups.
  *
  * Guarantees:
  * - Never writes to or deletes the source SAF document.
- * - Never accesses or modifies Room database tables.
- * - Never loads the entire JSON document or all entity records into memory.
+ * - Stage 1 never accesses or modifies Room database tables.
+ * - Never loads the entire JSON document or all entity records into memory (batches <= 250).
  * - Cleans up incomplete staged cache files on any error or cancellation.
  */
 class StudyDataImporter internal constructor(
     private val cacheDir: File?,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val inputStreamWrapper: ((InputStream) -> InputStream)? = null
+    private val inputStreamWrapper: ((InputStream) -> InputStream)? = null,
+    private val beforeStreamReadInTransactionHook: ((File) -> Unit)? = null,
+    private val beforeBatchInsertHook: (suspend (tableName: String, batchIndex: Int) -> Unit)? = null
 ) {
 
     constructor(context: Context) : this(
@@ -61,7 +82,8 @@ class StudyDataImporter internal constructor(
     suspend fun stageAndValidate(
         contentResolver: ContentResolver,
         sourceUri: Uri,
-        isCancelled: (() -> Boolean)? = null
+        isCancelled: (() -> Boolean)? = null,
+        onStagedFileCreated: ((File) -> Unit)? = null
     ): StudyImportStageResult = withContext(ioDispatcher) {
         if (sourceUri.scheme != ContentResolver.SCHEME_CONTENT) {
             return@withContext StudyImportStageResult.Failure(
@@ -100,6 +122,7 @@ class StudyDataImporter internal constructor(
                 sourceFileName = probe.displayName
             )
         }
+        onStagedFileCreated?.invoke(stagedFile)
 
         var keepStagedFile = false
         try {
@@ -187,6 +210,12 @@ class StudyDataImporter internal constructor(
                 message = "Failed while reading staged backup JSON: ${e.message ?: "I/O error"}",
                 sourceFileName = probe.displayName
             )
+        } catch (e: Exception) {
+            StudyImportStageResult.Failure(
+                reason = StudyImportFailureReason.SAF_READ_OR_PERMISSION_ERROR,
+                message = "Unexpected error while staging backup: ${e.message ?: e::class.java.simpleName}",
+                sourceFileName = probe.displayName
+            )
         } finally {
             if (!keepStagedFile) {
                 deleteQuietly(stagedFile)
@@ -201,46 +230,36 @@ class StudyDataImporter internal constructor(
     suspend fun verifyStagedBackupIntegrity(
         preview: StagedBackupPreview
     ): StagedFileIntegrityResult = withContext(ioDispatcher) {
-        val importsDir = resolveImportsCacheDir()
+        val importsDir = resolveTrustedImportsDir(createIfMissing = false)
             ?: return@withContext StagedFileIntegrityResult.Failure(
                 reason = StudyImportFailureReason.SHA256_MISMATCH,
-                message = "Import cache directory is unavailable."
+                message = "Import cache directory is unavailable or invalid."
             )
 
-        val file = preview.stagedFile
-        val isUnderImportsDir = try {
-            val canonicalParent = importsDir.canonicalFile.toPath()
-            val canonicalTarget = file.canonicalFile.toPath()
-            canonicalTarget.startsWith(canonicalParent) && canonicalTarget != canonicalParent
-        } catch (_: IOException) {
-            false
-        }
-        if (!isUnderImportsDir || !file.exists() || !file.isFile) {
-            return@withContext StagedFileIntegrityResult.Failure(
+        val opened = openContainedRegularFileNoFollow(preview.stagedFile, importsDir)
+            ?: return@withContext StagedFileIntegrityResult.Failure(
                 reason = StudyImportFailureReason.SHA256_MISMATCH,
-                message = "Staged backup file is missing or outside the private import cache."
+                message = "Staged backup file is missing, is a symlink, or lies outside the private import cache."
             )
-        }
 
         try {
             val digest = MessageDigest.getInstance("SHA-256")
             val buffer = ByteArray(IO_BUFFER_SIZE)
             var totalBytes = 0L
-            file.inputStream().use { input ->
-                while (true) {
-                    currentCoroutineContext().ensureActive()
-                    val read = input.read(buffer)
-                    if (read < 0) break
-                    if (read == 0) continue
-                    totalBytes += read
-                    if (totalBytes > MAX_BACKUP_BYTES) {
-                        return@withContext StagedFileIntegrityResult.Failure(
-                            reason = StudyImportFailureReason.FILE_TOO_LARGE,
-                            message = "Staged backup exceeds maximum allowed size of 25 MiB."
-                        )
-                    }
-                    digest.update(buffer, 0, read)
+            val input = opened.fileInputStream
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val read = input.read(buffer)
+                if (read < 0) break
+                if (read == 0) continue
+                totalBytes += read
+                if (totalBytes > MAX_BACKUP_BYTES) {
+                    return@withContext StagedFileIntegrityResult.Failure(
+                        reason = StudyImportFailureReason.FILE_TOO_LARGE,
+                        message = "Staged backup exceeds maximum allowed size of 25 MiB."
+                    )
                 }
+                digest.update(buffer, 0, read)
             }
 
             val actualShaHex = digest.digest().toLowerHex()
@@ -266,6 +285,8 @@ class StudyDataImporter internal constructor(
                 reason = StudyImportFailureReason.SHA256_MISMATCH,
                 message = "Unable to re-read staged backup file for integrity check: ${e.message ?: "I/O error"}"
             )
+        } finally {
+            opened.close()
         }
     }
 
@@ -273,13 +294,597 @@ class StudyDataImporter internal constructor(
         deleteQuietly(file)
     }
 
-    private fun resolveImportsCacheDir(): File? {
+    /**
+     * Opens [preview.stagedFile] once under `<cacheDir>/imports/` without following symlinks
+     * (`O_NOFOLLOW`), verifies SHA-256 and byte count on that exact file descriptor, and returns
+     * a pinned [VerifiedStagedFileChannel] kept open for Stage 2 streaming deserialization
+     * so path swaps or external replacements between verification and read cannot occur.
+     */
+    internal suspend fun openAndVerifyStagedChannel(
+        preview: StagedBackupPreview
+    ): StagedChannelVerifyResult = withContext(ioDispatcher) {
+        val importsDir = resolveTrustedImportsDir(createIfMissing = false)
+            ?: return@withContext StagedChannelVerifyResult.Failure(
+                reason = StudyImportFailureReason.SHA256_MISMATCH,
+                message = "Import cache directory is unavailable or invalid."
+            )
+
+        val opened = openContainedRegularFileNoFollow(preview.stagedFile, importsDir)
+            ?: return@withContext StagedChannelVerifyResult.Failure(
+                reason = StudyImportFailureReason.SHA256_MISMATCH,
+                message = "Staged backup file is missing, is a symlink, or lies outside the private import cache."
+            )
+
+        var keepOpen = false
+        try {
+            val channel = opened.fileInputStream.channel
+            channel.position(0L)
+
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteBuffer.allocate(IO_BUFFER_SIZE)
+            var totalBytes = 0L
+
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                buffer.clear()
+                val read = channel.read(buffer)
+                if (read < 0) break
+                if (read == 0) continue
+                totalBytes += read
+                if (totalBytes > MAX_BACKUP_BYTES) {
+                    return@withContext StagedChannelVerifyResult.Failure(
+                        reason = StudyImportFailureReason.FILE_TOO_LARGE,
+                        message = "Staged backup exceeds maximum allowed size of 25 MiB."
+                    )
+                }
+                buffer.flip()
+                digest.update(buffer)
+            }
+
+            if (totalBytes <= 0L) {
+                return@withContext StagedChannelVerifyResult.Failure(
+                    reason = StudyImportFailureReason.SHA256_MISMATCH,
+                    message = "Staged backup file is empty."
+                )
+            }
+
+            val actualShaHex = digest.digest().toLowerHex()
+            val expectedBytes = preview.sha256Hex.lowercase().toByteArray(Charsets.US_ASCII)
+            val actualBytes = actualShaHex.toByteArray(Charsets.US_ASCII)
+            val digestMatches = MessageDigest.isEqual(expectedBytes, actualBytes)
+
+            if (!digestMatches || totalBytes != preview.byteCount) {
+                return@withContext StagedChannelVerifyResult.Failure(
+                    reason = StudyImportFailureReason.SHA256_MISMATCH,
+                    message = "Staged backup integrity verification failed (SHA-256 or byte size mismatch)."
+                )
+            }
+
+            channel.position(0L)
+            keepOpen = true
+            StagedChannelVerifyResult.Verified(
+                VerifiedStagedFileChannel(
+                    canonicalFile = opened.canonicalFile,
+                    channel = channel,
+                    fileInputStream = opened.fileInputStream,
+                    fd = opened.fd,
+                    verifiedByteCount = totalBytes,
+                    verifiedSha256Hex = actualShaHex
+                )
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: IOException) {
+            StagedChannelVerifyResult.Failure(
+                reason = StudyImportFailureReason.SHA256_MISMATCH,
+                message = "Unable to open/verify staged backup file: ${e.message ?: "I/O error"}"
+            )
+        } finally {
+            if (!keepOpen) {
+                opened.close()
+            }
+        }
+    }
+
+    /**
+     * Streams all 7 tables from the pinned [verifiedHandle] inside an active Room transaction,
+     * deleting existing tables child-before-parent, inserting in bounded batches (<= 250) with
+     * `OnConflictStrategy.ABORT`, and verifying record counts + live SHA-256 before commit.
+     *
+     * Must only be invoked inside `DatabaseMutationCoordinator.activateImportAndRunTransaction`.
+     */
+    internal suspend fun importVerifiedChannelInTransaction(
+        database: AppDatabase,
+        preview: StagedBackupPreview,
+        verifiedHandle: VerifiedStagedFileChannel,
+        isCancelled: (() -> Boolean)? = null
+    ): ExportRecordCounts {
+        checkExecutionCancelled(isCancelled)
+        beforeStreamReadInTransactionHook?.invoke(verifiedHandle.canonicalFile)
+
+        // Child-before-parent clear inside the active SQLite transaction (never touch sqlite_sequence).
+        database.chatDao().clearHistory()
+        database.studyLogDao().deleteAll()
+        database.taskDao().deleteAll()
+        database.backlogDao().deleteAll()
+        database.chapterDao().deleteAll()
+        database.subjectDao().deleteAll()
+        database.userProfileDao().deleteAll()
+
+        verifiedHandle.channel.position(0L)
+        val digestStream = DigestCountingChannelInputStream(
+            channel = verifiedHandle.channel,
+            digest = MessageDigest.getInstance("SHA-256")
+        )
+
+        return try {
+            val bufferedSource = digestStream.source().buffer()
+            val reader = JsonReader.of(bufferedSource).apply {
+                isLenient = false
+                setFailOnUnknown(false)
+            }
+            val actualCounts = streamImportDocumentAndInsert(
+                reader = reader,
+                database = database,
+                expectedCounts = preview.recordCounts,
+                isCancelled = isCancelled
+            )
+
+            // Drain any remaining bytes up to EOF so digest covers 100% of channel contents.
+            val drainBuffer = ByteArray(IO_BUFFER_SIZE)
+            while (digestStream.read(drainBuffer) >= 0) {
+                checkExecutionCancelled(isCancelled)
+            }
+
+            val streamShaHex = digestStream.digestHex()
+            val expectedBytes = verifiedHandle.verifiedSha256Hex.lowercase().toByteArray(Charsets.US_ASCII)
+            val actualBytes = streamShaHex.toByteArray(Charsets.US_ASCII)
+            if (digestStream.bytesRead != verifiedHandle.verifiedByteCount ||
+                !MessageDigest.isEqual(expectedBytes, actualBytes)
+            ) {
+                throw ImportExecutionException(
+                    reason = StudyImportFailureReason.SHA256_MISMATCH,
+                    message = "Staged backup changed between verification and transactional read (TOCTOU SHA-256 mismatch).",
+                    isRetryable = false
+                )
+            }
+
+            actualCounts
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: ImportExecutionCancelledException) {
+            throw e
+        } catch (_: ImportCancelledException) {
+            throw ImportExecutionCancelledException()
+        } catch (e: ImportExecutionException) {
+            throw e
+        } catch (e: ImportValidationException) {
+            throw ImportExecutionException(
+                reason = e.reason,
+                message = e.message,
+                isRetryable = false
+            )
+        } catch (e: JsonEncodingException) {
+            throw ImportExecutionException(
+                reason = StudyImportFailureReason.MALFORMED_JSON,
+                message = "Staged backup contains malformed JSON during import: ${e.message ?: "encoding error"}",
+                isRetryable = false
+            )
+        } catch (e: JsonDataException) {
+            throw ImportExecutionException(
+                reason = StudyImportFailureReason.MALFORMED_JSON,
+                message = "Staged backup JSON structure is invalid during import: ${e.message ?: "data error"}",
+                isRetryable = false
+            )
+        } catch (_: EOFException) {
+            throw ImportExecutionException(
+                reason = StudyImportFailureReason.MALFORMED_JSON,
+                message = "Staged backup ended unexpectedly during import.",
+                isRetryable = false
+            )
+        } catch (e: IOException) {
+            throw ImportExecutionException(
+                reason = StudyImportFailureReason.MALFORMED_JSON,
+                message = "I/O failure reading staged backup during import: ${e.message ?: "I/O error"}",
+                isRetryable = false
+            )
+        }
+    }
+
+    private suspend fun streamImportDocumentAndInsert(
+        reader: JsonReader,
+        database: AppDatabase,
+        expectedCounts: ExportRecordCounts,
+        isCancelled: (() -> Boolean)?
+    ): ExportRecordCounts {
+        checkExecutionCancelled(isCancelled)
+        if (reader.peek() != JsonReader.Token.BEGIN_OBJECT) {
+            throw ImportExecutionException(
+                StudyImportFailureReason.MALFORMED_JSON,
+                "Backup root must be a JSON object."
+            )
+        }
+
+        val seenTopKeys = HashSet<String>(StudyDataExportDocument.ALLOWED_TOP_LEVEL_KEYS.size)
+        var declaredCounts: ExportRecordCounts? = null
+        var actualCounts: ExportRecordCounts? = null
+
+        reader.beginObject()
+        while (reader.hasNext()) {
+            checkExecutionCancelled(isCancelled)
+            val key = reader.nextName()
+            if (!seenTopKeys.add(key)) {
+                throw ImportExecutionException(
+                    StudyImportFailureReason.DUPLICATE_JSON_KEY,
+                    "Duplicate top-level JSON key '$key'."
+                )
+            }
+            when (key) {
+                "formatVersion" -> {
+                    val v = readStrictInt(reader, "formatVersion")
+                    if (v != StudyDataExportDocument.CURRENT_FORMAT_VERSION) {
+                        throw ImportExecutionException(
+                            StudyImportFailureReason.UNSUPPORTED_FORMAT_VERSION,
+                            "Unsupported backup formatVersion $v (expected ${StudyDataExportDocument.CURRENT_FORMAT_VERSION})."
+                        )
+                    }
+                }
+
+                "formatId" -> {
+                    val id = readBoundedString(reader, MAX_TINY_STRING_CHARS, "formatId", allowBlank = false)
+                    if (id != StudyDataExportDocument.FORMAT_ID) {
+                        throw ImportExecutionException(
+                            StudyImportFailureReason.INVALID_FORMAT,
+                            "Unrecognized backup formatId '$id'."
+                        )
+                    }
+                }
+
+                "exportedAt" -> {
+                    val ts = readBoundedString(reader, MAX_TINY_STRING_CHARS, "exportedAt", allowBlank = false)
+                    if (!isValidIsoTimestamp(ts)) {
+                        throw ImportExecutionException(
+                            StudyImportFailureReason.INVALID_ENUM_OR_FIELD_VALUE,
+                            "Invalid ISO-8601 exportedAt timestamp '$ts'."
+                        )
+                    }
+                }
+
+                "exportedAtEpochMillis" -> {
+                    val millis = readStrictLong(reader, "exportedAtEpochMillis")
+                    if (millis < 0L) {
+                        throw ImportExecutionException(
+                            StudyImportFailureReason.INVALID_ENUM_OR_FIELD_VALUE,
+                            "exportedAtEpochMillis must be non-negative."
+                        )
+                    }
+                }
+
+                "roomSchemaVersion" -> {
+                    val schemaVersion = readStrictInt(reader, "roomSchemaVersion")
+                    if (schemaVersion !in MIN_SUPPORTED_ROOM_SCHEMA_VERSION..MAX_SUPPORTED_ROOM_SCHEMA_VERSION) {
+                        throw ImportExecutionException(
+                            StudyImportFailureReason.UNSUPPORTED_ROOM_SCHEMA_VERSION,
+                            "Unsupported roomSchemaVersion $schemaVersion."
+                        )
+                    }
+                }
+
+                "recordCounts" -> {
+                    declaredCounts = parseRecordCounts(reader, isCancelled)
+                }
+
+                "data" -> {
+                    actualCounts = streamDataObjectAndInsert(reader, database, isCancelled)
+                }
+
+                else -> {
+                    throw ImportExecutionException(
+                        StudyImportFailureReason.UNKNOWN_FIELD,
+                        "Unknown top-level field '$key'."
+                    )
+                }
+            }
+        }
+        reader.endObject()
+
+        val missingTopKeys = StudyDataExportDocument.ALLOWED_TOP_LEVEL_KEYS - seenTopKeys
+        if (missingTopKeys.isNotEmpty()) {
+            throw ImportExecutionException(
+                StudyImportFailureReason.MISSING_REQUIRED_FIELD_OR_ARRAY,
+                "Missing required top-level field(s): ${missingTopKeys.sorted().joinToString(", ")}."
+            )
+        }
+
+        val trailingToken = try {
+            reader.peek()
+        } catch (e: JsonEncodingException) {
+            throw ImportExecutionException(
+                StudyImportFailureReason.TRAILING_JSON_CONTENT,
+                "Unexpected trailing content after root JSON object: ${e.message ?: "trailing syntax"}"
+            )
+        } catch (e: IOException) {
+            throw ImportExecutionException(
+                StudyImportFailureReason.TRAILING_JSON_CONTENT,
+                "Unexpected trailing content after root JSON object: ${e.message ?: "trailing bytes"}"
+            )
+        }
+        if (trailingToken != JsonReader.Token.END_DOCUMENT) {
+            throw ImportExecutionException(
+                StudyImportFailureReason.TRAILING_JSON_CONTENT,
+                "Unexpected trailing JSON token '$trailingToken' after root object."
+            )
+        }
+
+        val counts = declaredCounts!!
+        val inserted = actualCounts!!
+        if (counts != inserted || inserted != expectedCounts || inserted.userProfiles != 1) {
+            throw ImportExecutionException(
+                StudyImportFailureReason.RECORD_COUNT_MISMATCH,
+                "Import record count mismatch: preview=${expectedCounts.totalRecords}, declared=${counts.totalRecords}, inserted=${inserted.totalRecords}."
+            )
+        }
+
+        return inserted
+    }
+
+    private suspend fun streamDataObjectAndInsert(
+        reader: JsonReader,
+        database: AppDatabase,
+        isCancelled: (() -> Boolean)?
+    ): ExportRecordCounts {
+        expectToken(reader, JsonReader.Token.BEGIN_OBJECT, "data")
+
+        val seenDataKeys = HashSet<String>(StudyDataExportDocument.ALLOWED_DATA_KEYS.size)
+        var totalParsedRecords = 0
+
+        var profileCount = 0
+        var subjectsCount = 0
+        var chaptersCount = 0
+        var tasksCount = 0
+        var backlogsCount = 0
+        var studyLogsCount = 0
+        var chatMessagesCount = 0
+
+        fun incrementTotalOrThrow() {
+            totalParsedRecords++
+            if (totalParsedRecords > MAX_TOTAL_RECORDS) {
+                throw ImportExecutionException(
+                    StudyImportFailureReason.TOO_MANY_RECORDS,
+                    "Backup exceeds the maximum combined limit of $MAX_TOTAL_RECORDS records."
+                )
+            }
+        }
+
+        reader.beginObject()
+        while (reader.hasNext()) {
+            checkExecutionCancelled(isCancelled)
+            val arrayKey = reader.nextName()
+            if (!seenDataKeys.add(arrayKey)) {
+                throw ImportExecutionException(
+                    StudyImportFailureReason.DUPLICATE_JSON_KEY,
+                    "Duplicate data array key 'data.$arrayKey'."
+                )
+            }
+
+            when (arrayKey) {
+                "userProfiles" -> {
+                    expectToken(reader, JsonReader.Token.BEGIN_ARRAY, "data.userProfiles")
+                    reader.beginArray()
+                    while (reader.hasNext()) {
+                        checkExecutionCancelled(isCancelled)
+                        incrementTotalOrThrow()
+                        profileCount++
+                        if (profileCount > 1) {
+                            throw ImportExecutionException(
+                                StudyImportFailureReason.INVALID_OR_DUPLICATE_ID,
+                                "Backup must contain exactly one userProfile record with id = 1."
+                            )
+                        }
+                        val profile = parseUserProfileEntity(reader, isCancelled)
+                        checkExecutionCancelled(isCancelled)
+                        beforeBatchInsertHook?.invoke("user_profile", 0)
+                        database.userProfileDao().insertOrAbort(profile)
+                    }
+                    reader.endArray()
+                }
+
+                "subjects" -> {
+                    subjectsCount = streamTableBatches(
+                        reader = reader,
+                        tableName = "subjects",
+                        arrayFieldName = "data.subjects",
+                        isCancelled = isCancelled,
+                        onIncrementTotal = ::incrementTotalOrThrow,
+                        parseItem = { parseSubjectEntity(reader, isCancelled) },
+                        insertBatch = { database.subjectDao().insertAllOrAbort(it) }
+                    )
+                }
+
+                "chapters" -> {
+                    chaptersCount = streamTableBatches(
+                        reader = reader,
+                        tableName = "chapters",
+                        arrayFieldName = "data.chapters",
+                        isCancelled = isCancelled,
+                        onIncrementTotal = ::incrementTotalOrThrow,
+                        parseItem = { parseChapterEntity(reader, isCancelled) },
+                        insertBatch = { database.chapterDao().insertAllOrAbort(it) }
+                    )
+                }
+
+                "tasks" -> {
+                    tasksCount = streamTableBatches(
+                        reader = reader,
+                        tableName = "tasks",
+                        arrayFieldName = "data.tasks",
+                        isCancelled = isCancelled,
+                        onIncrementTotal = ::incrementTotalOrThrow,
+                        parseItem = { parseTaskEntity(reader, isCancelled) },
+                        insertBatch = { database.taskDao().insertTasks(it) }
+                    )
+                }
+
+                "backlogs" -> {
+                    backlogsCount = streamTableBatches(
+                        reader = reader,
+                        tableName = "backlogs",
+                        arrayFieldName = "data.backlogs",
+                        isCancelled = isCancelled,
+                        onIncrementTotal = ::incrementTotalOrThrow,
+                        parseItem = { parseBacklogEntity(reader, isCancelled) },
+                        insertBatch = { database.backlogDao().insertAllOrAbort(it) }
+                    )
+                }
+
+                "studyLogs" -> {
+                    studyLogsCount = streamTableBatches(
+                        reader = reader,
+                        tableName = "study_logs",
+                        arrayFieldName = "data.studyLogs",
+                        isCancelled = isCancelled,
+                        onIncrementTotal = ::incrementTotalOrThrow,
+                        parseItem = { parseStudyLogEntity(reader, isCancelled) },
+                        insertBatch = { database.studyLogDao().insertLogsOrAbort(it) }
+                    )
+                }
+
+                "chatMessages" -> {
+                    chatMessagesCount = streamTableBatches(
+                        reader = reader,
+                        tableName = "chat_messages",
+                        arrayFieldName = "data.chatMessages",
+                        isCancelled = isCancelled,
+                        onIncrementTotal = ::incrementTotalOrThrow,
+                        parseItem = { parseChatMessageEntity(reader, isCancelled) },
+                        insertBatch = { database.chatDao().insertMessagesOrAbort(it) }
+                    )
+                }
+
+                else -> {
+                    throw ImportExecutionException(
+                        StudyImportFailureReason.UNKNOWN_FIELD,
+                        "Unknown field 'data.$arrayKey'."
+                    )
+                }
+            }
+        }
+        reader.endObject()
+
+        val missingDataArrays = StudyDataExportDocument.ALLOWED_DATA_KEYS - seenDataKeys
+        if (missingDataArrays.isNotEmpty()) {
+            throw ImportExecutionException(
+                StudyImportFailureReason.MISSING_REQUIRED_FIELD_OR_ARRAY,
+                "Missing required data array(s): ${missingDataArrays.sorted().joinToString(", ")}."
+            )
+        }
+
+        if (profileCount != 1) {
+            throw ImportExecutionException(
+                StudyImportFailureReason.MISSING_REQUIRED_FIELD_OR_ARRAY,
+                "Backup must contain exactly one userProfile record (found $profileCount)."
+            )
+        }
+
+        return ExportRecordCounts(
+            userProfiles = profileCount,
+            subjects = subjectsCount,
+            chapters = chaptersCount,
+            tasks = tasksCount,
+            backlogs = backlogsCount,
+            studyLogs = studyLogsCount,
+            chatMessages = chatMessagesCount
+        )
+    }
+
+    private suspend inline fun <T> streamTableBatches(
+        reader: JsonReader,
+        tableName: String,
+        arrayFieldName: String,
+        noinline isCancelled: (() -> Boolean)?,
+        onIncrementTotal: () -> Unit,
+        parseItem: () -> T,
+        insertBatch: (List<T>) -> Unit
+    ): Int {
+        expectToken(reader, JsonReader.Token.BEGIN_ARRAY, arrayFieldName)
+        reader.beginArray()
+        val batch = ArrayList<T>(IMPORT_BATCH_SIZE)
+        var insertedCount = 0
+        var batchIndex = 0
+        while (reader.hasNext()) {
+            checkExecutionCancelled(isCancelled)
+            onIncrementTotal()
+            batch.add(parseItem())
+            if (batch.size >= IMPORT_BATCH_SIZE) {
+                checkExecutionCancelled(isCancelled)
+                beforeBatchInsertHook?.invoke(tableName, batchIndex++)
+                insertBatch(batch)
+                insertedCount += batch.size
+                batch.clear()
+            }
+        }
+        if (batch.isNotEmpty()) {
+            checkExecutionCancelled(isCancelled)
+            beforeBatchInsertHook?.invoke(tableName, batchIndex)
+            insertBatch(batch)
+            insertedCount += batch.size
+            batch.clear()
+        }
+        reader.endArray()
+        return insertedCount
+    }
+
+    private fun resolveImportsCacheDir(): File? =
+        resolveTrustedImportsDir(createIfMissing = true)
+
+    private fun resolveTrustedImportsDir(createIfMissing: Boolean): File? {
         val root = cacheDir ?: return null
-        val importsDir = File(root, IMPORTS_CACHE_DIR_NAME)
-        if (!importsDir.exists() && !importsDir.mkdirs()) {
+        val canonicalRoot = try {
+            root.canonicalFile
+        } catch (_: IOException) {
             return null
         }
-        return if (importsDir.isDirectory) importsDir else null
+        if (!canonicalRoot.exists()) {
+            if (!createIfMissing || !canonicalRoot.mkdirs()) {
+                return null
+            }
+        }
+        if (!canonicalRoot.isDirectory) {
+            return null
+        }
+        val importsDir = File(canonicalRoot, IMPORTS_CACHE_DIR_NAME)
+        when (val existing = probeEntryNoFollow(importsDir)) {
+            is EntryProbe.Present -> {
+                if (existing.isSymlink || !existing.isDirectory) {
+                    return null
+                }
+            }
+            EntryProbe.Missing -> {
+                if (!createIfMissing) {
+                    return null
+                }
+                if (!importsDir.mkdirs() && !importsDir.isDirectory) {
+                    return null
+                }
+                val created = probeEntryNoFollow(importsDir)
+                if (created !is EntryProbe.Present || created.isSymlink || !created.isDirectory) {
+                    return null
+                }
+            }
+        }
+        val canonicalImports = try {
+            importsDir.canonicalFile
+        } catch (_: IOException) {
+            return null
+        }
+        return if (
+            canonicalImports.name == IMPORTS_CACHE_DIR_NAME &&
+            canonicalImports.parentFile?.canonicalPath == canonicalRoot.canonicalPath
+        ) {
+            canonicalImports
+        } else {
+            null
+        }
     }
 
     private fun probeSafSource(
@@ -318,6 +923,8 @@ class StudyDataImporter internal constructor(
                     }
                 }
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (se: SecurityException) {
             return SafSourceProbeResult.Error(
                 reason = StudyImportFailureReason.SAF_READ_OR_PERMISSION_ERROR,
@@ -328,6 +935,12 @@ class StudyDataImporter internal constructor(
             // Provider does not support projection query; openInputStream verifies readability.
         } catch (_: IllegalArgumentException) {
             // Provider rejected projection columns; openInputStream verifies readability.
+        } catch (re: RuntimeException) {
+            return SafSourceProbeResult.Error(
+                reason = StudyImportFailureReason.SAF_READ_OR_PERMISSION_ERROR,
+                message = "Document provider failed while inspecting backup metadata: ${re.message ?: re::class.java.simpleName}",
+                displayName = displayName
+            )
         }
 
         if (flags != null && (flags and DocumentsContract.Document.FLAG_VIRTUAL_DOCUMENT) != 0) {
@@ -751,7 +1364,14 @@ class StudyDataImporter internal constructor(
                                 "Backup must contain exactly one userProfile record with id = 1."
                             )
                         }
-                        profileSummary = parseAndValidateUserProfile(reader, isCancelled)
+                        val profile = parseUserProfileEntity(reader, isCancelled)
+                        profileSummary = ImportProfileSummary(
+                            displayName = profile.displayName,
+                            grade = profile.grade,
+                            stream = profile.stream,
+                            targetYear = profile.targetYear,
+                            onboardingCompleted = profile.onboardingCompleted
+                        )
                     }
                     reader.endArray()
                 }
@@ -762,18 +1382,18 @@ class StudyDataImporter internal constructor(
                     while (reader.hasNext()) {
                         checkCancelled(isCancelled)
                         incrementTotalOrThrow()
-                        val parsed = parseAndValidateSubject(reader, isCancelled)
+                        val subject = parseSubjectEntity(reader, isCancelled)
                         if (subjectsById.put(
-                                parsed.id,
+                                subject.id,
                                 SubjectCheckCounters(
-                                    declaredTotalChapters = parsed.declaredTotalChapters,
-                                    declaredCompletedChapters = parsed.declaredCompletedChapters
+                                    declaredTotalChapters = subject.totalChapters,
+                                    declaredCompletedChapters = subject.completedChapters
                                 )
                             ) != null
                         ) {
                             throw ImportValidationException(
                                 StudyImportFailureReason.INVALID_OR_DUPLICATE_ID,
-                                "Duplicate subject id '${parsed.id}'."
+                                "Duplicate subject id '${subject.id}'."
                             )
                         }
                         subjectsCount++
@@ -787,14 +1407,19 @@ class StudyDataImporter internal constructor(
                     while (reader.hasNext()) {
                         checkCancelled(isCancelled)
                         incrementTotalOrThrow()
-                        val parsed = parseAndValidateChapter(reader, isCancelled)
-                        if (chapterSubjectById.put(parsed.id, parsed.subjectId) != null) {
+                        val chapter = parseChapterEntity(reader, isCancelled)
+                        val ref = PendingChapterRef(
+                            id = chapter.id,
+                            subjectId = chapter.subjectId,
+                            isMastered = chapter.status == CHAPTER_STATUS_MASTERED
+                        )
+                        if (chapterSubjectById.put(ref.id, ref.subjectId) != null) {
                             throw ImportValidationException(
                                 StudyImportFailureReason.INVALID_OR_DUPLICATE_ID,
-                                "Duplicate chapter id '${parsed.id}'."
+                                "Duplicate chapter id '${ref.id}'."
                             )
                         }
-                        pendingChapterRefs.add(parsed)
+                        pendingChapterRefs.add(ref)
                         chaptersCount++
                     }
                     reader.endArray()
@@ -806,7 +1431,13 @@ class StudyDataImporter internal constructor(
                     while (reader.hasNext()) {
                         checkCancelled(isCancelled)
                         incrementTotalOrThrow()
-                        val refs = parseAndValidateTask(reader, isCancelled)
+                        val task = parseTaskEntity(reader, isCancelled)
+                        val refs = PendingTaskRef(
+                            id = task.id,
+                            subjectId = task.subjectId,
+                            chapterId = task.chapterId,
+                            backlogReferenceId = task.backlogReferenceId
+                        )
                         if (!taskIds.add(refs.id)) {
                             throw ImportValidationException(
                                 StudyImportFailureReason.INVALID_OR_DUPLICATE_ID,
@@ -825,14 +1456,14 @@ class StudyDataImporter internal constructor(
                     while (reader.hasNext()) {
                         checkCancelled(isCancelled)
                         incrementTotalOrThrow()
-                        val parsed = parseAndValidateBacklog(reader, isCancelled)
-                        if (!backlogIds.add(parsed.first)) {
+                        val backlog = parseBacklogEntity(reader, isCancelled)
+                        if (!backlogIds.add(backlog.id)) {
                             throw ImportValidationException(
                                 StudyImportFailureReason.INVALID_OR_DUPLICATE_ID,
-                                "Duplicate backlog id '${parsed.first}'."
+                                "Duplicate backlog id '${backlog.id}'."
                             )
                         }
-                        pendingBacklogSubjects.add(parsed)
+                        pendingBacklogSubjects.add(backlog.id to backlog.subjectId)
                         backlogsCount++
                     }
                     reader.endArray()
@@ -844,7 +1475,12 @@ class StudyDataImporter internal constructor(
                     while (reader.hasNext()) {
                         checkCancelled(isCancelled)
                         incrementTotalOrThrow()
-                        val refs = parseAndValidateStudyLog(reader, isCancelled)
+                        val log = parseStudyLogEntity(reader, isCancelled)
+                        val refs = PendingStudyLogRef(
+                            id = log.id,
+                            taskId = log.taskId,
+                            subjectId = log.subjectId
+                        )
                         if (!studyLogIds.add(refs.id)) {
                             throw ImportValidationException(
                                 StudyImportFailureReason.INVALID_OR_DUPLICATE_ID,
@@ -863,11 +1499,11 @@ class StudyDataImporter internal constructor(
                     while (reader.hasNext()) {
                         checkCancelled(isCancelled)
                         incrementTotalOrThrow()
-                        val id = parseAndValidateChatMessage(reader, isCancelled)
-                        if (!chatMessageIds.add(id)) {
+                        val msg = parseChatMessageEntity(reader, isCancelled)
+                        if (!chatMessageIds.add(msg.id)) {
                             throw ImportValidationException(
                                 StudyImportFailureReason.INVALID_OR_DUPLICATE_ID,
-                                "Duplicate chat message id '$id'."
+                                "Duplicate chat message id '${msg.id}'."
                             )
                         }
                         chatMessagesCount++
@@ -990,10 +1626,10 @@ class StudyDataImporter internal constructor(
         )
     }
 
-    private suspend fun parseAndValidateUserProfile(
+    private suspend fun parseUserProfileEntity(
         reader: JsonReader,
         isCancelled: (() -> Boolean)?
-    ): ImportProfileSummary {
+    ): UserProfileEntity {
         expectToken(reader, JsonReader.Token.BEGIN_OBJECT, "userProfiles[]")
         val seen = HashSet<String>(USER_PROFILE_KEYS.size)
 
@@ -1167,28 +1803,28 @@ class StudyDataImporter internal constructor(
             )
         }
 
-        // Validate referenced non-nulls were populated cleanly.
-        id!!
-        targetExams!!
-        schoolOrCoaching!!
-        dailyTargetHours!!
-        productiveTimeSlots!!
-        breakPreferenceMinutes!!
-        lastActiveDate!!
-
-        return ImportProfileSummary(
+        return UserProfileEntity(
+            id = id!!,
             displayName = displayName!!,
             grade = grade!!,
             stream = stream!!,
+            targetExams = targetExams!!,
             targetYear = targetYear!!,
+            schoolOrCoaching = schoolOrCoaching!!,
+            dailyTargetHours = dailyTargetHours!!,
+            productiveTimeSlots = productiveTimeSlots!!,
+            breakPreferenceMinutes = breakPreferenceMinutes!!,
+            streakCurrent = streakCurrent!!,
+            streakLongest = streakLongest!!,
+            lastActiveDate = lastActiveDate!!,
             onboardingCompleted = onboardingCompleted!!
         )
     }
 
-    private suspend fun parseAndValidateSubject(
+    private suspend fun parseSubjectEntity(
         reader: JsonReader,
         isCancelled: (() -> Boolean)?
-    ): ParsedSubjectRef {
+    ): SubjectEntity {
         expectToken(reader, JsonReader.Token.BEGIN_OBJECT, "subjects[]")
         val seen = HashSet<String>(SUBJECT_KEYS.size)
 
@@ -1273,22 +1909,21 @@ class StudyDataImporter internal constructor(
             )
         }
 
-        name!!
-        colorHex!!
-        iconName!!
-        priorityScore!!
-
-        return ParsedSubjectRef(
+        return SubjectEntity(
             id = id!!,
-            declaredTotalChapters = totalChapters,
-            declaredCompletedChapters = completedChapters
+            name = name!!,
+            colorHex = colorHex!!,
+            iconName = iconName!!,
+            totalChapters = totalChapters,
+            completedChapters = completedChapters,
+            priorityScore = priorityScore!!
         )
     }
 
-    private suspend fun parseAndValidateChapter(
+    private suspend fun parseChapterEntity(
         reader: JsonReader,
         isCancelled: (() -> Boolean)?
-    ): PendingChapterRef {
+    ): ChapterEntity {
         expectToken(reader, JsonReader.Token.BEGIN_OBJECT, "chapters[]")
         val seen = HashSet<String>(CHAPTER_KEYS.size)
 
@@ -1381,23 +2016,22 @@ class StudyDataImporter internal constructor(
             )
         }
 
-        name!!
-        classLevel!!
-        weightage!!
-        confidence!!
-        keyFormulaSummary!!
-
-        return PendingChapterRef(
+        return ChapterEntity(
             id = id!!,
             subjectId = subjectId!!,
-            isMastered = status == CHAPTER_STATUS_MASTERED
+            name = name!!,
+            classLevel = classLevel!!,
+            weightageInTargetExam = weightage!!,
+            status = status!!,
+            confidenceLevel = confidence!!,
+            keyFormulaSummary = keyFormulaSummary!!
         )
     }
 
-    private suspend fun parseAndValidateTask(
+    private suspend fun parseTaskEntity(
         reader: JsonReader,
         isCancelled: (() -> Boolean)?
-    ): PendingTaskRef {
+    ): TaskEntity {
         expectToken(reader, JsonReader.Token.BEGIN_OBJECT, "tasks[]")
         val seen = HashSet<String>(TASK_KEYS.size)
 
@@ -1533,29 +2167,30 @@ class StudyDataImporter internal constructor(
             )
         }
 
-        title!!
-        description!!
-        taskType!!
-        priority!!
-        status!!
-        scheduledDate!!
-        estimatedMinutes!!
-        actualMinutesSpent!!
-        isBacklog!!
-        createdAt!!
-
-        return PendingTaskRef(
+        return TaskEntity(
             id = id!!,
             subjectId = subjectId!!,
             chapterId = chapterId,
-            backlogReferenceId = backlogReferenceId
+            title = title!!,
+            description = description!!,
+            taskType = taskType!!,
+            priority = priority!!,
+            status = status!!,
+            scheduledDate = scheduledDate!!,
+            scheduledStartTime = scheduledStartTime,
+            estimatedMinutes = estimatedMinutes!!,
+            actualMinutesSpent = actualMinutesSpent!!,
+            isBacklog = isBacklog!!,
+            backlogReferenceId = backlogReferenceId,
+            createdAt = createdAt!!,
+            completedAt = completedAt
         )
     }
 
-    private suspend fun parseAndValidateBacklog(
+    private suspend fun parseBacklogEntity(
         reader: JsonReader,
         isCancelled: (() -> Boolean)?
-    ): Pair<String, String> {
+    ): BacklogEntity {
         expectToken(reader, JsonReader.Token.BEGIN_OBJECT, "backlogs[]")
         val seen = HashSet<String>(BACKLOG_KEYS.size)
 
@@ -1683,23 +2318,26 @@ class StudyDataImporter internal constructor(
             )
         }
 
-        chapterName!!
-        topicTitle!!
-        urgency!!
-        difficulty!!
-        estimatedHoursToClear!!
-        recoveredHours!!
-        status!!
-        createdReason!!
-        createdAt!!
-
-        return id!! to subjectId!!
+        return BacklogEntity(
+            id = id!!,
+            subjectId = subjectId!!,
+            chapterName = chapterName!!,
+            topicTitle = topicTitle!!,
+            urgency = urgency!!,
+            difficulty = difficulty!!,
+            estimatedHoursToClear = estimatedHoursToClear!!,
+            recoveredHours = recoveredHours!!,
+            status = status!!,
+            scheduledRecoveryDate = scheduledRecoveryDate,
+            createdReason = createdReason!!,
+            createdAt = createdAt!!
+        )
     }
 
-    private suspend fun parseAndValidateStudyLog(
+    private suspend fun parseStudyLogEntity(
         reader: JsonReader,
         isCancelled: (() -> Boolean)?
-    ): PendingStudyLogRef {
+    ): StudyLogEntity {
         expectToken(reader, JsonReader.Token.BEGIN_OBJECT, "studyLogs[]")
         val seen = HashSet<String>(STUDY_LOG_KEYS.size)
 
@@ -1780,21 +2418,20 @@ class StudyDataImporter internal constructor(
             )
         }
 
-        sessionMinutes!!
-        sessionDate!!
-        timestamp!!
-
-        return PendingStudyLogRef(
+        return StudyLogEntity(
             id = id!!,
             taskId = taskId,
-            subjectId = subjectId!!
+            subjectId = subjectId!!,
+            sessionMinutes = sessionMinutes!!,
+            sessionDate = sessionDate!!,
+            timestamp = timestamp!!
         )
     }
 
-    private suspend fun parseAndValidateChatMessage(
+    private suspend fun parseChatMessageEntity(
         reader: JsonReader,
         isCancelled: (() -> Boolean)?
-    ): Long {
+    ): ChatMessageEntity {
         expectToken(reader, JsonReader.Token.BEGIN_OBJECT, "chatMessages[]")
         val seen = HashSet<String>(CHAT_MESSAGE_KEYS.size)
 
@@ -1846,11 +2483,12 @@ class StudyDataImporter internal constructor(
             )
         }
 
-        role!!
-        content!!
-        timestamp!!
-
-        return id!!
+        return ChatMessageEntity(
+            id = id!!,
+            role = role!!,
+            content = content!!,
+            timestamp = timestamp!!
+        )
     }
 
     private fun expectToken(reader: JsonReader, expected: JsonReader.Token, fieldName: String) {
@@ -2253,11 +2891,343 @@ class StudyDataImporter internal constructor(
         currentCoroutineContext().ensureActive()
     }
 
+    private suspend fun checkExecutionCancelled(isCancelled: (() -> Boolean)?) {
+        if (isCancelled?.invoke() == true) {
+            throw ImportExecutionCancelledException()
+        }
+        currentCoroutineContext().ensureActive()
+    }
+
     private fun deleteQuietly(file: File?) {
-        if (file != null && file.exists()) {
-            runCatching { file.delete() }
+        if (file == null || file.path.isEmpty()) return
+        val trustedImportsDir = resolveTrustedImportsDir(createIfMissing = false) ?: return
+        val probe = probeEntryNoFollow(file)
+        if (probe !is EntryProbe.Present || probe.isSymlink || !probe.isRegularFile) {
+            return
+        }
+        if (isSymlinkViaCanonicalResolution(file) ||
+            !isContainedNonSymlinkChild(file, trustedImportsDir)
+        ) {
+            return
+        }
+        runCatching { file.delete() }
+    }
+
+    private fun openContainedRegularFileNoFollow(
+        file: File,
+        trustedImportsDir: File
+    ): PinnedReadOnlyFd? {
+        if (file.path.isEmpty()) return null
+        val probe = probeEntryNoFollow(file)
+        if (probe !is EntryProbe.Present || probe.isSymlink || !probe.isRegularFile) {
+            return null
+        }
+        if (isSymlinkViaCanonicalResolution(file) ||
+            !isContainedNonSymlinkChild(file, trustedImportsDir)
+        ) {
+            return null
+        }
+        val canonicalFile = try {
+            file.canonicalFile
+        } catch (_: IOException) {
+            return null
+        }
+
+        // Prefer atomic O_NOFOLLOW open via API 21+ Os.open on real Android devices so a symlink
+        // cannot be substituted between check and open.
+        val osFd: FileDescriptor? = try {
+            @Suppress("USELESS_ELVIS")
+            Os.open(file.path, OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW, 0)
+        } catch (_: ErrnoException) {
+            return null
+        } catch (_: UnsupportedOperationException) {
+            null
+        } catch (_: LinkageError) {
+            null
+        }
+
+        if (osFd != null && osFd.valid()) {
+            return try {
+                @Suppress("USELESS_ELVIS")
+                val fstat = Os.fstat(osFd)
+                if (fstat != null &&
+                    (fstat.st_mode and OsConstants.S_IFMT) != 0 &&
+                    !OsConstants.S_ISREG(fstat.st_mode)
+                ) {
+                    closeFdQuietly(osFd)
+                    null
+                } else if (isSymlinkViaCanonicalResolution(file) ||
+                    !isContainedNonSymlinkChild(file, trustedImportsDir)
+                ) {
+                    closeFdQuietly(osFd)
+                    null
+                } else {
+                    PinnedReadOnlyFd(
+                        canonicalFile = canonicalFile,
+                        fd = osFd,
+                        fileInputStream = FileInputStream(osFd)
+                    )
+                }
+            } catch (_: Throwable) {
+                closeFdQuietly(osFd)
+                null
+            }
+        }
+
+        // Robolectric shadow stub fallback when Os.open returns null or an unbacked dummy FD.
+        if (isSymlinkViaCanonicalResolution(file) ||
+            !isContainedNonSymlinkChild(file, trustedImportsDir) ||
+            !file.isFile
+        ) {
+            return null
+        }
+        return try {
+            val fis = FileInputStream(file)
+            PinnedReadOnlyFd(
+                canonicalFile = canonicalFile,
+                fd = fis.fd,
+                fileInputStream = fis
+            )
+        } catch (_: IOException) {
+            null
         }
     }
+
+    private fun isContainedNonSymlinkChild(
+        file: File,
+        trustedCanonicalImportsDir: File
+    ): Boolean {
+        if (file.path.isEmpty()) return false
+        val canonicalParentPath = try {
+            trustedCanonicalImportsDir.canonicalPath
+        } catch (_: IOException) {
+            return false
+        }
+        val canonicalTargetPath = try {
+            file.canonicalPath
+        } catch (_: IOException) {
+            return false
+        }
+        val boundaryPrefix = if (canonicalParentPath.endsWith(File.separator)) {
+            canonicalParentPath
+        } else {
+            canonicalParentPath + File.separator
+        }
+        if (!canonicalTargetPath.startsWith(boundaryPrefix) ||
+            canonicalTargetPath.length <= boundaryPrefix.length
+        ) {
+            return false
+        }
+
+        // Walk lexical chain from file up to trustedCanonicalImportsDir without allowing
+        // '.' / '..' tricks or intermediate symlink directories inside imports/.
+        var cursor: File? = file
+        var depth = 0
+        while (cursor != null && depth < 32) {
+            val name = cursor.name
+            if (name == "." || name == "..") {
+                return false
+            }
+            val cursorCanonicalPath = try {
+                cursor.canonicalPath
+            } catch (_: IOException) {
+                return false
+            }
+            if (depth > 0 && cursorCanonicalPath == canonicalParentPath) {
+                if (name != trustedCanonicalImportsDir.name) {
+                    return false
+                }
+                val dirProbe = probeEntryNoFollow(cursor)
+                return dirProbe is EntryProbe.Present && !dirProbe.isSymlink && dirProbe.isDirectory
+            }
+            val entryProbe = probeEntryNoFollow(cursor)
+            if (entryProbe !is EntryProbe.Present || entryProbe.isSymlink) {
+                return false
+            }
+            if (depth == 0) {
+                if (!entryProbe.isRegularFile) {
+                    return false
+                }
+            } else {
+                if (!entryProbe.isDirectory) {
+                    return false
+                }
+            }
+            cursor = cursor.parentFile
+            depth++
+        }
+        return false
+    }
+
+    private sealed class EntryProbe {
+        data object Missing : EntryProbe()
+        data class Present(
+            val isSymlink: Boolean,
+            val isRegularFile: Boolean,
+            val isDirectory: Boolean
+        ) : EntryProbe()
+    }
+
+    private fun probeEntryNoFollow(file: File): EntryProbe {
+        if (file.path.isEmpty()) return EntryProbe.Missing
+
+        // Always perform API-24-compatible canonical-vs-absolute symlink detection independently of
+        // Os.lstat(), because Robolectric shadows can report symlinks as S_IFREG or throw ENOENT on
+        // dangling links.
+        val canonicalSymlink = isSymlinkViaCanonicalResolution(file)
+        if (canonicalSymlink) {
+            return EntryProbe.Present(
+                isSymlink = true,
+                isRegularFile = false,
+                isDirectory = false
+            )
+        }
+
+        try {
+            @Suppress("USELESS_ELVIS")
+            val stat: StructStat? = Os.lstat(file.path)
+            if (stat != null && (stat.st_mode and OsConstants.S_IFMT) != 0) {
+                val isSymlink = OsConstants.S_ISLNK(stat.st_mode)
+                return EntryProbe.Present(
+                    isSymlink = isSymlink,
+                    isRegularFile = !isSymlink && OsConstants.S_ISREG(stat.st_mode),
+                    isDirectory = !isSymlink && OsConstants.S_ISDIR(stat.st_mode)
+                )
+            }
+        } catch (e: ErrnoException) {
+            return if (e.errno == OsConstants.ENOENT || e.errno == OsConstants.ENOTDIR) {
+                EntryProbe.Missing
+            } else {
+                // Fail closed on EACCES, ELOOP, or other uncertain OS errors.
+                EntryProbe.Present(isSymlink = true, isRegularFile = false, isDirectory = false)
+            }
+        } catch (_: UnsupportedOperationException) {
+            // Fall through to pure java.io.File check when running under unshadowed JVM stub.
+        } catch (_: LinkageError) {
+            // Fall through.
+        }
+
+        if (!file.exists()) {
+            return EntryProbe.Missing
+        }
+        return EntryProbe.Present(
+            isSymlink = false,
+            isRegularFile = file.isFile,
+            isDirectory = file.isDirectory
+        )
+    }
+
+    private fun isSymlinkViaCanonicalResolution(file: File): Boolean {
+        if (file.path.isEmpty()) return true
+        return try {
+            val abs = file.absoluteFile
+            val name = abs.name
+            if (name == "." || name == "..") {
+                return true
+            }
+            val parent = abs.parentFile
+            val normalized = if (parent != null) {
+                File(parent.canonicalFile, name)
+            } else {
+                abs
+            }
+            normalized.canonicalPath != normalized.absolutePath
+        } catch (_: IOException) {
+            true
+        }
+    }
+
+    private fun closeFdQuietly(fd: FileDescriptor) {
+        if (fd.valid()) {
+            runCatching { Os.close(fd) }
+        }
+    }
+
+    private class PinnedReadOnlyFd(
+        val canonicalFile: File,
+        val fd: FileDescriptor,
+        val fileInputStream: FileInputStream
+    ) : Closeable {
+        private val closed = AtomicBoolean(false)
+
+        override fun close() {
+            if (!closed.compareAndSet(false, true)) return
+            runCatching { fileInputStream.close() }
+            if (fd.valid()) {
+                runCatching { Os.close(fd) }
+            }
+        }
+    }
+
+    private class DigestCountingChannelInputStream(
+        private val channel: FileChannel,
+        private val digest: MessageDigest
+    ) : InputStream() {
+        var bytesRead: Long = 0L
+            private set
+
+        private val singleByte = ByteArray(1)
+
+        override fun read(): Int {
+            val n = read(singleByte, 0, 1)
+            return if (n < 0) -1 else (singleByte[0].toInt() and 0xFF)
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (len == 0) return 0
+            val buf = ByteBuffer.wrap(b, off, len)
+            var n = channel.read(buf)
+            while (n == 0) {
+                n = channel.read(buf)
+            }
+            if (n < 0) return -1
+            digest.update(b, off, n)
+            bytesRead += n
+            return n
+        }
+
+        override fun close() {
+            // Pinned FileChannel lifecycle is closed explicitly by VerifiedStagedFileChannel.
+        }
+
+        fun digestHex(): String = digest.digest().toLowerHex()
+    }
+
+    internal class VerifiedStagedFileChannel(
+        val canonicalFile: File,
+        val channel: FileChannel,
+        private val fileInputStream: FileInputStream,
+        private val fd: FileDescriptor,
+        val verifiedByteCount: Long,
+        val verifiedSha256Hex: String
+    ) : Closeable {
+        private val closed = AtomicBoolean(false)
+
+        override fun close() {
+            if (!closed.compareAndSet(false, true)) return
+            runCatching { channel.close() }
+            runCatching { fileInputStream.close() }
+            if (fd.valid()) {
+                runCatching { Os.close(fd) }
+            }
+        }
+    }
+
+    internal sealed class StagedChannelVerifyResult {
+        data class Verified(val handle: VerifiedStagedFileChannel) : StagedChannelVerifyResult()
+        data class Failure(
+            val reason: StudyImportFailureReason,
+            val message: String
+        ) : StagedChannelVerifyResult()
+    }
+
+    internal class ImportExecutionCancelledException : CancellationException("Import cancelled cooperatively")
+
+    internal class ImportExecutionException(
+        val reason: StudyImportFailureReason,
+        override val message: String,
+        val isRetryable: Boolean = false
+    ) : RuntimeException(message)
 
     private data class SafSourceProbe(
         val displayName: String?,
@@ -2301,12 +3271,6 @@ class StudyDataImporter internal constructor(
         var actualCompletedChapters: Int = 0
     )
 
-    private data class ParsedSubjectRef(
-        val id: String,
-        val declaredTotalChapters: Int,
-        val declaredCompletedChapters: Int
-    )
-
     private data class PendingChapterRef(
         val id: String,
         val subjectId: String,
@@ -2335,6 +3299,7 @@ class StudyDataImporter internal constructor(
 
     companion object {
         const val IMPORTS_CACHE_DIR_NAME = "imports"
+        const val IMPORT_BATCH_SIZE: Int = 250
         const val MAX_BACKUP_BYTES: Long = 25L * 1024L * 1024L // 25 MiB
         const val MAX_TOTAL_RECORDS: Int = 20_000
         const val MIN_SUPPORTED_ROOM_SCHEMA_VERSION: Int = 1

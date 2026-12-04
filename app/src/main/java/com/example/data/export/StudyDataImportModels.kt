@@ -25,7 +25,12 @@ enum class StudyImportFailureReason {
     INVALID_FOREIGN_KEY,
     INVALID_ENUM_OR_FIELD_VALUE,
     SHA256_MISMATCH,
-    CANCELLED
+    CANCELLED,
+    IMPORT_IN_PROGRESS,
+    STALE_GENERATION,
+    ACTIVE_POMODORO_SESSION,
+    DATABASE_BUSY_OR_STORAGE_FULL,
+    DATABASE_CONSTRAINT_OR_WRITE_ERROR
 }
 
 /**
@@ -87,3 +92,49 @@ sealed class StagedFileIntegrityResult {
         val message: String
     ) : StagedFileIntegrityResult()
 }
+
+/**
+ * Pairs a Stage 1 [StagedBackupPreview] with the coordinator generation captured when staging
+ * began, enabling stale-generation rejection if a competing import committed before confirmation.
+ */
+data class StudyImportSessionPreview(
+    val preview: StagedBackupPreview,
+    val baselineGeneration: Long
+)
+
+/**
+ * Repository-level outcome of capturing baseline generation and running Stage 1 staging/validation.
+ */
+sealed class StudyImportPrepareResult {
+    data class PreviewReady(val sessionPreview: StudyImportSessionPreview) : StudyImportPrepareResult()
+
+    data class Failure(
+        val reason: StudyImportFailureReason,
+        val message: String,
+        val sourceFileName: String? = null
+    ) : StudyImportPrepareResult()
+
+    data object Cancelled : StudyImportPrepareResult()
+}
+
+/**
+ * Outcome of executing a confirmed transactional replacement import via [com.example.data.repository.StudyRepository].
+ */
+sealed class StudyImportExecuteResult {
+    data class Success(
+        val resultingGeneration: Long,
+        val importedCounts: ExportRecordCounts,
+        val sourceFileName: String?,
+        val exportedAt: String
+    ) : StudyImportExecuteResult()
+
+    data class Failure(
+        val reason: StudyImportFailureReason,
+        val message: String,
+        val isRetryable: Boolean = false,
+        val stagedFilePreserved: Boolean = false
+    ) : StudyImportExecuteResult()
+
+    data object Cancelled : StudyImportExecuteResult()
+}
+

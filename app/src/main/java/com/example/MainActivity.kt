@@ -37,6 +37,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.model.TaskEntity
 import com.example.data.repository.BacklogRecoveryManager
+import com.example.ui.components.ImportPreviewDialog
 import com.example.ui.components.TaskEditorDialog
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -46,6 +47,7 @@ import com.example.ui.theme.IndigoPrimary
 import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.theme.StatusCritical
 import com.example.ui.theme.StatusSuccess
+import com.example.viewmodel.StudyImportUiState
 import com.example.viewmodel.StudyViewModel
 
 enum class ScreenTab {
@@ -123,6 +125,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
     val isExportingData by viewModel.isExportingData.collectAsStateWithLifecycle()
     val isExportPickerPending by viewModel.isExportPickerPending.collectAsStateWithLifecycle()
     val exportResult by viewModel.exportResult.collectAsStateWithLifecycle()
+    val importUiState by viewModel.importUiState.collectAsStateWithLifecycle()
 
     val createDocumentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
@@ -131,6 +134,16 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
             viewModel.exportStudyDataToUri(uri)
         } else {
             viewModel.onExportDestinationCancelled()
+        }
+    }
+
+    val openDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.stageImportFromUri(uri)
+        } else {
+            viewModel.onImportPickerCancelled()
         }
     }
 
@@ -217,6 +230,13 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
     }
 
     val activeBacklogsCount = uiState.activeBacklogsCount
+    val hasInProgressPomodoroSession = StudyViewModel.isPomodoroSessionVisible(
+        hasActiveSession = hasActivePomodoroSession,
+        isRunning = isPomodoroRunning,
+        activeTask = activePomodoroTask,
+        remainingSeconds = pomodoroRemainingSeconds,
+        totalSeconds = pomodoroTotalSeconds
+    )
 
     Scaffold(
         modifier = Modifier
@@ -257,16 +277,11 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                 },
                 actions = {
                     // Active Pomodoro Quick Indicator Pill
-                    val hasInProgressSession = StudyViewModel.isPomodoroSessionVisible(
-                        hasActiveSession = hasActivePomodoroSession,
-                        isRunning = isPomodoroRunning,
-                        activeTask = activePomodoroTask,
-                        remainingSeconds = pomodoroRemainingSeconds,
-                        totalSeconds = pomodoroTotalSeconds
-                    )
-                    if (hasInProgressSession) {
+                    if (hasInProgressPomodoroSession) {
                         val minutes = pomodoroRemainingSeconds / 60
                         val seconds = pomodoroRemainingSeconds % 60
+                        val isImportExecuting =
+                            importUiState is StudyImportUiState.Importing || uiState.isImportInProgress
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = (if (isPomodoroRunning) StatusSuccess else IndigoPrimary).copy(alpha = 0.2f),
@@ -275,7 +290,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                                 if (isPomodoroRunning) StatusSuccess else IndigoPrimary
                             ),
                             modifier = Modifier
-                                .clickable { showPomodoroDialog = true }
+                                .clickable(enabled = !isImportExecuting) { showPomodoroDialog = true }
                                 .padding(end = 4.dp)
                                 .testTag("pomodoro_active_pill")
                         ) {
@@ -657,7 +672,28 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                             }
                         }
                     },
-                    onDismissExportFeedback = { viewModel.dismissExportFeedback() }
+                    onDismissExportFeedback = { viewModel.dismissExportFeedback() },
+                    importUiState = importUiState,
+                    isImportInProgress = uiState.isImportInProgress,
+                    isPomodoroSessionActive = hasInProgressPomodoroSession,
+                    onRequestImport = {
+                        if (viewModel.requestImportLaunch()) {
+                            runCatching {
+                                openDocumentLauncher.launch(StudyViewModel.SUPPORTED_IMPORT_MIME_TYPES)
+                            }.onFailure { throwable ->
+                                viewModel.onImportPickerLaunchFailed(
+                                    "Unable to open file picker: ${throwable.message ?: "no document picker available"}."
+                                )
+                            }
+                        }
+                    },
+                    onCancelActiveImport = { viewModel.cancelActiveImport() },
+                    onRetryImport = {
+                        dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                            viewModel.retryStagedImport(expectedGeneration = gen)
+                        }
+                    },
+                    onDismissImportFeedback = { viewModel.dismissImportFeedback() }
                 )
             }
         }
@@ -696,6 +732,21 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                 viewModel.dismissPomodoro()
                 showPomodoroDialog = false
             }
+        )
+    }
+
+    // Backup Import Preview Confirmation Dialog (isolated from TaskEditorDialog & PomodoroDialog)
+    val previewReadyState = importUiState as? StudyImportUiState.PreviewReady
+    if (previewReadyState != null && taskDialogState == null && !showPomodoroDialog) {
+        ImportPreviewDialog(
+            sessionPreview = previewReadyState.sessionPreview,
+            isPomodoroActive = hasInProgressPomodoroSession,
+            onConfirm = {
+                dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                    viewModel.confirmStagedImport(expectedGeneration = gen)
+                }
+            },
+            onCancel = { viewModel.cancelPreview() }
         )
     }
 }

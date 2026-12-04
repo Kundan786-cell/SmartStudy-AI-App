@@ -25,10 +25,14 @@ import com.example.data.export.CleanupStatus
 import com.example.data.export.StudyExportResult
 import com.example.data.model.UserProfileEntity
 import com.example.data.preferences.ThemeMode
+import com.example.ui.components.ImportErrorCard
+import com.example.ui.components.formatBackupTimestamp
 import com.example.ui.theme.CyanSecondary
 import com.example.ui.theme.IndigoPrimary
 import com.example.ui.theme.StatusCritical
 import com.example.ui.theme.StatusSuccess
+import com.example.ui.theme.StatusWarning
+import com.example.viewmodel.StudyImportUiState
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -42,8 +46,21 @@ fun SettingsScreen(
     isExportPickerPending: Boolean = false,
     exportResult: StudyExportResult? = null,
     onRequestExport: () -> Unit = {},
-    onDismissExportFeedback: () -> Unit = {}
+    onDismissExportFeedback: () -> Unit = {},
+    importUiState: StudyImportUiState = StudyImportUiState.Idle,
+    isImportInProgress: Boolean = false,
+    isPomodoroSessionActive: Boolean = false,
+    onRequestImport: () -> Unit = {},
+    onCancelActiveImport: () -> Unit = {},
+    onRetryImport: () -> Unit = {},
+    onDismissImportFeedback: () -> Unit = {}
 ) {
+    val isExportBusy = isExportingData || isExportPickerPending
+    val isImportBusy = importUiState is StudyImportUiState.SelectingFile ||
+        importUiState is StudyImportUiState.StagingAndValidating ||
+        importUiState is StudyImportUiState.Importing ||
+        importUiState is StudyImportUiState.PreviewReady ||
+        isImportInProgress
     var displayName by remember(profile) { mutableStateOf(profile?.displayName ?: "Student") }
     var dailyHours by remember(profile) { mutableFloatStateOf(profile?.dailyTargetHours ?: 6.5f) }
     var schoolOrCoaching by remember(profile) { mutableStateOf(profile?.schoolOrCoaching ?: "Self-Study") }
@@ -280,9 +297,13 @@ fun SettingsScreen(
                                 isSavedSnackbarVisible = true
                             }
                         },
+                        enabled = !isImportBusy,
                         colors = ButtonDefaults.buttonColors(containerColor = IndigoPrimary),
                         shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth().testTag("save_profile_button")
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("save_profile_button")
                     ) {
                         Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(8.dp))
@@ -416,10 +437,9 @@ fun SettingsScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
 
-                    val isExportBusy = isExportingData || isExportPickerPending
                     Button(
                         onClick = onRequestExport,
-                        enabled = !isExportBusy,
+                        enabled = !isExportBusy && !isImportBusy,
                         colors = ButtonDefaults.buttonColors(containerColor = IndigoPrimary),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
@@ -548,6 +568,20 @@ fun SettingsScreen(
             }
         }
 
+        // Manual Versioned JSON Import (Backup Restore)
+        item {
+            BackupImportCard(
+                importUiState = importUiState,
+                isImportBusy = isImportBusy,
+                isExportBusy = isExportBusy,
+                isPomodoroSessionActive = isPomodoroSessionActive,
+                onRequestImport = onRequestImport,
+                onCancelActiveImport = onCancelActiveImport,
+                onRetryImport = onRetryImport,
+                onDismissImportFeedback = onDismissImportFeedback
+            )
+        }
+
         // Onboarding re-run
         item {
             Card(
@@ -573,8 +607,11 @@ fun SettingsScreen(
                     )
                     OutlinedButton(
                         onClick = onResetOnboarding,
+                        enabled = !isImportBusy,
                         shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.testTag("reset_onboarding_button")
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("reset_onboarding_button")
                     ) {
                         Icon(Icons.Default.RestartAlt, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
@@ -586,6 +623,315 @@ fun SettingsScreen(
 
         item {
             Spacer(modifier = Modifier.height(60.dp))
+        }
+    }
+}
+
+@Composable
+private fun BackupImportCard(
+    importUiState: StudyImportUiState,
+    isImportBusy: Boolean,
+    isExportBusy: Boolean,
+    isPomodoroSessionActive: Boolean,
+    onRequestImport: () -> Unit,
+    onCancelActiveImport: () -> Unit,
+    onRetryImport: () -> Unit,
+    onDismissImportFeedback: () -> Unit
+) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("settings_import_card"),
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+        )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(IndigoPrimary.copy(alpha = 0.2f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Restore,
+                        contentDescription = stringResource(R.string.settings_import_section_title),
+                        tint = IndigoPrimary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                Column {
+                    Text(
+                        text = stringResource(R.string.settings_import_section_title),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = stringResource(R.string.settings_import_section_badge),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            Text(
+                text = stringResource(R.string.settings_import_section_subtitle),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            if (isPomodoroSessionActive && importUiState is StudyImportUiState.Idle) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = StatusWarning.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, StatusWarning.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("import_pomodoro_guard_notice")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Timer,
+                            contentDescription = null,
+                            tint = StatusWarning,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = stringResource(R.string.settings_import_pomodoro_warning_note),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+            }
+
+            val isCancellableProgress = importUiState is StudyImportUiState.StagingAndValidating ||
+                importUiState is StudyImportUiState.Importing
+
+            Button(
+                onClick = onRequestImport,
+                enabled = !isImportBusy && !isExportBusy,
+                colors = ButtonDefaults.buttonColors(containerColor = IndigoPrimary),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("import_json_button")
+            ) {
+                when (importUiState) {
+                    is StudyImportUiState.SelectingFile -> {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = Color.White
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = stringResource(R.string.settings_import_selecting_file),
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    is StudyImportUiState.StagingAndValidating -> {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = Color.White
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = stringResource(R.string.settings_import_staging_progress),
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    is StudyImportUiState.Importing -> {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = Color.White
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = stringResource(R.string.settings_import_executing_progress),
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    else -> {
+                        Icon(
+                            imageVector = Icons.Default.FolderOpen,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = stringResource(R.string.settings_import_button_label),
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+
+            if (isCancellableProgress) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("import_progress_section"),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(4.dp))
+                    )
+                    OutlinedButton(
+                        onClick = onCancelActiveImport,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("import_cancel_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(R.string.settings_import_cancel_button),
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+
+            if (importUiState is StudyImportUiState.PreviewReady) {
+                Text(
+                    text = stringResource(R.string.settings_import_preview_open_note),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.testTag("import_preview_open_note")
+                )
+            }
+
+            if (importUiState is StudyImportUiState.Succeeded) {
+                val counts = importUiState.importedCounts
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = StatusSuccess.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, StatusSuccess.copy(alpha = 0.5f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("import_success_banner")
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = stringResource(
+                                    R.string.settings_import_success_title,
+                                    counts.totalRecords
+                                ),
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = StatusSuccess,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = onDismissImportFeedback,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("dismiss_import_success_button")
+                            ) {
+                                Text(stringResource(R.string.settings_import_dismiss))
+                            }
+                        }
+
+                        if (!importUiState.sourceFileName.isNullOrBlank()) {
+                            Text(
+                                text = stringResource(
+                                    R.string.settings_import_success_file,
+                                    importUiState.sourceFileName
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+
+                        Text(
+                            text = stringResource(
+                                R.string.settings_import_success_meta,
+                                importUiState.resultingGeneration,
+                                formatBackupTimestamp(importUiState.exportedAt)
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+
+                        Text(
+                            text = stringResource(
+                                R.string.settings_import_success_counts,
+                                counts.userProfiles,
+                                counts.subjects,
+                                counts.chapters,
+                                counts.tasks,
+                                counts.backlogs,
+                                counts.studyLogs,
+                                counts.chatMessages
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+            }
+
+            if (importUiState is StudyImportUiState.Error) {
+                ImportErrorCard(
+                    state = importUiState.errorState,
+                    onRetry = if (
+                        importUiState.errorState.isRetryable &&
+                        importUiState.preservedPreview != null &&
+                        !isImportBusy &&
+                        !isExportBusy
+                    ) {
+                        onRetryImport
+                    } else {
+                        null
+                    },
+                    onSelectAnotherFile = if (!isImportBusy && !isExportBusy) {
+                        onRequestImport
+                    } else {
+                        null
+                    },
+                    onDismiss = onDismissImportFeedback
+                )
+            }
         }
     }
 }

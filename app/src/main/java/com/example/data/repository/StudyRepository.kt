@@ -1,19 +1,37 @@
 package com.example.data.repository
 
+import android.content.ContentResolver
+import android.database.sqlite.SQLiteDatabaseLockedException
+import android.database.sqlite.SQLiteFullException
+import android.database.sqlite.SQLiteTableLockedException
+import android.net.Uri
+import androidx.annotation.VisibleForTesting
 import androidx.room.InvalidationTracker
 import androidx.room.withTransaction
 import com.example.data.ai.GeminiClient
 import com.example.data.db.AppDatabase
 import com.example.data.db.DatabaseCoordinatorRegistry
 import com.example.data.db.DatabaseMutationCoordinator
+import com.example.data.db.ImportBeginResult
 import com.example.data.db.ImportPhase
 import com.example.data.db.MutationResult
 import com.example.data.db.SnapshotReadResult
+import com.example.data.export.StagedBackupPreview
+import com.example.data.export.StudyDataImporter
+import com.example.data.export.StudyImportExecuteResult
+import com.example.data.export.StudyImportFailureReason
+import com.example.data.export.StudyImportPrepareResult
+import com.example.data.export.StudyImportSessionPreview
+import com.example.data.export.StudyImportStageResult
 import com.example.data.model.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.callbackFlow
@@ -25,6 +43,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.time.LocalDate
 import java.util.concurrent.atomic.AtomicLong
 
@@ -39,11 +58,25 @@ data class SyllabusSubjectStats(
 @OptIn(ExperimentalCoroutinesApi::class)
 class StudyRepository internal constructor(
     private val database: AppDatabase,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val aiResponseProvider: suspend (String) -> Result<String> = { prompt ->
-        GeminiClient.generateAcademicResponse(prompt)
-    }
+    internal val ioDispatcher: CoroutineDispatcher,
+    private val aiResponseProvider: suspend (String) -> Result<String>,
+    private val importerFactory: (File?) -> StudyDataImporter
 ) {
+
+    internal constructor(
+        database: AppDatabase,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        aiResponseProvider: suspend (String) -> Result<String> = { prompt ->
+            GeminiClient.generateAcademicResponse(prompt)
+        }
+    ) : this(
+        database = database,
+        ioDispatcher = ioDispatcher,
+        aiResponseProvider = aiResponseProvider,
+        importerFactory = { cacheDir ->
+            StudyDataImporter(cacheDir = cacheDir, ioDispatcher = ioDispatcher)
+        }
+    )
 
     constructor(database: AppDatabase) : this(database, Dispatchers.IO)
 
@@ -58,6 +91,12 @@ class StudyRepository internal constructor(
     internal suspend fun awaitImportIdle() {
         coordinator.importPhase.first { it == ImportPhase.IDLE }
     }
+
+    @VisibleForTesting
+    internal var beforeConstructingImportSuccessHook: (suspend () -> Unit)? = null
+
+    @VisibleForTesting
+    internal var beforeReadVersionedSnapshotHook: (suspend () -> Unit)? = null
 
     private val userProfileDao = database.userProfileDao()
     private val subjectDao = database.subjectDao()
@@ -76,6 +115,7 @@ class StudyRepository internal constructor(
 
     suspend fun readVersionedSnapshot(): SnapshotReadResult<VersionedStudySnapshot> =
         withContext(ioDispatcher) {
+            beforeReadVersionedSnapshotHook?.invoke()
             coordinator.withNormalReadLock(database) { lockedGeneration ->
                 database.withTransaction {
                     VersionedStudySnapshot(
@@ -642,6 +682,244 @@ class StudyRepository internal constructor(
                 missedTaskIdsByBacklog = planResult.missedTaskIdsByBacklog,
                 referenceDate = referenceDate
             )
+        }
+    }
+
+    suspend fun stageImportFromUri(
+        contentResolver: ContentResolver,
+        sourceUri: Uri,
+        cacheDir: File,
+        isCancelled: (() -> Boolean)? = null,
+        onStagedFileCreated: ((File) -> Unit)? = null
+    ): StudyImportPrepareResult {
+        val importer = importerFactory(cacheDir)
+        var trackedStagedFile: File? = null
+        return try {
+            withContext(ioDispatcher) {
+                val baselineGeneration = coordinator.dbGeneration.value
+                when (
+                    val stageResult = importer.stageAndValidate(
+                        contentResolver = contentResolver,
+                        sourceUri = sourceUri,
+                        isCancelled = isCancelled,
+                        onStagedFileCreated = { file ->
+                            trackedStagedFile = file
+                            onStagedFileCreated?.invoke(file)
+                        }
+                    )
+                ) {
+                    is StudyImportStageResult.PreviewReady -> {
+                        StudyImportPrepareResult.PreviewReady(
+                            StudyImportSessionPreview(
+                                preview = stageResult.preview,
+                                baselineGeneration = baselineGeneration
+                            )
+                        )
+                    }
+                    is StudyImportStageResult.Failure -> {
+                        trackedStagedFile = null
+                        StudyImportPrepareResult.Failure(
+                            reason = stageResult.reason,
+                            message = stageResult.message,
+                            sourceFileName = stageResult.sourceFileName
+                        )
+                    }
+                    is StudyImportStageResult.Cancelled -> {
+                        trackedStagedFile = null
+                        StudyImportPrepareResult.Cancelled
+                    }
+                }
+            }
+        } catch (ce: CancellationException) {
+            val orphan = trackedStagedFile
+            if (orphan != null) {
+                withContext(NonCancellable + ioDispatcher) {
+                    importer.cleanupStagedFile(orphan)
+                }
+            }
+            throw ce
+        }
+    }
+
+    suspend fun executeStagedImport(
+        sessionPreview: StudyImportSessionPreview,
+        cacheDir: File,
+        isPomodoroSessionActive: Boolean = false,
+        isCancelled: (() -> Boolean)? = null,
+        isPomodoroSessionActiveProvider: (() -> Boolean)? = null,
+        onCommitSucceeded: ((StudyImportExecuteResult.Success) -> Unit)? = null
+    ): StudyImportExecuteResult = withContext(ioDispatcher) {
+        val preview = sessionPreview.preview
+        val importer = importerFactory(cacheDir)
+
+        if (isCancelled?.invoke() == true) {
+            withContext(NonCancellable) {
+                importer.cleanupStagedFile(preview.stagedFile)
+            }
+            return@withContext StudyImportExecuteResult.Cancelled
+        }
+        try {
+            currentCoroutineContext().ensureActive()
+        } catch (ce: CancellationException) {
+            withContext(NonCancellable) {
+                importer.cleanupStagedFile(preview.stagedFile)
+            }
+            throw ce
+        }
+
+        if (isPomodoroSessionActive || isPomodoroSessionActiveProvider?.invoke() == true) {
+            return@withContext StudyImportExecuteResult.Failure(
+                reason = StudyImportFailureReason.ACTIVE_POMODORO_SESSION,
+                message = "Finish or dismiss the active Pomodoro session before importing a backup.",
+                isRetryable = true,
+                stagedFilePreserved = true
+            )
+        }
+
+        val beginResult = try {
+            coordinator.beginImport()
+        } catch (ce: CancellationException) {
+            withContext(NonCancellable) {
+                importer.cleanupStagedFile(preview.stagedFile)
+            }
+            throw ce
+        }
+
+        val session = when (beginResult) {
+            is ImportBeginResult.Acquired -> beginResult.session
+            is ImportBeginResult.RejectedAlreadyInProgress -> {
+                return@withContext StudyImportExecuteResult.Failure(
+                    reason = StudyImportFailureReason.IMPORT_IN_PROGRESS,
+                    message = "Another backup import is already ${beginResult.currentPhase.name.lowercase()}.",
+                    isRetryable = true,
+                    stagedFilePreserved = true
+                )
+            }
+        }
+
+        var verifiedHandle: StudyDataImporter.VerifiedStagedFileChannel? = null
+        var preserveStagedFile = false
+
+        try {
+            verifiedHandle = when (val verifyResult = importer.openAndVerifyStagedChannel(preview)) {
+                is StudyDataImporter.StagedChannelVerifyResult.Verified -> verifyResult.handle
+                is StudyDataImporter.StagedChannelVerifyResult.Failure -> {
+                    preserveStagedFile = false
+                    return@withContext StudyImportExecuteResult.Failure(
+                        reason = verifyResult.reason,
+                        message = verifyResult.message,
+                        isRetryable = false,
+                        stagedFilePreserved = false
+                    )
+                }
+            }
+
+            val preImportSnapshot = coordinator.withPreImportSafetyReadLock(database, session) { generation ->
+                val pomodoroActiveUnderCoordinator =
+                    isPomodoroSessionActive || (isPomodoroSessionActiveProvider?.invoke() == true)
+                generation to pomodoroActiveUnderCoordinator
+            }
+            if (preImportSnapshot.second) {
+                preserveStagedFile = true
+                return@withContext StudyImportExecuteResult.Failure(
+                    reason = StudyImportFailureReason.ACTIVE_POMODORO_SESSION,
+                    message = "Finish or dismiss the active Pomodoro session before importing a backup.",
+                    isRetryable = true,
+                    stagedFilePreserved = true
+                )
+            }
+            val currentGeneration = preImportSnapshot.first
+            if (currentGeneration != sessionPreview.baselineGeneration) {
+                preserveStagedFile = false
+                return@withContext StudyImportExecuteResult.Failure(
+                    reason = StudyImportFailureReason.STALE_GENERATION,
+                    message = "Database generation changed since preview was created (expected ${sessionPreview.baselineGeneration}, actual $currentGeneration). Please re-select the backup file.",
+                    isRetryable = false,
+                    stagedFilePreserved = false
+                )
+            }
+
+            if (isCancelled?.invoke() == true) {
+                preserveStagedFile = false
+                return@withContext StudyImportExecuteResult.Cancelled
+            }
+            currentCoroutineContext().ensureActive()
+
+            val importedCounts = coordinator.activateImportAndRunTransaction(database, session) {
+                importer.importVerifiedChannelInTransaction(
+                    database = database,
+                    preview = preview,
+                    verifiedHandle = verifiedHandle,
+                    isCancelled = isCancelled
+                )
+            }
+
+            preserveStagedFile = false
+            val committedResult = StudyImportExecuteResult.Success(
+                resultingGeneration = sessionPreview.baselineGeneration + 1L,
+                importedCounts = importedCounts,
+                sourceFileName = preview.sourceFileName,
+                exportedAt = preview.exportedAt
+            )
+            onCommitSucceeded?.invoke(committedResult)
+            beforeConstructingImportSuccessHook?.invoke()
+            committedResult
+        } catch (_: StudyDataImporter.ImportExecutionCancelledException) {
+            preserveStagedFile = false
+            StudyImportExecuteResult.Cancelled
+        } catch (ce: CancellationException) {
+            preserveStagedFile = false
+            throw ce
+        } catch (e: StudyDataImporter.ImportExecutionException) {
+            preserveStagedFile = e.isRetryable
+            StudyImportExecuteResult.Failure(
+                reason = e.reason,
+                message = e.message,
+                isRetryable = e.isRetryable,
+                stagedFilePreserved = e.isRetryable
+            )
+        } catch (t: Throwable) {
+            val retryable = isRetryableDatabaseThrowable(t)
+            preserveStagedFile = retryable
+            if (retryable) {
+                StudyImportExecuteResult.Failure(
+                    reason = StudyImportFailureReason.DATABASE_BUSY_OR_STORAGE_FULL,
+                    message = "Database is busy or storage is full: ${t.message ?: t::class.java.simpleName}",
+                    isRetryable = true,
+                    stagedFilePreserved = true
+                )
+            } else {
+                StudyImportExecuteResult.Failure(
+                    reason = StudyImportFailureReason.DATABASE_CONSTRAINT_OR_WRITE_ERROR,
+                    message = "Backup import failed and was rolled back: ${t.message ?: t::class.java.simpleName}",
+                    isRetryable = false,
+                    stagedFilePreserved = false
+                )
+            }
+        } finally {
+            withContext(NonCancellable) {
+                runCatching { verifiedHandle?.close() }
+                coordinator.endImportAfterFailureOrCancellation(session)
+                if (!preserveStagedFile) {
+                    importer.cleanupStagedFile(preview.stagedFile)
+                }
+            }
+        }
+    }
+
+    fun cleanupStagedImportFile(stagedFile: File?, cacheDir: File? = null) {
+        importerFactory(cacheDir).cleanupStagedFile(stagedFile)
+    }
+
+    fun cleanupStagedImportPreview(sessionPreview: StudyImportSessionPreview?, cacheDir: File? = null) {
+        cleanupStagedImportFile(sessionPreview?.preview?.stagedFile, cacheDir)
+    }
+
+    private fun isRetryableDatabaseThrowable(throwable: Throwable): Boolean {
+        return generateSequence(throwable) { it.cause }.any { cause ->
+            cause is SQLiteDatabaseLockedException ||
+                cause is SQLiteTableLockedException ||
+                cause is SQLiteFullException
         }
     }
 

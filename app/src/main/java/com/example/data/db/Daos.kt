@@ -14,6 +14,12 @@ interface UserProfileDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertOrUpdate(profile: UserProfileEntity)
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertOrAbort(profile: UserProfileEntity)
+
+    @Query("DELETE FROM user_profile")
+    suspend fun deleteAll()
 }
 
 @Dao
@@ -29,6 +35,12 @@ interface SubjectDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(subjects: List<SubjectEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertAllOrAbort(subjects: List<SubjectEntity>)
+
+    @Query("DELETE FROM subjects")
+    suspend fun deleteAll()
 
     @Update
     suspend fun updateSubject(subject: SubjectEntity)
@@ -50,6 +62,12 @@ interface ChapterDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(chapters: List<ChapterEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertAllOrAbort(chapters: List<ChapterEntity>)
+
+    @Query("DELETE FROM chapters")
+    suspend fun deleteAll()
 
     @Update
     suspend fun updateChapter(chapter: ChapterEntity)
@@ -89,6 +107,9 @@ interface TaskDao {
 
     @Delete
     suspend fun deleteTask(task: TaskEntity)
+
+    @Query("DELETE FROM tasks")
+    suspend fun deleteAll()
 }
 
 @Dao
@@ -110,6 +131,12 @@ interface BacklogDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(backlogs: List<BacklogEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertAllOrAbort(backlogs: List<BacklogEntity>)
+
+    @Query("DELETE FROM backlogs")
+    suspend fun deleteAll()
 
     @Update
     suspend fun updateBacklog(backlog: BacklogEntity)
@@ -138,6 +165,12 @@ interface StudyLogDao {
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertLog(log: StudyLogEntity)
 
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertLogsOrAbort(logs: List<StudyLogEntity>)
+
+    @Query("DELETE FROM study_logs")
+    suspend fun deleteAll()
+
     @Query("UPDATE study_logs SET taskId = NULL WHERE taskId = :taskId")
     suspend fun detachLogsFromTask(taskId: Long)
 
@@ -155,6 +188,9 @@ interface ChatDao {
 
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertMessage(message: ChatMessageEntity)
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertMessagesOrAbort(messages: List<ChatMessageEntity>)
 
     @Query("DELETE FROM chat_messages")
     suspend fun clearHistory()

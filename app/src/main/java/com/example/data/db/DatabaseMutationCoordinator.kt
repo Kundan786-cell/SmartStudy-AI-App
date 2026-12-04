@@ -10,8 +10,9 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.lang.ref.ReferenceQueue
 import java.lang.ref.WeakReference
@@ -74,6 +75,7 @@ class DatabaseMutationCoordinator private constructor(database: AppDatabase) {
     private val databaseRef: WeakReference<AppDatabase> = WeakReference(database)
     private val instanceToken = Any()
     private val mutex = Mutex()
+    private val _mutexReleaseSeq = MutableStateFlow(0L)
 
     private val _dbGeneration = MutableStateFlow(0L)
     val dbGeneration: StateFlow<Long> = _dbGeneration.asStateFlow()
@@ -86,6 +88,20 @@ class DatabaseMutationCoordinator private constructor(database: AppDatabase) {
 
     private var activeSession: OwnedImportSession? = null
     private var nextImportSessionSeq: Long = 1L
+
+    private suspend inline fun <T> withCoordinatorLock(block: () -> T): T {
+        mutex.lock()
+        return try {
+            block()
+        } finally {
+            unlockCoordinatorLock()
+        }
+    }
+
+    private fun unlockCoordinatorLock() {
+        mutex.unlock()
+        _mutexReleaseSeq.update { it + 1L }
+    }
 
     private fun requireBoundDatabase(database: AppDatabase) {
         val bound = databaseRef.get()
@@ -103,22 +119,48 @@ class DatabaseMutationCoordinator private constructor(database: AppDatabase) {
             session.owner === this &&
             session.ownerToken === instanceToken
 
-    suspend fun beginImport(): ImportBeginResult = mutex.withLock {
+    suspend fun beginImport(): ImportBeginResult {
         check(databaseRef.get() != null) {
             "Bound AppDatabase has been garbage collected; cannot begin import."
         }
-        val currentPhase = _importPhase.value
-        if (currentPhase != ImportPhase.IDLE) {
-            return@withLock ImportBeginResult.RejectedAlreadyInProgress(currentPhase)
+        while (true) {
+            val fastPhase = _importPhase.value
+            if (fastPhase != ImportPhase.IDLE) {
+                return ImportBeginResult.RejectedAlreadyInProgress(fastPhase)
+            }
+
+            val releaseSeqBeforeTry = _mutexReleaseSeq.value
+            if (mutex.tryLock()) {
+                try {
+                    check(databaseRef.get() != null) {
+                        "Bound AppDatabase has been garbage collected; cannot begin import."
+                    }
+                    val lockedPhase = _importPhase.value
+                    if (lockedPhase != ImportPhase.IDLE) {
+                        return ImportBeginResult.RejectedAlreadyInProgress(lockedPhase)
+                    }
+                    val session = OwnedImportSession(
+                        owner = this,
+                        ownerToken = instanceToken,
+                        sessionId = nextImportSessionSeq++
+                    )
+                    activeSession = session
+                    transitionImportPhaseLocked(ImportPhase.PENDING)
+                    return ImportBeginResult.Acquired(session)
+                } finally {
+                    unlockCoordinatorLock()
+                }
+            }
+
+            val phaseWhileLocked = _importPhase.value
+            if (phaseWhileLocked != ImportPhase.IDLE) {
+                return ImportBeginResult.RejectedAlreadyInProgress(phaseWhileLocked)
+            }
+
+            _mutexReleaseSeq.first { seq ->
+                seq != releaseSeqBeforeTry || _importPhase.value != ImportPhase.IDLE
+            }
         }
-        val session = OwnedImportSession(
-            owner = this,
-            ownerToken = instanceToken,
-            sessionId = nextImportSessionSeq++
-        )
-        activeSession = session
-        transitionImportPhaseLocked(ImportPhase.PENDING)
-        ImportBeginResult.Acquired(session)
     }
 
     suspend fun <T> activateImportAndRunTransaction(
@@ -158,7 +200,7 @@ class DatabaseMutationCoordinator private constructor(database: AppDatabase) {
         callerContext.ensureActive()
         requireBoundDatabase(database)
 
-        return mutex.withLock {
+        return withCoordinatorLock {
             callerContext.ensureActive()
             requireBoundDatabase(database)
             check(isActiveOwnedSession(session) && _importPhase.value == ImportPhase.PENDING) {
@@ -221,7 +263,7 @@ class DatabaseMutationCoordinator private constructor(database: AppDatabase) {
             return
         }
         withContext(NonCancellable) {
-            mutex.withLock {
+            withCoordinatorLock {
                 resetImportStateLocked(session)
             }
         }
@@ -249,15 +291,15 @@ class DatabaseMutationCoordinator private constructor(database: AppDatabase) {
         block: suspend (currentGeneration: Long) -> T
     ): MutationResult<T> {
         requireBoundDatabase(database)
-        return mutex.withLock {
+        return withCoordinatorLock {
             requireBoundDatabase(database)
             val phase = _importPhase.value
             if (phase != ImportPhase.IDLE) {
-                return@withLock MutationResult.Rejected.ImportInProgress(phase)
+                return@withCoordinatorLock MutationResult.Rejected.ImportInProgress(phase)
             }
             val currentGen = _dbGeneration.value
             if (expectedGeneration != currentGen) {
-                return@withLock MutationResult.Rejected.StaleGeneration(
+                return@withCoordinatorLock MutationResult.Rejected.StaleGeneration(
                     expected = expectedGeneration,
                     actual = currentGen
                 )
@@ -271,11 +313,11 @@ class DatabaseMutationCoordinator private constructor(database: AppDatabase) {
         block: suspend (observedGeneration: Long) -> T
     ): MutationResult<T> {
         requireBoundDatabase(database)
-        return mutex.withLock {
+        return withCoordinatorLock {
             requireBoundDatabase(database)
             val phase = _importPhase.value
             if (phase != ImportPhase.IDLE) {
-                return@withLock MutationResult.Rejected.ImportInProgress(phase)
+                return@withCoordinatorLock MutationResult.Rejected.ImportInProgress(phase)
             }
             val currentGen = _dbGeneration.value
             MutationResult.Success(value = block(currentGen), resultingGeneration = currentGen)
@@ -287,11 +329,11 @@ class DatabaseMutationCoordinator private constructor(database: AppDatabase) {
         block: suspend (generation: Long) -> T
     ): SnapshotReadResult<T> {
         requireBoundDatabase(database)
-        return mutex.withLock {
+        return withCoordinatorLock {
             requireBoundDatabase(database)
             val phase = _importPhase.value
             if (phase != ImportPhase.IDLE) {
-                return@withLock SnapshotReadResult.SuppressedImportInProgress(phase)
+                return@withCoordinatorLock SnapshotReadResult.SuppressedImportInProgress(phase)
             }
             val currentGen = _dbGeneration.value
             SnapshotReadResult.Available(value = block(currentGen), generation = currentGen)
@@ -304,7 +346,7 @@ class DatabaseMutationCoordinator private constructor(database: AppDatabase) {
         block: suspend (generation: Long) -> T
     ): T {
         requireBoundDatabase(database)
-        return mutex.withLock {
+        return withCoordinatorLock {
             requireBoundDatabase(database)
             check(isActiveOwnedSession(session) && _importPhase.value == ImportPhase.PENDING) {
                 "Pre-import safety read is unauthorized for session ${session.sessionId} in phase ${_importPhase.value}."

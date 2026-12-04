@@ -9,9 +9,14 @@ import com.example.data.db.AppDatabase
 import com.example.data.db.ImportPhase
 import com.example.data.db.MutationResult
 import com.example.data.db.SnapshotReadResult
+import com.example.data.export.ExportRecordCounts
 import com.example.data.export.StudyDataExporter
 import com.example.data.export.StudyExportFailureReason
 import com.example.data.export.StudyExportResult
+import com.example.data.export.StudyImportExecuteResult
+import com.example.data.export.StudyImportFailureReason
+import com.example.data.export.StudyImportPrepareResult
+import com.example.data.export.StudyImportSessionPreview
 import com.example.data.model.*
 import com.example.data.preferences.ThemeMode
 import com.example.data.preferences.ThemePreferencesRepository
@@ -22,16 +27,28 @@ import com.example.data.repository.BacklogValidationResult
 import com.example.data.repository.StudyRepository
 import com.example.data.repository.TaskPlannerManager
 import com.example.data.repository.TaskValidationResult
+import com.example.ui.components.ImportErrorFormatter
+import com.example.ui.components.ImportErrorUiState
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.temporal.ChronoUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 data class TaskDialogState(
     val initialDate: String,
@@ -55,6 +72,38 @@ data class StudyUiSnapshotState(
     val loggedMinutesByTaskId: Map<Long, Int> = emptyMap(),
     val activeBacklogsCount: Int = 0
 )
+
+sealed class StudyImportUiState {
+    data object Idle : StudyImportUiState()
+
+    data object SelectingFile : StudyImportUiState()
+
+    data class StagingAndValidating(
+        val baselineGeneration: Long? = null
+    ) : StudyImportUiState()
+
+    data class PreviewReady(
+        val sessionPreview: StudyImportSessionPreview,
+        val baselineGeneration: Long = sessionPreview.baselineGeneration
+    ) : StudyImportUiState()
+
+    data class Importing(
+        val sessionPreview: StudyImportSessionPreview,
+        val baselineGeneration: Long = sessionPreview.baselineGeneration
+    ) : StudyImportUiState()
+
+    data class Succeeded(
+        val resultingGeneration: Long,
+        val importedCounts: ExportRecordCounts,
+        val sourceFileName: String?,
+        val exportedAt: String
+    ) : StudyImportUiState()
+
+    data class Error(
+        val errorState: ImportErrorUiState,
+        val preservedPreview: StudyImportSessionPreview? = null
+    ) : StudyImportUiState()
+}
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class StudyViewModel internal constructor(
@@ -249,12 +298,23 @@ class StudyViewModel internal constructor(
     private val _exportResult = MutableStateFlow<StudyExportResult?>(null)
     val exportResult: StateFlow<StudyExportResult?> = _exportResult.asStateFlow()
 
+    private val _importUiState = MutableStateFlow<StudyImportUiState>(StudyImportUiState.Idle)
+    val importUiState: StateFlow<StudyImportUiState> = _importUiState.asStateFlow()
+
     private val _lastMutationRejection = MutableStateFlow<MutationResult.Rejected?>(null)
     val lastMutationRejection: StateFlow<MutationResult.Rejected?> = _lastMutationRejection.asStateFlow()
 
+    private val pomodoroImportLock = Any()
+    private val importAdmissionActive = AtomicBoolean(false)
+    private val cleanupScope = CoroutineScope(SupervisorJob())
     private var _generatedRecoveryPlanGeneration: Long? = null
     private var activePomodoroGeneration: Long? = null
     private var pomodoroJob: Job? = null
+    private var stagingJob: Job? = null
+    private var importJob: Job? = null
+    private var stagingCancelFlag: AtomicBoolean? = null
+    private var importCancelFlag: AtomicBoolean? = null
+    private val isCleared = AtomicBoolean(false)
 
     internal var startupJob: Job? = null
         private set
@@ -747,21 +807,42 @@ class StudyViewModel internal constructor(
     }
 
     // Pomodoro Timer Controls
+    private fun isImportAdmissionOrPhaseActiveLocked(): Boolean {
+        val currentImport = _importUiState.value
+        return importAdmissionActive.get() ||
+            importJob?.isActive == true ||
+            currentImport is StudyImportUiState.Importing ||
+            repository.importPhase.value != ImportPhase.IDLE
+    }
+
+    private fun resolveActiveImportPhaseForRejection(): ImportPhase {
+        val currentPhase = repository.importPhase.value
+        return if (currentPhase != ImportPhase.IDLE) currentPhase else ImportPhase.PENDING
+    }
+
     fun startPomodoroForTask(
         task: TaskEntity?,
         expectedGeneration: Long,
         durationMinutes: Int? = null
     ) {
-        val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
-        startPomodoroSessionInternal(
-            task = task,
-            durationMinutes = durationMinutes,
-            startGeneration = readySnapshot.generation,
-            snapshotStudyLogs = readySnapshot.studyLogs
-        )
+        synchronized(pomodoroImportLock) {
+            if (isCleared.get() || isImportAdmissionOrPhaseActiveLocked()) {
+                _lastMutationRejection.value = MutationResult.Rejected.ImportInProgress(
+                    resolveActiveImportPhaseForRejection()
+                )
+                return
+            }
+            val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
+            startPomodoroSessionInternalLocked(
+                task = task,
+                durationMinutes = durationMinutes,
+                startGeneration = readySnapshot.generation,
+                snapshotStudyLogs = readySnapshot.studyLogs
+            )
+        }
     }
 
-    private fun startPomodoroSessionInternal(
+    private fun startPomodoroSessionInternalLocked(
         task: TaskEntity?,
         durationMinutes: Int?,
         startGeneration: Long,
@@ -801,21 +882,29 @@ class StudyViewModel internal constructor(
     }
 
     fun togglePomodoroPause() {
-        if (_isPomodoroRunning.value) {
-            _isPomodoroRunning.value = false
-            pomodoroJob?.cancel()
-        } else {
-            _isPomodoroRunning.value = true
-            _hasActivePomodoroSession.value = true
-            pomodoroJob?.cancel()
-            pomodoroJob = viewModelScope.launch {
-                while (_pomodoroRemainingSeconds.value > 0 && _isPomodoroRunning.value) {
-                    delay(1000)
-                    _pomodoroRemainingSeconds.value -= 1
+        synchronized(pomodoroImportLock) {
+            if (_isPomodoroRunning.value) {
+                _isPomodoroRunning.value = false
+                pomodoroJob?.cancel()
+            } else {
+                if (isCleared.get() || isImportAdmissionOrPhaseActiveLocked()) {
+                    _lastMutationRejection.value = MutationResult.Rejected.ImportInProgress(
+                        resolveActiveImportPhaseForRejection()
+                    )
+                    return
                 }
-                if (_pomodoroRemainingSeconds.value <= 0) {
-                    _isPomodoroRunning.value = false
-                    finishPomodoroSession()
+                _isPomodoroRunning.value = true
+                _hasActivePomodoroSession.value = true
+                pomodoroJob?.cancel()
+                pomodoroJob = viewModelScope.launch {
+                    while (_pomodoroRemainingSeconds.value > 0 && _isPomodoroRunning.value) {
+                        delay(1000)
+                        _pomodoroRemainingSeconds.value -= 1
+                    }
+                    if (_pomodoroRemainingSeconds.value <= 0) {
+                        _isPomodoroRunning.value = false
+                        finishPomodoroSession()
+                    }
                 }
             }
         }
@@ -828,18 +917,24 @@ class StudyViewModel internal constructor(
     }
 
     fun finishPomodoroSession() {
-        _isPomodoroRunning.value = false
-        _hasActivePomodoroSession.value = false
-        pomodoroJob?.cancel()
-        val task = _activePomodoroTask.value
-        val subject = task?.subjectId?.takeIf { it.isNotBlank() }
-            ?: _activePomodoroSubjectId.value.ifBlank { "general" }
-        val minutesStudied = (_pomodoroTotalSeconds.value - _pomodoroRemainingSeconds.value) / 60
-        val capturedGeneration = activePomodoroGeneration
-        activePomodoroGeneration = null
-        _pomodoroRemainingSeconds.value = _pomodoroTotalSeconds.value
-        _activePomodoroTask.value = null
-        _activePomodoroSubjectId.value = "general"
+        val task: TaskEntity?
+        val subject: String
+        val minutesStudied: Int
+        val capturedGeneration: Long?
+        synchronized(pomodoroImportLock) {
+            _isPomodoroRunning.value = false
+            _hasActivePomodoroSession.value = false
+            pomodoroJob?.cancel()
+            task = _activePomodoroTask.value
+            subject = task?.subjectId?.takeIf { it.isNotBlank() }
+                ?: _activePomodoroSubjectId.value.ifBlank { "general" }
+            minutesStudied = (_pomodoroTotalSeconds.value - _pomodoroRemainingSeconds.value) / 60
+            capturedGeneration = activePomodoroGeneration
+            activePomodoroGeneration = null
+            _pomodoroRemainingSeconds.value = _pomodoroTotalSeconds.value
+            _activePomodoroTask.value = null
+            _activePomodoroSubjectId.value = "general"
+        }
         if (minutesStudied > 0) {
             if (capturedGeneration == null) {
                 val activeImportPhase = repository.importPhase.value
@@ -866,19 +961,602 @@ class StudyViewModel internal constructor(
     }
 
     fun dismissPomodoro() {
-        _isPomodoroRunning.value = false
-        _hasActivePomodoroSession.value = false
-        pomodoroJob?.cancel()
-        activePomodoroGeneration = null
-        _pomodoroRemainingSeconds.value = _pomodoroTotalSeconds.value
-        _activePomodoroTask.value = null
-        _activePomodoroSubjectId.value = "general"
+        synchronized(pomodoroImportLock) {
+            _isPomodoroRunning.value = false
+            _hasActivePomodoroSession.value = false
+            pomodoroJob?.cancel()
+            activePomodoroGeneration = null
+            _pomodoroRemainingSeconds.value = _pomodoroTotalSeconds.value
+            _activePomodoroTask.value = null
+            _activePomodoroSubjectId.value = "general"
+        }
     }
 
     fun suggestedExportFileName(): String = StudyDataExporter.buildDefaultExportFileName()
 
+    private fun isExportBusy(): Boolean = _isExportPickerPending.value || _isExportingData.value
+
+    private fun isImportExecutionOrStagingActive(): Boolean {
+        val current = _importUiState.value
+        return current is StudyImportUiState.SelectingFile ||
+            current is StudyImportUiState.StagingAndValidating ||
+            current is StudyImportUiState.Importing ||
+            stagingJob?.isActive == true ||
+            importJob?.isActive == true ||
+            importAdmissionActive.get() ||
+            repository.importPhase.value != ImportPhase.IDLE
+    }
+
+    private fun isImportOperationActive(): Boolean =
+        isImportExecutionOrStagingActive() || _importUiState.value is StudyImportUiState.PreviewReady
+
+    private fun isPomodoroCurrentlyVisible(): Boolean = isPomodoroSessionVisible(
+        hasActiveSession = _hasActivePomodoroSession.value,
+        isRunning = _isPomodoroRunning.value,
+        activeTask = _activePomodoroTask.value,
+        remainingSeconds = _pomodoroRemainingSeconds.value,
+        totalSeconds = _pomodoroTotalSeconds.value
+    )
+
+    private fun extractSessionPreview(state: StudyImportUiState): StudyImportSessionPreview? = when (state) {
+        is StudyImportUiState.PreviewReady -> state.sessionPreview
+        is StudyImportUiState.Importing -> state.sessionPreview
+        is StudyImportUiState.Error -> state.preservedPreview
+        is StudyImportUiState.Idle,
+        is StudyImportUiState.SelectingFile,
+        is StudyImportUiState.StagingAndValidating,
+        is StudyImportUiState.Succeeded -> null
+    }
+
+    private fun launchStagedFileCleanup(preview: StudyImportSessionPreview?) {
+        val stagedFile = preview?.preview?.stagedFile ?: return
+        val appCacheDir = getApplication<Application>().cacheDir
+        cleanupScope.launch(repository.ioDispatcher) {
+            repository.cleanupStagedImportFile(
+                stagedFile = stagedFile,
+                cacheDir = appCacheDir
+            )
+        }
+    }
+
+    private fun clearTransientUiStateAfterImport() {
+        _taskDialogState.value = null
+        _generatedRecoveryPlan.value = null
+        _generatedRecoveryPlanGeneration = null
+        _backlogCommitResult.value = null
+        _exportResult.value = null
+        _lastMutationRejection.value = null
+        val today = LocalDate.now().toString()
+        _todayDate.value = today
+        _selectedDate.value = today
+        _selectedSlotTime.value = TaskPlannerManager.defaultDynamicTime()
+    }
+
+    fun requestImportLaunch(): Boolean {
+        if (isCleared.get() || isExportBusy() || isImportExecutionOrStagingActive()) return false
+        launchStagedFileCleanup(extractSessionPreview(_importUiState.value))
+        _taskDialogState.value = null
+        _importUiState.value = StudyImportUiState.SelectingFile
+        return true
+    }
+
+    fun onImportPickerCancelled() {
+        if (_importUiState.value is StudyImportUiState.SelectingFile) {
+            _importUiState.value = StudyImportUiState.Idle
+        }
+    }
+
+    fun onImportPickerLaunchFailed(message: String) {
+        if (isImportExecutionOrStagingActive() && _importUiState.value !is StudyImportUiState.SelectingFile) return
+        launchStagedFileCleanup(extractSessionPreview(_importUiState.value))
+        _importUiState.value = StudyImportUiState.Error(
+            errorState = ImportErrorFormatter.fromReason(
+                reason = StudyImportFailureReason.SAF_READ_OR_PERMISSION_ERROR,
+                technicalMessage = message,
+                isRetryable = false,
+                stagedFilePreserved = false
+            ),
+            preservedPreview = null
+        )
+    }
+
+    fun stageImportFromUri(sourceUri: Uri) {
+        if (isCleared.get() || isExportBusy()) return
+        if (stagingJob?.isActive == true || importJob?.isActive == true || importAdmissionActive.get()) return
+        val currentState = _importUiState.value
+        if (currentState is StudyImportUiState.StagingAndValidating ||
+            currentState is StudyImportUiState.Importing
+        ) {
+            return
+        }
+
+        launchStagedFileCleanup(extractSessionPreview(currentState))
+
+        val currentRepoPhase = repository.importPhase.value
+        if (currentRepoPhase != ImportPhase.IDLE) {
+            _importUiState.value = StudyImportUiState.Error(
+                errorState = ImportErrorFormatter.fromReason(
+                    reason = StudyImportFailureReason.IMPORT_IN_PROGRESS,
+                    technicalMessage = "Another backup import is already ${currentRepoPhase.name.lowercase()}.",
+                    isRetryable = false,
+                    stagedFilePreserved = false
+                ),
+                preservedPreview = null
+            )
+            return
+        }
+
+        val capturedBaseline = currentReadySnapshot()?.generation
+        _taskDialogState.value = null
+        _importUiState.value = StudyImportUiState.StagingAndValidating(baselineGeneration = capturedBaseline)
+
+        val cancelFlag = AtomicBoolean(false)
+        stagingCancelFlag = cancelFlag
+        val trackedStagedFile = AtomicReference<File?>(null)
+
+        val launchedJob = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val thisJob = currentCoroutineContext()[Job]
+            val app = getApplication<Application>()
+            try {
+                val prepareResult = repository.stageImportFromUri(
+                    contentResolver = app.contentResolver,
+                    sourceUri = sourceUri,
+                    cacheDir = app.cacheDir,
+                    isCancelled = { cancelFlag.get() || isCleared.get() },
+                    onStagedFileCreated = { file -> trackedStagedFile.set(file) }
+                )
+
+                when (prepareResult) {
+                    is StudyImportPrepareResult.PreviewReady -> {
+                        val sessionPreview = prepareResult.sessionPreview
+                        if (cancelFlag.get() || isCleared.get()) {
+                            val orphan = trackedStagedFile.getAndSet(null) ?: sessionPreview.preview.stagedFile
+                            withContext(NonCancellable + repository.ioDispatcher) {
+                                repository.cleanupStagedImportFile(orphan, app.cacheDir)
+                            }
+                            if (!isCleared.get()) {
+                                _importUiState.value = StudyImportUiState.Error(
+                                    errorState = ImportErrorFormatter.fromReason(
+                                        reason = StudyImportFailureReason.CANCELLED,
+                                        sourceFileName = sessionPreview.preview.sourceFileName,
+                                        isRetryable = false,
+                                        stagedFilePreserved = false
+                                    ),
+                                    preservedPreview = null
+                                )
+                            }
+                        } else if (capturedBaseline != null &&
+                            capturedBaseline != sessionPreview.baselineGeneration
+                        ) {
+                            val orphan = trackedStagedFile.getAndSet(null) ?: sessionPreview.preview.stagedFile
+                            withContext(NonCancellable + repository.ioDispatcher) {
+                                repository.cleanupStagedImportFile(orphan, app.cacheDir)
+                            }
+                            _importUiState.value = StudyImportUiState.Error(
+                                errorState = ImportErrorFormatter.fromReason(
+                                    reason = StudyImportFailureReason.STALE_GENERATION,
+                                    technicalMessage = "Study data generation changed while staging preview (expected $capturedBaseline, actual ${sessionPreview.baselineGeneration}).",
+                                    sourceFileName = sessionPreview.preview.sourceFileName,
+                                    isRetryable = false,
+                                    stagedFilePreserved = false
+                                ),
+                                preservedPreview = null
+                            )
+                        } else {
+                            // Ownership transfers from active staging job to StudyImportUiState.PreviewReady
+                            trackedStagedFile.set(null)
+                            _importUiState.value = StudyImportUiState.PreviewReady(
+                                sessionPreview = sessionPreview,
+                                baselineGeneration = sessionPreview.baselineGeneration
+                            )
+                        }
+                    }
+
+                    is StudyImportPrepareResult.Failure -> {
+                        trackedStagedFile.set(null)
+                        _importUiState.value = StudyImportUiState.Error(
+                            errorState = ImportErrorFormatter.fromPrepareFailure(prepareResult),
+                            preservedPreview = null
+                        )
+                    }
+
+                    StudyImportPrepareResult.Cancelled -> {
+                        trackedStagedFile.set(null)
+                        _importUiState.value = StudyImportUiState.Error(
+                            errorState = ImportErrorFormatter.fromReason(
+                                reason = StudyImportFailureReason.CANCELLED,
+                                isRetryable = false,
+                                stagedFilePreserved = false
+                            ),
+                            preservedPreview = null
+                        )
+                    }
+                }
+            } catch (ce: CancellationException) {
+                withContext(NonCancellable) {
+                    val orphan = trackedStagedFile.getAndSet(null)
+                    if (orphan != null) {
+                        withContext(repository.ioDispatcher) {
+                            repository.cleanupStagedImportFile(orphan, app.cacheDir)
+                        }
+                    }
+                    if (!isCleared.get()) {
+                        _importUiState.value = StudyImportUiState.Error(
+                            errorState = ImportErrorFormatter.fromReason(
+                                reason = StudyImportFailureReason.CANCELLED,
+                                isRetryable = false,
+                                stagedFilePreserved = false
+                            ),
+                            preservedPreview = null
+                        )
+                    }
+                }
+                throw ce
+            } catch (e: Exception) {
+                val orphan = trackedStagedFile.getAndSet(null)
+                if (orphan != null) {
+                    withContext(NonCancellable + repository.ioDispatcher) {
+                        repository.cleanupStagedImportFile(orphan, app.cacheDir)
+                    }
+                }
+                if (!isCleared.get()) {
+                    _importUiState.value = StudyImportUiState.Error(
+                        errorState = ImportErrorFormatter.fromReason(
+                            reason = StudyImportFailureReason.SAF_READ_OR_PERMISSION_ERROR,
+                            technicalMessage = e.message ?: e::class.java.simpleName,
+                            isRetryable = false,
+                            stagedFilePreserved = false
+                        ),
+                        preservedPreview = null
+                    )
+                }
+            } finally {
+                if (stagingCancelFlag === cancelFlag) {
+                    stagingCancelFlag = null
+                }
+                if (stagingJob === thisJob) {
+                    stagingJob = null
+                }
+            }
+        }
+        if (launchedJob.isActive) {
+            stagingJob = launchedJob
+        }
+    }
+
+    fun confirmStagedImport(expectedGeneration: Long? = null) {
+        var previewToExecute: StudyImportSessionPreview? = null
+        var admission: AdmittedImportExecution? = null
+        synchronized(pomodoroImportLock) {
+            if (isCleared.get() || isExportBusy()) return
+            if (stagingJob?.isActive == true || importJob?.isActive == true || importAdmissionActive.get()) return
+            val previewState = _importUiState.value as? StudyImportUiState.PreviewReady ?: return
+            previewToExecute = previewState.sessionPreview
+            admission = prepareImportExecutionLocked(
+                sessionPreview = previewState.sessionPreview,
+                expectedGeneration = expectedGeneration
+            )
+        }
+        val admitted = admission ?: return
+        launchAdmittedImportExecution(previewToExecute!!, admitted)
+    }
+
+    fun retryStagedImport(expectedGeneration: Long? = null) {
+        var previewToExecute: StudyImportSessionPreview? = null
+        var admission: AdmittedImportExecution? = null
+        synchronized(pomodoroImportLock) {
+            if (isCleared.get() || isExportBusy()) return
+            if (stagingJob?.isActive == true || importJob?.isActive == true || importAdmissionActive.get()) return
+            val errorState = _importUiState.value as? StudyImportUiState.Error ?: return
+            val preservedPreview = errorState.preservedPreview ?: return
+            if (!errorState.errorState.isRetryable || !errorState.errorState.stagedFilePreserved) {
+                launchStagedFileCleanup(preservedPreview)
+                _importUiState.value = errorState.copy(preservedPreview = null)
+                return
+            }
+            previewToExecute = preservedPreview
+            admission = prepareImportExecutionLocked(
+                sessionPreview = preservedPreview,
+                expectedGeneration = expectedGeneration
+            )
+        }
+        val admitted = admission ?: return
+        launchAdmittedImportExecution(previewToExecute!!, admitted)
+    }
+
+    private data class AdmittedImportExecution(
+        val cancelFlag: AtomicBoolean,
+        val pomodoroVisibleAtAdmission: Boolean
+    )
+
+    private fun prepareImportExecutionLocked(
+        sessionPreview: StudyImportSessionPreview,
+        expectedGeneration: Long?
+    ): AdmittedImportExecution? {
+        val displayedGen = uiSnapshotState.value.displayedGeneration
+        val staleExpected = expectedGeneration != null &&
+            expectedGeneration != sessionPreview.baselineGeneration
+        val staleDisplayed = displayedGen != null &&
+            displayedGen != sessionPreview.baselineGeneration
+
+        if (staleExpected || staleDisplayed) {
+            launchStagedFileCleanup(sessionPreview)
+            val expectedGen = expectedGeneration ?: sessionPreview.baselineGeneration
+            val actualGen = displayedGen ?: sessionPreview.baselineGeneration
+            _importUiState.value = StudyImportUiState.Error(
+                errorState = ImportErrorFormatter.fromReason(
+                    reason = StudyImportFailureReason.STALE_GENERATION,
+                    technicalMessage = "Database generation changed since preview was created (expected $expectedGen, actual $actualGen).",
+                    sourceFileName = sessionPreview.preview.sourceFileName,
+                    isRetryable = false,
+                    stagedFilePreserved = false
+                ),
+                preservedPreview = null
+            )
+            return null
+        }
+
+        val cancelFlag = AtomicBoolean(false)
+        importCancelFlag = cancelFlag
+        importAdmissionActive.set(true)
+        val pomodoroVisible = isPomodoroCurrentlyVisible()
+        _importUiState.value = StudyImportUiState.Importing(
+            sessionPreview = sessionPreview,
+            baselineGeneration = sessionPreview.baselineGeneration
+        )
+        return AdmittedImportExecution(
+            cancelFlag = cancelFlag,
+            pomodoroVisibleAtAdmission = pomodoroVisible
+        )
+    }
+
+    private suspend fun applyCommittedImportSuccess(
+        executeResult: StudyImportExecuteResult.Success
+    ) {
+        val refreshed = try {
+            withContext(NonCancellable) {
+                repository.readVersionedSnapshot()
+            }
+        } catch (ce: CancellationException) {
+            if (!isCleared.get()) {
+                clearTransientUiStateAfterImport()
+                _importUiState.value = StudyImportUiState.Succeeded(
+                    resultingGeneration = executeResult.resultingGeneration,
+                    importedCounts = executeResult.importedCounts,
+                    sourceFileName = executeResult.sourceFileName,
+                    exportedAt = executeResult.exportedAt
+                )
+            }
+            throw ce
+        } catch (_: Exception) {
+            null
+        }
+        if (refreshed is SnapshotReadResult.Available &&
+            refreshed.value.generation >= executeResult.resultingGeneration
+        ) {
+            val previous = _lastValidSnapshot.value
+            if (previous == null || refreshed.value.generation >= previous.generation) {
+                _lastValidSnapshot.value = refreshed.value
+            }
+        }
+        if (!isCleared.get()) {
+            clearTransientUiStateAfterImport()
+            _importUiState.value = StudyImportUiState.Succeeded(
+                resultingGeneration = executeResult.resultingGeneration,
+                importedCounts = executeResult.importedCounts,
+                sourceFileName = executeResult.sourceFileName,
+                exportedAt = executeResult.exportedAt
+            )
+        }
+    }
+
+    private fun launchAdmittedImportExecution(
+        sessionPreview: StudyImportSessionPreview,
+        admission: AdmittedImportExecution
+    ) {
+        val cancelFlag = admission.cancelFlag
+        val committedSuccessRef = AtomicReference<StudyImportExecuteResult.Success?>(null)
+
+        val launchedJob = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val thisJob = currentCoroutineContext()[Job]
+            val app = getApplication<Application>()
+            try {
+                val executeResult = repository.executeStagedImport(
+                    sessionPreview = sessionPreview,
+                    cacheDir = app.cacheDir,
+                    isPomodoroSessionActive = admission.pomodoroVisibleAtAdmission,
+                    isCancelled = { cancelFlag.get() || isCleared.get() },
+                    isPomodoroSessionActiveProvider = { isPomodoroCurrentlyVisible() },
+                    onCommitSucceeded = { committed -> committedSuccessRef.set(committed) }
+                )
+
+                when (executeResult) {
+                    is StudyImportExecuteResult.Success -> {
+                        applyCommittedImportSuccess(executeResult)
+                    }
+
+                    is StudyImportExecuteResult.Failure -> {
+                        val shouldPreserve = executeResult.isRetryable &&
+                            executeResult.stagedFilePreserved &&
+                            !cancelFlag.get() &&
+                            !isCleared.get()
+                        if (!shouldPreserve) {
+                            withContext(NonCancellable + repository.ioDispatcher) {
+                                repository.cleanupStagedImportPreview(sessionPreview, app.cacheDir)
+                            }
+                        }
+                        if (!isCleared.get()) {
+                            _importUiState.value = StudyImportUiState.Error(
+                                errorState = ImportErrorFormatter.fromExecuteFailure(
+                                    failure = executeResult,
+                                    sourceFileName = sessionPreview.preview.sourceFileName
+                                ),
+                                preservedPreview = if (shouldPreserve) sessionPreview else null
+                            )
+                        }
+                    }
+
+                    StudyImportExecuteResult.Cancelled -> {
+                        withContext(NonCancellable + repository.ioDispatcher) {
+                            repository.cleanupStagedImportPreview(sessionPreview, app.cacheDir)
+                        }
+                        val committedSuccess = committedSuccessRef.get()
+                        if (committedSuccess != null) {
+                            applyCommittedImportSuccess(committedSuccess)
+                        } else if (!isCleared.get()) {
+                            _importUiState.value = StudyImportUiState.Error(
+                                errorState = ImportErrorFormatter.fromReason(
+                                    reason = StudyImportFailureReason.CANCELLED,
+                                    sourceFileName = sessionPreview.preview.sourceFileName,
+                                    isRetryable = false,
+                                    stagedFilePreserved = false
+                                ),
+                                preservedPreview = null
+                            )
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                withContext(NonCancellable) {
+                    withContext(repository.ioDispatcher) {
+                        repository.cleanupStagedImportPreview(sessionPreview, app.cacheDir)
+                    }
+                    val committedSuccess = committedSuccessRef.get()
+                    if (committedSuccess != null) {
+                        val refreshed = try {
+                            repository.readVersionedSnapshot()
+                        } catch (snapCe: CancellationException) {
+                            if (!isCleared.get()) {
+                                clearTransientUiStateAfterImport()
+                                _importUiState.value = StudyImportUiState.Succeeded(
+                                    resultingGeneration = committedSuccess.resultingGeneration,
+                                    importedCounts = committedSuccess.importedCounts,
+                                    sourceFileName = committedSuccess.sourceFileName,
+                                    exportedAt = committedSuccess.exportedAt
+                                )
+                            }
+                            throw snapCe
+                        } catch (_: Exception) {
+                            null
+                        }
+                        if (refreshed is SnapshotReadResult.Available &&
+                            refreshed.value.generation >= committedSuccess.resultingGeneration
+                        ) {
+                            val previous = _lastValidSnapshot.value
+                            if (previous == null || refreshed.value.generation >= previous.generation) {
+                                _lastValidSnapshot.value = refreshed.value
+                            }
+                        }
+                        if (!isCleared.get()) {
+                            clearTransientUiStateAfterImport()
+                            _importUiState.value = StudyImportUiState.Succeeded(
+                                resultingGeneration = committedSuccess.resultingGeneration,
+                                importedCounts = committedSuccess.importedCounts,
+                                sourceFileName = committedSuccess.sourceFileName,
+                                exportedAt = committedSuccess.exportedAt
+                            )
+                        }
+                    } else if (!isCleared.get()) {
+                        _importUiState.value = StudyImportUiState.Error(
+                            errorState = ImportErrorFormatter.fromReason(
+                                reason = StudyImportFailureReason.CANCELLED,
+                                sourceFileName = sessionPreview.preview.sourceFileName,
+                                isRetryable = false,
+                                stagedFilePreserved = false
+                            ),
+                            preservedPreview = null
+                        )
+                    }
+                }
+                throw ce
+            } catch (e: Exception) {
+                withContext(NonCancellable + repository.ioDispatcher) {
+                    repository.cleanupStagedImportPreview(sessionPreview, app.cacheDir)
+                }
+                val committedSuccess = committedSuccessRef.get()
+                if (committedSuccess != null) {
+                    applyCommittedImportSuccess(committedSuccess)
+                } else if (!isCleared.get()) {
+                    _importUiState.value = StudyImportUiState.Error(
+                        errorState = ImportErrorFormatter.fromReason(
+                            reason = StudyImportFailureReason.DATABASE_CONSTRAINT_OR_WRITE_ERROR,
+                            technicalMessage = e.message ?: e::class.java.simpleName,
+                            sourceFileName = sessionPreview.preview.sourceFileName,
+                            isRetryable = false,
+                            stagedFilePreserved = false
+                        ),
+                        preservedPreview = null
+                    )
+                }
+            } finally {
+                synchronized(pomodoroImportLock) {
+                    if (importCancelFlag === cancelFlag) {
+                        importCancelFlag = null
+                        importAdmissionActive.set(false)
+                    }
+                    if (importJob === thisJob) {
+                        importJob = null
+                    }
+                }
+            }
+        }
+        synchronized(pomodoroImportLock) {
+            if (launchedJob.isActive && importCancelFlag === cancelFlag) {
+                importJob = launchedJob
+            }
+        }
+    }
+
+    fun cancelPreview() {
+        val current = _importUiState.value
+        if (current is StudyImportUiState.PreviewReady) {
+            launchStagedFileCleanup(current.sessionPreview)
+            _importUiState.value = StudyImportUiState.Idle
+        }
+    }
+
+    fun cancelActiveImport() {
+        when (_importUiState.value) {
+            is StudyImportUiState.SelectingFile -> onImportPickerCancelled()
+            is StudyImportUiState.PreviewReady -> cancelPreview()
+            is StudyImportUiState.StagingAndValidating -> {
+                stagingCancelFlag?.set(true)
+                stagingJob?.cancel()
+            }
+            is StudyImportUiState.Importing -> {
+                importCancelFlag?.set(true)
+                importJob?.cancel()
+            }
+            is StudyImportUiState.Succeeded,
+            is StudyImportUiState.Error,
+            StudyImportUiState.Idle -> {
+                stagingCancelFlag?.set(true)
+                importCancelFlag?.set(true)
+                stagingJob?.cancel()
+                importJob?.cancel()
+            }
+        }
+    }
+
+    fun dismissImportFeedback() {
+        when (val current = _importUiState.value) {
+            is StudyImportUiState.Error -> {
+                launchStagedFileCleanup(current.preservedPreview)
+                _importUiState.value = StudyImportUiState.Idle
+            }
+            is StudyImportUiState.Succeeded -> {
+                _importUiState.value = StudyImportUiState.Idle
+            }
+            is StudyImportUiState.PreviewReady -> cancelPreview()
+            StudyImportUiState.Idle,
+            StudyImportUiState.SelectingFile,
+            is StudyImportUiState.StagingAndValidating,
+            is StudyImportUiState.Importing -> Unit
+        }
+    }
+
     fun requestExportLaunch(): String? {
-        if (_isExportPickerPending.value || _isExportingData.value) return null
+        if (isExportBusy() || isImportOperationActive()) return null
         _isExportPickerPending.value = true
         _exportResult.value = null
         return suggestedExportFileName()
@@ -902,7 +1580,7 @@ class StudyViewModel internal constructor(
     }
 
     fun exportStudyDataToUri(destinationUri: Uri) {
-        if (_isExportingData.value) return
+        if (_isExportingData.value || isImportOperationActive()) return
         _isExportPickerPending.value = false
         _isExportingData.value = true
         _exportResult.value = null
@@ -921,7 +1599,35 @@ class StudyViewModel internal constructor(
         }
     }
 
+    override fun onCleared() {
+        isCleared.set(true)
+        stagingCancelFlag?.set(true)
+        importCancelFlag?.set(true)
+        val activeStaging = stagingJob
+        val activeImport = importJob
+        activeStaging?.cancel()
+        activeImport?.cancel()
+        val currentState = _importUiState.value
+        val detachedPreview = when (currentState) {
+            is StudyImportUiState.PreviewReady -> currentState.sessionPreview
+            is StudyImportUiState.Error -> currentState.preservedPreview
+            is StudyImportUiState.Importing -> if (activeImport == null) currentState.sessionPreview else null
+            StudyImportUiState.Idle,
+            StudyImportUiState.SelectingFile,
+            is StudyImportUiState.StagingAndValidating,
+            is StudyImportUiState.Succeeded -> null
+        }
+        launchStagedFileCleanup(detachedPreview)
+        super.onCleared()
+    }
+
     companion object {
+        val SUPPORTED_IMPORT_MIME_TYPES: Array<String> = arrayOf(
+            "application/json",
+            "text/json",
+            "application/octet-stream",
+            "text/plain"
+        )
         fun applyOnboarding(
             current: UserProfileEntity?,
             displayName: String,

@@ -403,9 +403,6 @@ class StudyDataExporter internal constructor(
                 currentCoroutineContext().ensureActive()
                 writeValidatedFileToUri(contentResolver, destinationUri, stagingFile)
             } catch (ce: CancellationException) {
-                withContext(NonCancellable) {
-                    cleanupIncompleteDestination(contentResolver, destinationUri, target, createdLocalFile)
-                }
                 throw ce
             } catch (t: Throwable) {
                 val (cleanupStatus, cleanupNote) = cleanupIncompleteDestination(

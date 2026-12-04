@@ -15,4 +15,168 @@
     <string name="settings_theme_desc_light">Bright daylight palette is active</string>
     <string name="settings_theme_desc_dark">Deep obsidian slate palette is active</string>
     <string name="settings_theme_desc_system">Follows your device display setting</string>
+
+    <!-- Import Error Component Labels & Actions -->
+    <string name="import_error_category_file_access">File Access</string>
+    <string name="import_error_category_validation">Validation Error</string>
+    <string name="import_error_category_compatibility">Format &amp; Version</string>
+    <string name="import_error_category_integrity">Security &amp; Integrity</string>
+    <string name="import_error_category_session_state">Session Guard</string>
+    <string name="import_error_category_storage_db">Storage &amp; Database</string>
+    <string name="import_error_category_cancelled">Import Cancelled</string>
+
+    <string name="import_error_code_label">Code: %1$s</string>
+    <string name="import_error_file_label">File: %1$s</string>
+    <string name="import_error_suggested_action_label">What to try next</string>
+    <string name="import_error_preview_preserved_note">Your validated backup preview is preserved—you can retry without picking the file again.</string>
+    <string name="import_error_data_untouched_note">Your existing local study data remains untouched.</string>
+    <string name="import_error_technical_details_show">Show technical details</string>
+    <string name="import_error_technical_details_hide">Hide technical details</string>
+    <string name="import_error_action_retry">Retry Import</string>
+    <string name="import_error_action_choose_file">Choose Another File</string>
+    <string name="import_error_action_dismiss">Dismiss</string>
+    <string name="import_error_dismiss_cd">Dismiss import error</string>
+
+    <!-- Import Failure Status Code Descriptions -->
+    <string name="import_error_saf_read_or_permission_title">Unable to Read Backup File</string>
+    <string name="import_error_saf_read_or_permission_desc">SmartStudy AI could not open or read the selected document because read permission was denied or the file is no longer accessible.</string>
+    <string name="import_error_saf_read_or_permission_guidance">Verify the file still exists on your device and select it again using the system file picker.</string>
+
+    <string name="import_error_virtual_or_unreadable_title">Cloud or Virtual File Unsupported</string>
+    <string name="import_error_virtual_or_unreadable_desc">The selected item is a virtual or online-only document that cannot be opened as a readable local backup stream.</string>
+    <string name="import_error_virtual_or_unreadable_guidance">Download a local copy of the JSON backup to your device storage first, then select the saved file.</string>
+
+    <string name="import_error_empty_file_title">Backup File Is Empty</string>
+    <string name="import_error_empty_file_desc">The selected file is 0 bytes and does not contain any SmartStudy AI backup records.</string>
+    <string name="import_error_empty_file_guidance">Choose a valid, non-empty JSON backup file created by SmartStudy AI.</string>
+
+    <string name="import_error_file_too_large_title">Backup File Exceeds 25 MiB Limit</string>
+    <string name="import_error_file_too_large_desc">The selected file is larger than the 25 MiB maximum size permitted for SmartStudy AI backup imports.</string>
+    <string name="import_error_file_too_large_guidance">Confirm you selected an authentic SmartStudy AI JSON backup rather than an unrelated large file.</string>
+
+    <string name="import_error_malformed_json_title">Corrupted or Malformed JSON</string>
+    <string name="import_error_malformed_json_desc">The backup file contains invalid JSON syntax and could not be parsed safely.</string>
+    <string name="import_error_malformed_json_guidance">Check that the file was not truncated or manually edited, or select an earlier backup file.</string>
+
+    <string name="import_error_trailing_json_content_title">Unexpected Extra Data in File</string>
+    <string name="import_error_trailing_json_content_desc">Extra characters or tokens were detected after the end of the root JSON backup object.</string>
+    <string name="import_error_trailing_json_content_guidance">Use an unmodified SmartStudy AI export file; backups with trailing data are rejected for safety.</string>
+
+    <string name="import_error_duplicate_json_key_title">Duplicate Field Detected in Backup</string>
+    <string name="import_error_duplicate_json_key_desc">A JSON object in the backup defines the same property more than once, making the stored values ambiguous.</string>
+    <string name="import_error_duplicate_json_key_guidance">Select an original, unedited SmartStudy AI backup file with unique keys.</string>
+
+    <string name="import_error_unknown_field_title">Unrecognized Field in Backup</string>
+    <string name="import_error_unknown_field_desc">The backup contains an unexpected field that is not part of the strict SmartStudy AI backup schema.</string>
+    <string name="import_error_unknown_field_guidance">Verify the file was exported by SmartStudy AI and was not altered or created by another tool.</string>
+
+    <string name="import_error_missing_required_field_title">Incomplete Backup Structure</string>
+    <string name="import_error_missing_required_field_desc">Required metadata or one or more core data sections (profile, subjects, chapters, tasks, backlogs, logs, or chats) are missing.</string>
+    <string name="import_error_missing_required_field_guidance">Export a fresh complete backup from your source device or choose another intact backup file.</string>
+
+    <string name="import_error_invalid_format_title">Invalid SmartStudy AI Backup Format</string>
+    <string name="import_error_invalid_format_desc">This file does not match the SmartStudy AI JSON backup format identifier or top-level structure.</string>
+    <string name="import_error_invalid_format_guidance">Make sure you selected a JSON backup file exported from SmartStudy AI.</string>
+
+    <string name="import_error_unsupported_format_version_title">Unsupported Backup Format Version</string>
+    <string name="import_error_unsupported_format_version_desc">This backup uses a newer or unsupported backup format version that this release cannot decode.</string>
+    <string name="import_error_unsupported_format_version_guidance">Update SmartStudy AI to the latest version and try importing this backup again.</string>
+
+    <string name="import_error_unsupported_room_schema_title">Incompatible Database Schema Version</string>
+    <string name="import_error_unsupported_room_schema_desc">The Room database schema version recorded in this backup is not supported by this version of the app.</string>
+    <string name="import_error_unsupported_room_schema_guidance">Update SmartStudy AI on this device to a compatible version before restoring this backup.</string>
+
+    <string name="import_error_too_many_records_title">Backup Exceeds 20,000 Record Limit</string>
+    <string name="import_error_too_many_records_desc">The backup declares or contains more than the maximum allowed 20,000 total study records.</string>
+    <string name="import_error_too_many_records_guidance">Choose a valid SmartStudy AI backup within the supported capacity limit.</string>
+
+    <string name="import_error_record_count_mismatch_title">Record Count Mismatch</string>
+    <string name="import_error_record_count_mismatch_desc">The summary counts listed in the backup metadata do not match the actual records parsed from the file.</string>
+    <string name="import_error_record_count_mismatch_guidance">The file may be incomplete or altered. Re-export the backup or choose a different file.</string>
+
+    <string name="import_error_invalid_or_duplicate_id_title">Invalid or Conflicting Record IDs</string>
+    <string name="import_error_invalid_or_duplicate_id_desc">Multiple records share the same primary identifier, or a required record ID is invalid or non-positive.</string>
+    <string name="import_error_invalid_or_duplicate_id_guidance">Restore from an unmodified SmartStudy AI backup containing valid unique identifiers.</string>
+
+    <string name="import_error_invalid_foreign_key_title">Broken Record Reference</string>
+    <string name="import_error_invalid_foreign_key_desc">A chapter, task, backlog, or study log points to a subject, chapter, or task ID that does not exist in the backup.</string>
+    <string name="import_error_invalid_foreign_key_guidance">Select an intact backup file with consistent subjects, chapters, tasks, and logs.</string>
+
+    <string name="import_error_invalid_enum_or_field_title">Invalid Value in Study Record</string>
+    <string name="import_error_invalid_enum_or_field_desc">One or more fields contain an out-of-range metric, invalid date or time format, blank required title, or unrecognized status value.</string>
+    <string name="import_error_invalid_enum_or_field_guidance">Choose an unedited SmartStudy AI backup file; invalid records were blocked to protect your data.</string>
+
+    <string name="import_error_sha256_mismatch_title">Backup Integrity Verification Failed</string>
+    <string name="import_error_sha256_mismatch_desc">The staged backup file failed its SHA-256 integrity check or could not be verified safely inside app cache.</string>
+    <string name="import_error_sha256_mismatch_guidance">For data safety, the import was aborted. Re-select the backup file from storage to verify it again.</string>
+
+    <string name="import_error_cancelled_title">Backup Import Cancelled</string>
+    <string name="import_error_cancelled_desc">The import was cancelled before any changes were applied to your study database.</string>
+    <string name="import_error_cancelled_guidance">You can start an import again at any time; your current study progress is safe.</string>
+
+    <string name="import_error_import_in_progress_title">Another Import Is Already Active</string>
+    <string name="import_error_import_in_progress_desc">A backup import is already running or finalizing, so a second import cannot run at the same time.</string>
+    <string name="import_error_import_in_progress_guidance">Wait a few seconds for the active operation to complete, then tap Retry Import.</string>
+
+    <string name="import_error_stale_generation_title">Study Data Changed Since Preview</string>
+    <string name="import_error_stale_generation_desc">Your local study records were updated after this backup preview was prepared, so the preview is now out of date.</string>
+    <string name="import_error_stale_generation_guidance">Re-select the backup file to create a fresh preview before confirming replacement.</string>
+
+    <string name="import_error_active_pomodoro_title">Pomodoro Focus Timer Is Active</string>
+    <string name="import_error_active_pomodoro_desc">Backup replacement cannot run while a Pomodoro study session is active or paused.</string>
+    <string name="import_error_active_pomodoro_guidance">Finish or dismiss your current Pomodoro session, then tap Retry Import.</string>
+
+    <string name="import_error_database_busy_or_storage_full_title">Device Storage Full or Database Busy</string>
+    <string name="import_error_database_busy_or_storage_full_desc">The import could not be saved because device storage is full or the local SQLite database is temporarily busy.</string>
+    <string name="import_error_database_busy_or_storage_full_guidance">Free up storage space on your device or wait a moment, then tap Retry Import. All changes were rolled back.</string>
+
+    <string name="import_error_database_constraint_or_write_title">Database Write Failed</string>
+    <string name="import_error_database_constraint_or_write_desc">A database constraint or storage write failure prevented the backup from being committed.</string>
+    <string name="import_error_database_constraint_or_write_guidance">The transaction was rolled back cleanly. Verify the backup file or choose another valid export.</string>
+
+    <!-- Phase 2C: Settings Backup Import Card -->
+    <string name="settings_import_section_title">Restore Data from Backup (JSON)</string>
+    <string name="settings_import_section_badge">Format v1 • Transactional replace</string>
+    <string name="settings_import_section_subtitle">Select a SmartStudy AI JSON backup file to validate, preview record counts, and replace your local study database atomically.</string>
+    <string name="settings_import_button_label">Select Backup File (JSON)</string>
+    <string name="settings_import_selecting_file">Selecting Backup File…</string>
+    <string name="settings_import_staging_progress">Staging &amp; Validating Backup…</string>
+    <string name="settings_import_executing_progress">Replacing Study Database…</string>
+    <string name="settings_import_cancel_button">Cancel</string>
+    <string name="settings_import_preview_open_note">Backup validated. Review and confirm in the preview dialog.</string>
+    <string name="settings_import_pomodoro_warning_note">Pomodoro session in progress. Finish or dismiss your focus timer before running an import.</string>
+    <string name="settings_import_success_title">Backup Restored (%1$d records)</string>
+    <string name="settings_import_success_file">File: %1$s</string>
+    <string name="settings_import_success_meta">Snapshot generation #%1$d • Exported %2$s</string>
+    <string name="settings_import_success_counts">Profiles: %1$d, Subjects: %2$d, Chapters: %3$d, Tasks: %4$d, Backlogs: %5$d, Logs: %6$d, Chats: %7$d</string>
+    <string name="settings_import_dismiss">Dismiss</string>
+
+    <!-- Phase 2C: Import Preview Confirmation Dialog -->
+    <string name="import_preview_title">Confirm Backup Restore</string>
+    <string name="import_preview_close_cd">Cancel and close backup preview</string>
+    <string name="import_preview_destructive_warning_title">Destructive Replacement Warning</string>
+    <string name="import_preview_destructive_warning_body">Importing this backup will permanently delete and replace your current profile, subjects, chapters, tasks, backlogs, study logs, and AI mentor messages in a single atomic transaction.</string>
+    <string name="import_preview_file_details_heading">Backup File Details</string>
+    <string name="import_preview_unknown_filename">Selected JSON backup</string>
+    <string name="import_preview_filename_label">Source file</string>
+    <string name="import_preview_exported_at_label">Exported on</string>
+    <string name="import_preview_size_label">Backup size</string>
+    <string name="import_preview_format_label">Format v%1$d • Schema v%2$d</string>
+    <string name="import_preview_profile_heading">Profile in Backup</string>
+    <string name="import_preview_profile_name_fallback">Aspirant</string>
+    <string name="import_preview_profile_meta">Class %1$s • %2$s • Target %3$d</string>
+    <string name="import_preview_profile_onboarding_done">Onboarding completed</string>
+    <string name="import_preview_profile_onboarding_pending">Onboarding setup pending</string>
+    <string name="import_preview_records_heading">Records to Restore</string>
+    <string name="import_preview_total_records_badge">%1$d total</string>
+    <string name="import_preview_count_profiles">Profiles</string>
+    <string name="import_preview_count_subjects">Subjects</string>
+    <string name="import_preview_count_chapters">Chapters</string>
+    <string name="import_preview_count_tasks">Tasks</string>
+    <string name="import_preview_count_backlogs">Backlogs</string>
+    <string name="import_preview_count_logs">Study Logs</string>
+    <string name="import_preview_count_chats">AI Chats</string>
+    <string name="import_preview_pomodoro_active_banner">A Pomodoro focus session is currently active or paused. Finish or dismiss the timer before confirming replacement.</string>
+    <string name="import_preview_cancel_button">Cancel</string>
+    <string name="import_preview_confirm_button">Replace &amp; Import</string>
 </resources>
