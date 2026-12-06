@@ -5,6 +5,8 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.viewModelScope
+import com.example.data.ai.AiMentorUnavailableException
+import com.example.data.ai.GeminiClient
 import com.example.data.db.AppDatabase
 import com.example.data.db.ImportPhase
 import com.example.data.db.MutationResult
@@ -257,6 +259,9 @@ class StudyViewModel internal constructor(
 
     private val _isAiLoading = MutableStateFlow(false)
     val isAiLoading: StateFlow<Boolean> = _isAiLoading.asStateFlow()
+
+    private val _aiMentorError = MutableStateFlow<String?>(null)
+    val aiMentorError: StateFlow<String?> = _aiMentorError.asStateFlow()
 
     private val _generatedRecoveryPlan = MutableStateFlow<BacklogRecoveryPlanResult?>(null)
     val generatedRecoveryPlan: StateFlow<BacklogRecoveryPlanResult?> = _generatedRecoveryPlan.asStateFlow()
@@ -781,15 +786,26 @@ class StudyViewModel internal constructor(
         }
     }
 
+    fun dismissAiMentorError() {
+        _aiMentorError.value = null
+    }
+
     fun sendChatMessage(text: String, expectedGeneration: Long) {
         val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
         val capturedGeneration = readySnapshot.generation
         viewModelScope.launch {
             _isAiLoading.value = true
+            _aiMentorError.value = null
             try {
                 recordMutationOutcome(
                     repository.sendChatMessage(text, expectedGeneration = capturedGeneration)
                 )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: AiMentorUnavailableException) {
+                _aiMentorError.value = GeminiClient.UNAVAILABLE_MESSAGE
+            } catch (_: Exception) {
+                _aiMentorError.value = GeminiClient.UNAVAILABLE_MESSAGE
             } finally {
                 _isAiLoading.value = false
             }
@@ -800,9 +816,11 @@ class StudyViewModel internal constructor(
         val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
         val capturedGeneration = readySnapshot.generation
         viewModelScope.launch {
-            recordMutationOutcome(
-                repository.clearChat(expectedGeneration = capturedGeneration)
-            )
+            val outcome = repository.clearChat(expectedGeneration = capturedGeneration)
+            if (outcome is MutationResult.Success) {
+                _aiMentorError.value = null
+            }
+            recordMutationOutcome(outcome)
         }
     }
 

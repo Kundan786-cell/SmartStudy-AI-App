@@ -66,7 +66,7 @@ fun SettingsScreen(
     var schoolOrCoaching by remember(profile) { mutableStateOf(profile?.schoolOrCoaching ?: "Self-Study") }
     var isSavedSnackbarVisible by remember { mutableStateOf(false) }
 
-    val isGeminiConfigured = remember { GeminiClient.isApiKeyConfigured() }
+    val isAiAvailable = remember { GeminiClient.isAvailable() }
 
     LazyColumn(
         modifier = Modifier
@@ -313,10 +313,12 @@ fun SettingsScreen(
             }
         }
 
-        // AI Logic & Gemini Integration Status
+        // AI Mentor Availability Status
         item {
             Card(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_ai_status_card"),
                 shape = RoundedCornerShape(18.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
             ) {
@@ -330,32 +332,41 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
                             Box(
                                 modifier = Modifier
                                     .size(36.dp)
                                     .clip(CircleShape)
-                                    .background(IndigoPrimary.copy(alpha = 0.2f)),
+                                    .background(
+                                        (if (isAiAvailable) IndigoPrimary else StatusWarning).copy(alpha = 0.2f)
+                                    ),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.AutoAwesome,
-                                    contentDescription = null,
-                                    tint = IndigoPrimary,
+                                    imageVector = if (isAiAvailable) Icons.Default.AutoAwesome else Icons.Default.CloudOff,
+                                    contentDescription = stringResource(R.string.settings_ai_section_title),
+                                    tint = if (isAiAvailable) IndigoPrimary else StatusWarning,
                                     modifier = Modifier.size(20.dp)
                                 )
                             }
                             Spacer(modifier = Modifier.width(10.dp))
                             Column {
                                 Text(
-                                    text = "Google Gemini 1.5 Flash",
+                                    text = stringResource(R.string.settings_ai_section_title),
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.Bold
                                 )
                                 Text(
-                                    text = if (isGeminiConfigured) "Active & Connected via AI Studio" else "Academic mentor mode active",
+                                    text = stringResource(
+                                        if (isAiAvailable) R.string.settings_ai_status_connected_subtitle
+                                        else R.string.settings_ai_status_unavailable_subtitle
+                                    ),
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = if (isGeminiConfigured) StatusSuccess else MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = if (isAiAvailable) StatusSuccess else StatusWarning,
+                                    modifier = Modifier.testTag("settings_ai_status_subtitle")
                                 )
                             }
                         }
@@ -364,25 +375,29 @@ fun SettingsScreen(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(6.dp))
                                 .background(
-                                    if (isGeminiConfigured) StatusSuccess.copy(alpha = 0.15f)
-                                    else CyanSecondary.copy(alpha = 0.15f)
+                                    (if (isAiAvailable) StatusSuccess else StatusWarning).copy(alpha = 0.15f)
                                 )
                                 .padding(horizontal = 8.dp, vertical = 4.dp)
                         ) {
                             Text(
-                                text = if (isGeminiConfigured) "ONLINE" else "LOCAL READY",
+                                text = stringResource(
+                                    if (isAiAvailable) R.string.settings_ai_badge_connected
+                                    else R.string.settings_ai_badge_unavailable
+                                ),
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = if (isGeminiConfigured) StatusSuccess else CyanSecondary
+                                color = if (isAiAvailable) StatusSuccess else StatusWarning,
+                                modifier = Modifier.testTag("settings_ai_status_badge")
                             )
                         }
                     }
 
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(
-                        text = "Doubt clearing, high-yield formula breakdowns, and automated backlog redistribution use Gemini AI with intelligent fallbacks.",
+                        text = stringResource(R.string.settings_ai_status_description),
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.testTag("settings_ai_status_description")
                     )
                 }
             }

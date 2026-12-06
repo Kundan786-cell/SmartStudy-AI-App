@@ -8,6 +8,7 @@ import android.net.Uri
 import androidx.annotation.VisibleForTesting
 import androidx.room.InvalidationTracker
 import androidx.room.withTransaction
+import com.example.data.ai.AiMentorUnavailableException
 import com.example.data.ai.GeminiClient
 import com.example.data.db.AppDatabase
 import com.example.data.db.DatabaseCoordinatorRegistry
@@ -66,9 +67,7 @@ class StudyRepository internal constructor(
     internal constructor(
         database: AppDatabase,
         ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-        aiResponseProvider: suspend (String) -> Result<String> = { prompt ->
-            GeminiClient.generateAcademicResponse(prompt)
-        }
+        aiResponseProvider: suspend (String) -> Result<String> = DisabledAiResponseProvider
     ) : this(
         database = database,
         ioDispatcher = ioDispatcher,
@@ -79,6 +78,14 @@ class StudyRepository internal constructor(
     )
 
     constructor(database: AppDatabase) : this(database, Dispatchers.IO)
+
+    fun isAiMentorAvailable(): Boolean =
+        aiResponseProvider !== DisabledAiResponseProvider || GeminiClient.isAvailable()
+
+    private object DisabledAiResponseProvider : (suspend (String) -> Result<String>) {
+        override suspend fun invoke(prompt: String): Result<String> =
+            GeminiClient.generateAcademicResponse(prompt)
+    }
 
     internal fun getDatabase(): AppDatabase = database
 
@@ -496,100 +503,63 @@ class StudyRepository internal constructor(
         userText: String,
         expectedGeneration: Long
     ): MutationResult<String> = withContext(ioDispatcher) {
-        val userPhaseResult = coordinator.withMutation(database, expectedGeneration) {
-            database.withTransaction {
-                chatDao.insertMessage(
-                    ChatMessageEntity(
-                        role = "user",
-                        content = userText
-                    )
-                )
+        if (aiResponseProvider === DisabledAiResponseProvider && !GeminiClient.isAvailable()) {
+            val guardResult = coordinator.withMutation(database, expectedGeneration) { Unit }
+            if (guardResult is MutationResult.Rejected) {
+                return@withContext guardResult
             }
-        }
-        if (userPhaseResult is MutationResult.Rejected) {
-            return@withContext userPhaseResult
+            throw AiMentorUnavailableException()
         }
 
-        // Network I/O executes completely outside the coordinator mutex
         val prompt = userText.trim()
-        val aiResult = aiResponseProvider(prompt)
+        require(prompt.isNotEmpty()) { "Chat prompt must not be blank." }
 
-        val replyText = aiResult.getOrElse {
-            // Intelligent fallback academic response generator
-            generateLocalAcademicResponse(prompt)
+        val preflightResult = coordinator.withMutation(database, expectedGeneration) { Unit }
+        if (preflightResult is MutationResult.Rejected) {
+            return@withContext preflightResult
+        }
+
+        val userTimestamp = System.currentTimeMillis()
+
+        // AI I/O executes completely outside the coordinator mutex
+        val aiResult = try {
+            aiResponseProvider(prompt)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            throw AiMentorUnavailableException()
+        }
+        val replyText = aiResult.getOrElse { error ->
+            if (error is CancellationException) {
+                throw error
+            }
+            currentCoroutineContext().ensureActive()
+            throw AiMentorUnavailableException()
+        }
+        if (replyText.isBlank()) {
+            throw AiMentorUnavailableException()
         }
 
         coordinator.withMutation(database, expectedGeneration) {
+            val modelTimestamp = maxOf(System.currentTimeMillis(), userTimestamp + 1L)
             database.withTransaction {
-                chatDao.insertMessage(
-                    ChatMessageEntity(
-                        role = "model",
-                        content = replyText
+                chatDao.insertMessagesOrAbort(
+                    listOf(
+                        ChatMessageEntity(
+                            role = "user",
+                            content = userText,
+                            timestamp = userTimestamp
+                        ),
+                        ChatMessageEntity(
+                            role = "model",
+                            content = replyText,
+                            timestamp = modelTimestamp
+                        )
                     )
                 )
             }
             replyText
-        }
-    }
-
-    private fun generateLocalAcademicResponse(query: String): String {
-        val lower = query.lowercase()
-        return when {
-            lower.contains("rotational") || lower.contains("moment of inertia") -> {
-                "### ⚛️ Rotational Dynamics — Key Principles\n\n" +
-                "1. **Moment of Inertia (I):**\n" +
-                "   - Ring: I = M·R²\n" +
-                "   - Disc / Solid Cylinder: I = 0.5·M·R²\n" +
-                "   - Solid Sphere: I = (2/5)·M·R²\n" +
-                "   - Hollow Sphere: I = (2/3)·M·R²\n\n" +
-                "2. **Parallel Axis Theorem:** I = I_cm + M·d²\n" +
-                "3. **Rolling without Slipping:**\n" +
-                "   - Condition: v_cm = ω·R, a_cm = α·R\n" +
-                "   - Total Kinetic Energy: K_total = 0.5·M·v²·(1 + k²/R²)\n\n" +
-                "💡 **Exam Pro-Tip:** On an inclined plane with angle θ, acceleration a = (g·sinθ) / (1 + k²/R²). Sphere accelerates fastest, ring slowest!"
-            }
-            lower.contains("aldol") || lower.contains("cannizzaro") || lower.contains("organic") -> {
-                "### 🧪 Aldol vs Cannizzaro Reaction Comparison\n\n" +
-                "1. **Aldol Condensation:**\n" +
-                "   - **Requirement:** Carbonyl compound with **at least one α-hydrogen**.\n" +
-                "   - **Reagent:** Dilute NaOH or Ba(OH)₂.\n" +
-                "   - **Product:** β-hydroxy aldehyde/ketone, dehydrates on heating to α,β-unsaturated carbonyl.\n\n" +
-                "2. **Cannizzaro Reaction:**\n" +
-                "   - **Requirement:** Aldehyde with **NO α-hydrogen** (e.g. Formaldehyde, Benzaldehyde).\n" +
-                "   - **Reagent:** Concentrated NaOH (50%).\n" +
-                "   - **Mechanism:** Disproportionation (Redox) -> 1 molecule oxidizes to Carboxylate, 1 reduces to Alcohol.\n\n" +
-                "🎯 **JEE/NEET Trap:** Benzaldehyde (C₆H₅CHO) undergoing Cannizzaro produces Benzyl alcohol + Sodium benzoate."
-            }
-            lower.contains("integral") || lower.contains("calculus") || lower.contains("king") -> {
-                "### 📐 Definite Integrals — King's Property & High-Yield Rules\n\n" +
-                "1. **The King's Rule:**\n" +
-                "   ∫[a to b] f(x) dx = ∫[a to b] f(a + b - x) dx\n\n" +
-                "2. **Standard Technique:**\n" +
-                "   - Step 1: Let I = ∫[a to b] f(x) dx\n" +
-                "   - Step 2: Write I = ∫[a to b] f(a+b-x) dx\n" +
-                "   - Step 3: Add them: 2I = ∫[a to b] [f(x) + f(a+b-x)] dx\n\n" +
-                "3. **Symmetric Limits ([-a, a]):**\n" +
-                "   - If f(-x) = -f(x) (Odd): Integral = 0.\n" +
-                "   - If f(-x) = f(x) (Even): Integral = 2·∫[0 to a] f(x) dx."
-            }
-            lower.contains("thermo") || lower.contains("carnot") -> {
-                "### ⚡ Thermodynamics & Carnot Engine Summary\n\n" +
-                "1. **First Law:** ΔQ = ΔU + ΔW where ΔW = ∫ P dV.\n" +
-                "2. **Carnot Engine Efficiency (η):**\n" +
-                "   η = 1 - (T_C / T_H) = W / Q_in\n" +
-                "   *(Always convert temperatures to Kelvin!)*\n" +
-                "3. **Adiabatic Process:**\n" +
-                "   - P·V^γ = constant\n" +
-                "   - Work done: W = (P₁V₁ - P₂V₂) / (γ - 1) = nR(T₁ - T₂) / (γ - 1)"
-            }
-            else -> {
-                "### 🎓 SmartStudy Academic Guidance\n\n" +
-                "Here is the structured breakdown for **$query**:\n\n" +
-                "1. **Core Concept:** Focus on first principles and high-weightage test cases.\n" +
-                "2. **Exam Traps:** Avoid common algebraic or sign convention errors in problem sets.\n" +
-                "3. **Speed Technique:** Always write down given parameters and identify governing laws before applying equations.\n\n" +
-                "Would you like me to generate 3 practice MCQs or derive the formula step-by-step?"
-            }
         }
     }
 

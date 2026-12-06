@@ -10,6 +10,9 @@ import androidx.room.Room
 import androidx.room.withTransaction
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.example.data.ai.AiMentorAvailability
+import com.example.data.ai.AiMentorUnavailableException
+import com.example.data.ai.GeminiClient
 import com.example.data.db.AppDatabase
 import com.example.data.db.DatabaseCoordinatorRegistry
 import com.example.data.db.DatabaseMutationCoordinator
@@ -30,6 +33,7 @@ import com.example.data.repository.BacklogRecoveryPlanResult
 import com.example.data.repository.StudyRepository
 import com.example.data.repository.TaskValidationResult
 import com.example.viewmodel.StudyViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -558,7 +562,8 @@ class RepositoryMutationGenerationTest {
         assertEquals("ActiveCommitted question", db.chatDao().getAllMessagesSync().single().content)
     }
 
-    // 5. sendChatMessage releases mutex during AI I/O AND rejects Phase 2 model insertion if import commits mid-request.
+    // 5. sendChatMessage releases mutex during AI I/O, defers DB writes until post-provider commit,
+    //    and rejects both user & model insertion if import commits mid-request.
     @Test
     fun sendChatMessageReleasesMutexDuringAiProviderAndRejectsReplyIfImportCommitsMidRequest() = runBlocking {
         val db = createDatabase(queryExecutorThreads = 4)
@@ -578,7 +583,7 @@ class RepositoryMutationGenerationTest {
         }
         withTimeout(5_000L) { aiEntered.await() }
 
-        // While AI network call is suspended, Phase 1 ("user") committed AND mutex MUST be unlocked!
+        // While AI network call is suspended, mutex MUST be unlocked AND neither user nor model is persisted yet!
         val readDuringAi = withTimeout(2_000L) {
             coordinator.withNormalReadLock(db) { generation ->
                 generation to db.chatDao().getAllMessagesSync().map { it.role to it.content }
@@ -587,7 +592,7 @@ class RepositoryMutationGenerationTest {
         assertTrue(readDuringAi is SnapshotReadResult.Available)
         val pair = (readDuringAi as SnapshotReadResult.Available).value
         assertEquals(0L, pair.first)
-        assertTrue(pair.second.any { it.first == "user" && it.second == "How to solve rotational inertia?" })
+        assertEquals(listOf("user" to "ChatBefore question"), pair.second)
 
         // Now perform a FULL import while AI call is still suspended (proving import is NOT blocked and gen becomes 1L)
         withTimeout(5_000L) {
@@ -595,7 +600,8 @@ class RepositoryMutationGenerationTest {
         }
         assertEquals(1L, coordinator.dbGeneration.value)
 
-        // Release suspended AI call -> Phase 2 must fail with StaleGeneration(0, 1) and NOT pollute gen=1 chat_messages!
+        // Release suspended AI call -> post-provider commit must fail with StaleGeneration(0, 1)
+        // and write NEITHER the stale user prompt NOR the stale model reply into gen=1!
         releaseAi.complete(Unit)
         val chatResult = chatJob.await()
         assertEquals(MutationResult.Rejected.StaleGeneration(expected = 0L, actual = 1L), chatResult)
@@ -603,6 +609,7 @@ class RepositoryMutationGenerationTest {
         val messagesInGen1 = db.chatDao().getAllMessagesSync()
         assertEquals(1, messagesInGen1.size)
         assertEquals("ChatImported question", messagesInGen1.single().content)
+        assertFalse(messagesInGen1.any { it.content == "How to solve rotational inertia?" })
         assertFalse(messagesInGen1.any { it.content.contains("Stale pre-import AI mentor answer") })
     }
 
@@ -1034,5 +1041,186 @@ class RepositoryMutationGenerationTest {
             pomStore.clear()
             Dispatchers.resetMain()
         }
+    }
+
+    @Test
+    fun geminiClientAndDefaultRepositoryFailClosedWithoutNetworkOrFakeFallback() = runBlocking {
+        assertFalse(GeminiClient.isAvailable())
+        assertEquals(AiMentorAvailability.TemporarilyUnavailable, GeminiClient.getAvailability())
+        val clientResult = GeminiClient.generateAcademicResponse("Explain rotational dynamics")
+        assertTrue(clientResult.isFailure)
+        assertTrue(clientResult.exceptionOrNull() is AiMentorUnavailableException)
+        assertEquals(GeminiClient.UNAVAILABLE_MESSAGE, clientResult.exceptionOrNull()?.message)
+
+        val db = createDatabase()
+        seedBaselineData(db, tag = "AiContainment")
+        val repository = StudyRepository(db, Dispatchers.IO)
+        assertFalse(repository.isAiMentorAvailable())
+
+        val beforeMessages = db.chatDao().getAllMessagesSync()
+        val thrown = try {
+            repository.sendChatMessage("Explain rotational dynamics", expectedGeneration = 0L)
+            null
+        } catch (e: AiMentorUnavailableException) {
+            e
+        }
+        assertNotNull("Default disabled repository must fail closed with AiMentorUnavailableException", thrown)
+        assertEquals(GeminiClient.UNAVAILABLE_MESSAGE, thrown!!.message)
+        assertEquals(beforeMessages, db.chatDao().getAllMessagesSync())
+    }
+
+    @Test
+    fun sendChatMessageWithFailingProviderDoesNotPersistUserOrModelAndRethrowsCancellation() = runBlocking {
+        val db = createDatabase()
+        seedBaselineData(db, tag = "AiFailClosed")
+        val beforeMessages = db.chatDao().getAllMessagesSync()
+
+        // Case 1: Provider returns Result.failure -> fail closed with no user or model rows persisted
+        val failingRepo = StudyRepository(db, Dispatchers.IO) {
+            Result.failure(IllegalStateException("internal diagnostic should not leak"))
+        }
+        val thrown = try {
+            failingRepo.sendChatMessage("Aldol vs Cannizzaro", expectedGeneration = 0L)
+            null
+        } catch (e: AiMentorUnavailableException) {
+            e
+        }
+        assertNotNull(thrown)
+        assertEquals(GeminiClient.UNAVAILABLE_MESSAGE, thrown!!.message)
+        assertEquals(beforeMessages, db.chatDao().getAllMessagesSync())
+
+        // Case 2: Provider throws non-cancellation exception directly -> sanitized & zero rows persisted
+        val throwingRepo = StudyRepository(db, Dispatchers.IO) {
+            throw IllegalStateException("raw exception message with sensitive detail")
+        }
+        val thrownDirect = try {
+            throwingRepo.sendChatMessage("Maxwell equations", expectedGeneration = 0L)
+            null
+        } catch (e: AiMentorUnavailableException) {
+            e
+        }
+        assertNotNull(thrownDirect)
+        assertEquals(GeminiClient.UNAVAILABLE_MESSAGE, thrownDirect!!.message)
+        assertEquals(beforeMessages, db.chatDao().getAllMessagesSync())
+
+        // Case 3: Provider returns Result.failure(CancellationException) -> rethrown unchanged, zero rows persisted
+        val cancellingRepo = StudyRepository(db, Dispatchers.IO) {
+            Result.failure(CancellationException("cancelled mid-request"))
+        }
+        val caughtCancellation = try {
+            cancellingRepo.sendChatMessage("Carnot cycle", expectedGeneration = 0L)
+            null
+        } catch (ce: CancellationException) {
+            ce
+        }
+        assertNotNull("CancellationException must be rethrown cleanly without converting to AI error", caughtCancellation)
+        assertEquals("cancelled mid-request", caughtCancellation!!.message)
+        assertEquals(beforeMessages, db.chatDao().getAllMessagesSync())
+    }
+
+    @Test
+    fun sendChatMessagePreflightRejectsImportInProgressAndStaleGenerationWithoutCallingProvider() = runBlocking {
+        val db = createDatabase()
+        seedBaselineData(db, tag = "Preflight")
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        val providerCalls = AtomicInteger(0)
+        val repository = StudyRepository(db, Dispatchers.IO) { prompt ->
+            providerCalls.incrementAndGet()
+            Result.success("Reply for $prompt")
+        }
+        val beforeMessages = db.chatDao().getAllMessagesSync()
+
+        // 1. Pre-flight rejects PENDING import with zero provider invocations
+        val session = (coordinator.beginImport() as ImportBeginResult.Acquired).session
+        val importRejected = repository.sendChatMessage("Blocked during import", expectedGeneration = 0L)
+        assertEquals(MutationResult.Rejected.ImportInProgress(ImportPhase.PENDING), importRejected)
+        assertEquals(0, providerCalls.get())
+        assertEquals(beforeMessages, db.chatDao().getAllMessagesSync())
+        coordinator.endImportAfterFailureOrCancellation(session)
+
+        // 2. Commit import (gen 0 -> gen 1), then verify pre-flight rejects StaleGeneration with zero provider invocations
+        commitImportReplacingAllTables(db, coordinator, tag = "PreflightImported")
+        val gen1MessagesBefore = db.chatDao().getAllMessagesSync()
+        val staleRejected = repository.sendChatMessage("Stale question", expectedGeneration = 0L)
+        assertEquals(MutationResult.Rejected.StaleGeneration(expected = 0L, actual = 1L), staleRejected)
+        assertEquals(0, providerCalls.get())
+        assertEquals(gen1MessagesBefore, db.chatDao().getAllMessagesSync())
+    }
+
+    @Test
+    fun sendChatMessageAtomicCommitOrdersUserAndModelTimestampsAndRejectsBlankInputs() = runBlocking {
+        val db = createDatabase()
+        seedBaselineData(db, tag = "AtomicOrder")
+        val providerCalls = AtomicInteger(0)
+        val repository = StudyRepository(db, Dispatchers.IO) { prompt ->
+            providerCalls.incrementAndGet()
+            Result.success("Structured reply for $prompt")
+        }
+        val beforeMessages = db.chatDao().getAllMessagesSync()
+
+        // Blank prompt is rejected without invoking provider or modifying DB
+        val blankPromptThrown = try {
+            repository.sendChatMessage("   \n\t ", expectedGeneration = 0L)
+            null
+        } catch (e: IllegalArgumentException) {
+            e
+        }
+        assertNotNull("Blank prompt must fail validation", blankPromptThrown)
+        assertEquals(0, providerCalls.get())
+        assertEquals(beforeMessages, db.chatDao().getAllMessagesSync())
+
+        // Valid request persists user and model atomically with modelTimestamp >= userTimestamp + 1L
+        val result = repository.sendChatMessage("Explain Kirchhoff's Laws", expectedGeneration = 0L)
+        assertEquals(MutationResult.Success("Structured reply for Explain Kirchhoff's Laws", 0L), result)
+        assertEquals(1, providerCalls.get())
+
+        val afterMessages = db.chatDao().getAllMessagesSync()
+        assertEquals(beforeMessages.size + 2, afterMessages.size)
+        val userMsg = afterMessages[afterMessages.size - 2]
+        val modelMsg = afterMessages[afterMessages.size - 1]
+        assertEquals("user", userMsg.role)
+        assertEquals("Explain Kirchhoff's Laws", userMsg.content)
+        assertEquals("model", modelMsg.role)
+        assertEquals("Structured reply for Explain Kirchhoff's Laws", modelMsg.content)
+        assertTrue(
+            "Expected modelTimestamp (${modelMsg.timestamp}) >= userTimestamp (${userMsg.timestamp}) + 1",
+            modelMsg.timestamp >= userMsg.timestamp + 1L
+        )
+
+        // Blank model reply fails closed without persisting either message
+        val blankReplyRepo = StudyRepository(db, Dispatchers.IO) {
+            Result.success("   ")
+        }
+        val countBeforeBlankReply = db.chatDao().getAllMessagesSync()
+        val blankReplyThrown = try {
+            blankReplyRepo.sendChatMessage("Explain Faraday's Law", expectedGeneration = 0L)
+            null
+        } catch (e: AiMentorUnavailableException) {
+            e
+        }
+        assertNotNull(blankReplyThrown)
+        assertEquals(countBeforeBlankReply, db.chatDao().getAllMessagesSync())
+    }
+
+    @Test
+    fun sendChatMessageActiveCancellationLeavesNoPersistedMessages() = runBlocking {
+        val db = createDatabase(queryExecutorThreads = 4)
+        seedBaselineData(db, tag = "CancelAtomic")
+        val beforeMessages = db.chatDao().getAllMessagesSync()
+
+        val providerEntered = CompletableDeferred<Unit>()
+        val repository = StudyRepository(db, Dispatchers.IO) {
+            providerEntered.complete(Unit)
+            awaitCancellation()
+        }
+
+        val job = launch(Dispatchers.IO) {
+            repository.sendChatMessage("Cancelled rotational dynamics doubt", expectedGeneration = 0L)
+        }
+        withTimeout(5_000L) { providerEntered.await() }
+        job.cancelAndJoin()
+
+        assertTrue(job.isCancelled)
+        assertEquals(beforeMessages, db.chatDao().getAllMessagesSync())
     }
 }

@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -17,13 +18,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.R
 import com.example.data.ai.GeminiClient
 import com.example.data.model.ChatMessageEntity
 import com.example.ui.theme.CyanSecondary
 import com.example.ui.theme.IndigoPrimary
+import com.example.ui.theme.StatusWarning
 import kotlinx.coroutines.launch
 
 @Composable
@@ -31,12 +35,13 @@ fun AiMentorScreen(
     messages: List<ChatMessageEntity>,
     isAiLoading: Boolean,
     onSendMessage: (String) -> Unit,
-    onClearChat: () -> Unit
+    onClearChat: () -> Unit,
+    isAiAvailable: Boolean = GeminiClient.isAvailable(),
+    unavailableMessage: String = stringResource(R.string.ai_mentor_unavailable_notice)
 ) {
     var inputText by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
-    val isGeminiLive = remember { GeminiClient.isApiKeyConfigured() }
 
     val promptSuggestions = listOf(
         "Lenz's Law & Faraday JEE problems",
@@ -91,13 +96,21 @@ fun AiMentorScreen(
                                 modifier = Modifier
                                     .size(6.dp)
                                     .clip(CircleShape)
-                                    .background(if (isGeminiLive) CyanSecondary else IndigoPrimary)
+                                    .background(if (isAiAvailable) CyanSecondary else StatusWarning)
                             )
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(
-                                text = if (isGeminiLive) "Gemini 1.5 Flash Connected" else "Academic Mentor Ready",
+                                text = stringResource(
+                                    if (isAiAvailable) R.string.ai_mentor_status_connected
+                                    else R.string.ai_mentor_status_unavailable
+                                ),
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = if (isAiAvailable) {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                } else {
+                                    StatusWarning
+                                },
+                                modifier = Modifier.testTag("ai_mentor_status_text")
                             )
                         }
                     }
@@ -121,21 +134,66 @@ fun AiMentorScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            // Prompt Suggestions Strip
-            LazyRow(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 4.dp),
-                contentPadding = PaddingValues(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                items(promptSuggestions) { prompt ->
-                    ActionChip(
-                        onClick = {
-                            onSendMessage(prompt)
-                        },
-                        label = { Text(prompt, fontSize = 11.sp) }
-                    )
+            if (!isAiAvailable) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = StatusWarning.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, StatusWarning.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                        .testTag("ai_mentor_unavailable_banner")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CloudOff,
+                            contentDescription = stringResource(R.string.ai_mentor_unavailable_title),
+                            tint = StatusWarning,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = stringResource(R.string.ai_mentor_unavailable_title),
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = StatusWarning
+                            )
+                            Text(
+                                text = unavailableMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (isAiAvailable) {
+                // Prompt Suggestions Strip
+                LazyRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp),
+                    contentPadding = PaddingValues(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(promptSuggestions) { prompt ->
+                        ActionChip(
+                            onClick = {
+                                if (!isAiLoading) {
+                                    onSendMessage(prompt)
+                                }
+                            },
+                            enabled = !isAiLoading,
+                            label = { Text(prompt, fontSize = 11.sp) }
+                        )
+                    }
                 }
             }
 
@@ -250,7 +308,15 @@ fun AiMentorScreen(
                     OutlinedTextField(
                         value = inputText,
                         onValueChange = { inputText = it },
-                        placeholder = { Text("Ask any doubt, concept, or formula...") },
+                        enabled = isAiAvailable && !isAiLoading,
+                        placeholder = {
+                            Text(
+                                stringResource(
+                                    if (isAiAvailable) R.string.ai_mentor_input_placeholder
+                                    else R.string.ai_mentor_input_disabled_placeholder
+                                )
+                            )
+                        },
                         modifier = Modifier
                             .weight(1f)
                             .testTag("chat_input_field"),
@@ -264,9 +330,10 @@ fun AiMentorScreen(
 
                     Spacer(modifier = Modifier.width(8.dp))
 
+                    val isSendEnabled = isAiAvailable && inputText.isNotBlank() && !isAiLoading
                     IconButton(
                         onClick = {
-                            if (inputText.isNotBlank() && !isAiLoading) {
+                            if (isSendEnabled) {
                                 val query = inputText
                                 inputText = ""
                                 onSendMessage(query)
@@ -280,14 +347,17 @@ fun AiMentorScreen(
                         modifier = Modifier
                             .size(48.dp)
                             .clip(CircleShape)
-                            .background(IndigoPrimary)
+                            .background(
+                                if (isSendEnabled) IndigoPrimary
+                                else MaterialTheme.colorScheme.surfaceVariant
+                            )
                             .testTag("send_chat_button"),
-                        enabled = inputText.isNotBlank() && !isAiLoading
+                        enabled = isSendEnabled
                     ) {
                         Icon(
                             imageVector = Icons.Default.Send,
                             contentDescription = "Send",
-                            tint = Color.White
+                            tint = if (isSendEnabled) Color.White else MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
@@ -299,10 +369,12 @@ fun AiMentorScreen(
 @Composable
 private fun ActionChip(
     onClick: () -> Unit,
+    enabled: Boolean,
     label: @Composable () -> Unit
 ) {
     SuggestionChip(
         onClick = onClick,
+        enabled = enabled,
         label = label,
         shape = RoundedCornerShape(12.dp),
         colors = SuggestionChipDefaults.suggestionChipColors(

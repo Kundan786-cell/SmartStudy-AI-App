@@ -8,6 +8,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -29,6 +30,7 @@ import androidx.room.Room
 import androidx.room.withTransaction
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.example.data.ai.GeminiClient
 import com.example.data.db.AppDatabase
 import com.example.data.db.DatabaseCoordinatorRegistry
 import com.example.data.db.DatabaseMutationCoordinator
@@ -45,6 +47,7 @@ import com.example.data.model.UserProfileEntity
 import com.example.data.model.VersionedSnapshotState
 import com.example.data.repository.StudyRepository
 import com.example.data.repository.TaskValidationResult
+import com.example.ui.screens.AiMentorScreen
 import com.example.ui.theme.MyApplicationTheme
 import com.example.viewmodel.StudyUiSnapshotState
 import com.example.viewmodel.StudyViewModel
@@ -1232,22 +1235,22 @@ class MainActivityAtomicSnapshotTest {
                 vm.uiSnapshotState.value.activeBacklogsCount == 0
             }
 
-            // AI Mentor tab: send message & clear chat
+            // AI Mentor tab: fails closed truthfully, preserves existing chat history, disables sending, allows clearing chat
             composeTestRule.onNodeWithTag("nav_ai_mentor").performClick()
             composeTestRule.waitUntil(timeoutMillis = 5_000L) {
                 Shadows.shadowOf(Looper.getMainLooper()).idle()
                 composeTestRule.onAllNodesWithTag("ai_mentor_screen")
-                    .fetchSemanticsNodes().isNotEmpty()
+                    .fetchSemanticsNodes().isNotEmpty() &&
+                    composeTestRule.onAllNodesWithText("Aryan question")
+                        .fetchSemanticsNodes().isNotEmpty()
             }
-            composeTestRule.onNodeWithTag("chat_input_field").performTextReplacement("Explain rotational inertia")
-            composeTestRule.onNodeWithTag("send_chat_button").performClick()
-            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
-                Shadows.shadowOf(Looper.getMainLooper()).idle()
-                !vm.isAiLoading.value &&
-                    vm.uiSnapshotState.value.snapshot?.chatMessages?.any {
-                        it.content == "Deterministic academic explanation"
-                    } == true
-            }
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("ai_mentor_status_text").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("ai_mentor_unavailable_banner").assertIsDisplayed()
+            composeTestRule.onNodeWithText(GeminiClient.UNAVAILABLE_MESSAGE).assertIsDisplayed()
+            composeTestRule.onNodeWithText("Aryan question").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("chat_input_field").assertIsNotEnabled()
+            composeTestRule.onNodeWithTag("send_chat_button").assertIsNotEnabled()
             composeTestRule.onNodeWithTag("clear_chat_button").performClick()
             composeTestRule.waitUntil(timeoutMillis = 5_000L) {
                 Shadows.shadowOf(Looper.getMainLooper()).idle()
@@ -1274,6 +1277,10 @@ class MainActivityAtomicSnapshotTest {
                     .fetchSemanticsNodes().isNotEmpty()
             }
             composeTestRule.onNodeWithTag("settings_screen")
+                .performScrollToNode(hasTestTag("settings_ai_status_card"))
+            composeTestRule.onNodeWithTag("settings_ai_status_badge").assertIsDisplayed()
+            composeTestRule.onNodeWithText("UNAVAILABLE").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("settings_screen")
                 .performScrollToNode(hasTestTag("settings_name_input"))
             composeTestRule.onNodeWithTag("settings_name_input").performTextReplacement("Aryan Final")
             composeTestRule.onNodeWithTag("settings_screen")
@@ -1289,5 +1296,111 @@ class MainActivityAtomicSnapshotTest {
         } finally {
             store.clear()
         }
+    }
+
+    @Test
+    fun aiMentorContainment_failClosedViewModelWithoutLeakingSecretsOrSwallowingCancellation() = runBlocking {
+        val db = createDatabase()
+        val today = LocalDate.now().toString()
+        seedDataset(db = db, tag = "Containment", today = today)
+        val prodRepo = StudyRepository(db)
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val (vm, store) = createViewModel(prodRepo)
+        val collectJob = launch { vm.uiSnapshotState.collect {} }
+
+        try {
+            withTimeout(5_000L) {
+                while (vm.uiSnapshotState.value.displayedGeneration != 0L) {
+                    mainDispatcher.scheduler.runCurrent()
+                    kotlinx.coroutines.yield()
+                }
+            }
+
+            val initialMessages = db.chatDao().getAllMessagesSync()
+            vm.sendChatMessage("Derive Carnot efficiency", expectedGeneration = 0L)
+            withTimeout(5_000L) {
+                while (vm.aiMentorError.value == null || vm.isAiLoading.value) {
+                    mainDispatcher.scheduler.runCurrent()
+                    kotlinx.coroutines.yield()
+                }
+            }
+
+            assertFalse(vm.isAiLoading.value)
+            assertEquals(GeminiClient.UNAVAILABLE_MESSAGE, vm.aiMentorError.value)
+            assertEquals(initialMessages, db.chatDao().getAllMessagesSync())
+
+            vm.dismissAiMentorError()
+            assertNull(vm.aiMentorError.value)
+        } finally {
+            collectJob.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+
+        // Verify cancellation inside suspended AI request does not produce an error or fake fallback
+        val cancelDb = createDatabase()
+        seedDataset(db = cancelDb, tag = "CancelAi", today = today)
+        val enteredAi = CompletableDeferred<Unit>()
+        val cancelRepo = StudyRepository(
+            database = cancelDb,
+            ioDispatcher = Dispatchers.IO,
+            aiResponseProvider = {
+                enteredAi.complete(Unit)
+                kotlinx.coroutines.awaitCancellation()
+            }
+        )
+        val cancelDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(cancelDispatcher)
+        val (cancelVm, cancelStore) = createViewModel(cancelRepo)
+        val cancelCollect = launch { cancelVm.uiSnapshotState.collect {} }
+        try {
+            withTimeout(5_000L) {
+                while (cancelVm.uiSnapshotState.value.displayedGeneration != 0L) {
+                    cancelDispatcher.scheduler.runCurrent()
+                    kotlinx.coroutines.yield()
+                }
+            }
+            cancelVm.sendChatMessage("Cancelled question", expectedGeneration = 0L)
+            withTimeout(5_000L) {
+                while (!enteredAi.isCompleted) {
+                    cancelDispatcher.scheduler.runCurrent()
+                    kotlinx.coroutines.yield()
+                }
+            }
+            cancelStore.clear()
+            cancelDispatcher.scheduler.runCurrent()
+            assertNull(cancelVm.aiMentorError.value)
+            assertFalse(cancelDb.chatDao().getAllMessagesSync().any { it.role == "model" })
+        } finally {
+            cancelCollect.cancelAndJoin()
+            cancelStore.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun aiMentorScreen_displaysTruthfulUnavailableBannerDisablesInputAndPreservesHistory() {
+        var cleared = false
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                AiMentorScreen(
+                    messages = listOf(
+                        ChatMessageEntity(id = 1L, role = "model", content = "Saved historical mentor message")
+                    ),
+                    isAiLoading = false,
+                    onSendMessage = {},
+                    onClearChat = { cleared = true }
+                )
+            }
+        }
+        composeTestRule.onNodeWithTag("ai_mentor_status_text").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("ai_mentor_unavailable_banner").assertIsDisplayed()
+        composeTestRule.onNodeWithText(GeminiClient.UNAVAILABLE_MESSAGE).assertIsDisplayed()
+        composeTestRule.onNodeWithText("Saved historical mentor message").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("chat_input_field").assertIsNotEnabled()
+        composeTestRule.onNodeWithTag("send_chat_button").assertIsNotEnabled()
+        composeTestRule.onNodeWithTag("clear_chat_button").performClick()
+        assertTrue(cleared)
     }
 }

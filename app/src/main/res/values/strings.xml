@@ -179,4 +179,19 @@
     <string name="import_preview_pomodoro_active_banner">A Pomodoro focus session is currently active or paused. Finish or dismiss the timer before confirming replacement.</string>
     <string name="import_preview_cancel_button">Cancel</string>
     <string name="import_preview_confirm_button">Replace &amp; Import</string>
+
+    <!-- Emergency AI Mentor Containment Status Strings -->
+    <string name="ai_mentor_status_unavailable">Temporarily Unavailable</string>
+    <string name="ai_mentor_status_connected">Connected</string>
+    <string name="ai_mentor_unavailable_title">AI Mentor Temporarily Unavailable</string>
+    <string name="ai_mentor_unavailable_notice">AI Mentor is temporarily unavailable while secure AI setup is being completed.</string>
+    <string name="ai_mentor_unavailable_history_note">Existing chat history is preserved and other study features remain active.</string>
+    <string name="ai_mentor_input_placeholder">Ask any doubt, concept, or formula...</string>
+    <string name="ai_mentor_input_disabled_placeholder">AI Mentor temporarily unavailable</string>
+    <string name="settings_ai_section_title">AI Mentor Status</string>
+    <string name="settings_ai_status_unavailable_subtitle">Temporarily disabled for security hardening</string>
+    <string name="settings_ai_status_connected_subtitle">Connected via secure AI service</string>
+    <string name="settings_ai_badge_unavailable">UNAVAILABLE</string>
+    <string name="settings_ai_badge_connected">AVAILABLE</string>
+    <string name="settings_ai_status_description">AI Mentor is temporarily unavailable while secure AI setup is being completed. Local study planner, syllabus, tasks, Pomodoro timer, and backups remain active.</string>
 </resources>
