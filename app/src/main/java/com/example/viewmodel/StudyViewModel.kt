@@ -136,6 +136,9 @@ class StudyViewModel internal constructor(
                     val previous = _lastValidSnapshot.value
                     if (previous == null || state.snapshot.generation >= previous.generation) {
                         _lastValidSnapshot.value = state.snapshot
+                        if (previous != null && state.snapshot.generation > previous.generation) {
+                            clearObsoletePreImportFailedChatState(state.snapshot.generation)
+                        }
                     }
                 }
             }
@@ -263,6 +266,12 @@ class StudyViewModel internal constructor(
     private val _aiMentorError = MutableStateFlow<String?>(null)
     val aiMentorError: StateFlow<String?> = _aiMentorError.asStateFlow()
 
+    private val _pendingChatPrompt = MutableStateFlow<String?>(null)
+    val pendingChatPrompt: StateFlow<String?> = _pendingChatPrompt.asStateFlow()
+
+    private val _failedChatPrompt = MutableStateFlow<String?>(null)
+    val failedChatPrompt: StateFlow<String?> = _failedChatPrompt.asStateFlow()
+
     private val _generatedRecoveryPlan = MutableStateFlow<BacklogRecoveryPlanResult?>(null)
     val generatedRecoveryPlan: StateFlow<BacklogRecoveryPlanResult?> = _generatedRecoveryPlan.asStateFlow()
 
@@ -310,10 +319,18 @@ class StudyViewModel internal constructor(
     val lastMutationRejection: StateFlow<MutationResult.Rejected?> = _lastMutationRejection.asStateFlow()
 
     private val pomodoroImportLock = Any()
+    private val chatStateLock = Any()
     private val importAdmissionActive = AtomicBoolean(false)
     private val cleanupScope = CoroutineScope(SupervisorJob())
     private var _generatedRecoveryPlanGeneration: Long? = null
     private var activePomodoroGeneration: Long? = null
+    private var failedChatPromptGeneration: Long? = null
+    private var activeChatJob: Job? = null
+    private var activeChatRequestId: Long = 0L
+    private var lastCleanedChatRequestId: Long = 0L
+    private var aiStateEpoch: Long = 0L
+    private var isChatLoading: Boolean = false
+    private var isPlanLoading: Boolean = false
     private var pomodoroJob: Job? = null
     private var stagingJob: Job? = null
     private var importJob: Job? = null
@@ -692,7 +709,7 @@ class StudyViewModel internal constructor(
         val snapshotGeneration = readySnapshot.generation
         val activeBacklogs = readySnapshot.backlogs.filter { it.status != "CLEARED" }
         viewModelScope.launch {
-            _isAiLoading.value = true
+            setPlanLoading(true)
             _backlogCommitResult.value = null
             try {
                 when (
@@ -720,7 +737,7 @@ class StudyViewModel internal constructor(
                     }
                 }
             } finally {
-                _isAiLoading.value = false
+                setPlanLoading(false)
             }
         }
     }
@@ -786,28 +803,239 @@ class StudyViewModel internal constructor(
         }
     }
 
-    fun dismissAiMentorError() {
+    private fun syncAiLoadingStateLocked() {
+        _isAiLoading.value = isChatLoading || isPlanLoading
+    }
+
+    private fun setPlanLoading(loading: Boolean) {
+        synchronized(chatStateLock) {
+            isPlanLoading = loading
+            syncAiLoadingStateLocked()
+        }
+    }
+
+    private fun clearObsoletePreImportFailedChatState(newGeneration: Long) {
+        synchronized(chatStateLock) {
+            val failedGen = failedChatPromptGeneration ?: return
+            if (!isChatLoading && activeChatJob?.isActive != true && failedGen < newGeneration) {
+                _failedChatPrompt.value = null
+                failedChatPromptGeneration = null
+                _aiMentorError.value = null
+            }
+        }
+    }
+
+    private fun resetAiChatStateLocked() {
+        aiStateEpoch += 1L
+        val jobToCancel = activeChatJob
+        activeChatJob = null
+        activeChatRequestId += 1L
+        isChatLoading = false
+        syncAiLoadingStateLocked()
         _aiMentorError.value = null
+        _pendingChatPrompt.value = null
+        _failedChatPrompt.value = null
+        failedChatPromptGeneration = null
+        jobToCancel?.cancel()
+    }
+
+    private fun cleanupPendingIfOwnedLocked(requestId: Long) {
+        if (lastCleanedChatRequestId >= requestId) return
+        if (activeChatRequestId == requestId) {
+            lastCleanedChatRequestId = requestId
+            activeChatJob = null
+            isChatLoading = false
+            syncAiLoadingStateLocked()
+            _pendingChatPrompt.value = null
+        }
+    }
+
+    fun dismissAiMentorError() {
+        synchronized(chatStateLock) {
+            _aiMentorError.value = null
+        }
+    }
+
+    fun dismissFailedChatPrompt() {
+        synchronized(chatStateLock) {
+            _failedChatPrompt.value = null
+            failedChatPromptGeneration = null
+            _aiMentorError.value = null
+        }
     }
 
     fun sendChatMessage(text: String, expectedGeneration: Long) {
+        if (isCleared.get()) return
+        val normalizedPrompt = text.trim()
+        if (normalizedPrompt.isEmpty()) return
+
         val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
         val capturedGeneration = readySnapshot.generation
-        viewModelScope.launch {
-            _isAiLoading.value = true
+
+        val (requestId, startEpoch) = synchronized(chatStateLock) {
+            if (isCleared.get() ||
+                isChatLoading ||
+                activeChatJob?.isActive == true ||
+                _pendingChatPrompt.value != null ||
+                _failedChatPrompt.value != null
+            ) {
+                return
+            }
+            val nextRequestId = activeChatRequestId + 1L
+            activeChatRequestId = nextRequestId
+            val currentEpoch = aiStateEpoch
+            isChatLoading = true
+            syncAiLoadingStateLocked()
             _aiMentorError.value = null
-            try {
-                recordMutationOutcome(
-                    repository.sendChatMessage(text, expectedGeneration = capturedGeneration)
+            _pendingChatPrompt.value = normalizedPrompt
+            nextRequestId to currentEpoch
+        }
+
+        launchChatRequest(
+            prompt = normalizedPrompt,
+            capturedGeneration = capturedGeneration,
+            requestId = requestId,
+            startEpoch = startEpoch
+        )
+    }
+
+    fun retryFailedChatMessage(expectedGeneration: Long? = null) {
+        if (isCleared.get()) return
+
+        val (failedPrompt, capturedFailedGen) = synchronized(chatStateLock) {
+            if (isCleared.get() ||
+                isChatLoading ||
+                activeChatJob?.isActive == true ||
+                _pendingChatPrompt.value != null
+            ) {
+                return
+            }
+            val prompt = _failedChatPrompt.value ?: return
+            val failedGen = failedChatPromptGeneration ?: return
+            prompt to failedGen
+        }
+
+        val targetExpectedGeneration = expectedGeneration ?: capturedFailedGen
+        val readySnapshot = requireReadySnapshotForExpectedGeneration(targetExpectedGeneration) ?: return
+
+        val (requestId, startEpoch) = synchronized(chatStateLock) {
+            if (isCleared.get() ||
+                isChatLoading ||
+                activeChatJob?.isActive == true ||
+                _pendingChatPrompt.value != null
+            ) {
+                return
+            }
+            val currentFailedPrompt = _failedChatPrompt.value ?: return
+            val currentFailedGen = failedChatPromptGeneration ?: return
+            if (currentFailedPrompt != failedPrompt || currentFailedGen != capturedFailedGen) {
+                return
+            }
+            if (readySnapshot.generation != currentFailedGen) {
+                _failedChatPrompt.value = null
+                failedChatPromptGeneration = null
+                _aiMentorError.value = null
+                _lastMutationRejection.value = MutationResult.Rejected.StaleGeneration(
+                    expected = currentFailedGen,
+                    actual = readySnapshot.generation
                 )
+                return
+            }
+
+            val nextRequestId = activeChatRequestId + 1L
+            activeChatRequestId = nextRequestId
+            val currentEpoch = aiStateEpoch
+            isChatLoading = true
+            syncAiLoadingStateLocked()
+            _aiMentorError.value = null
+            _failedChatPrompt.value = null
+            failedChatPromptGeneration = null
+            _pendingChatPrompt.value = currentFailedPrompt
+            nextRequestId to currentEpoch
+        }
+
+        launchChatRequest(
+            prompt = failedPrompt,
+            capturedGeneration = capturedFailedGen,
+            requestId = requestId,
+            startEpoch = startEpoch
+        )
+    }
+
+    private fun launchChatRequest(
+        prompt: String,
+        capturedGeneration: Long,
+        requestId: Long,
+        startEpoch: Long
+    ) {
+        val launchedJob = viewModelScope.launch {
+            try {
+                val result = repository.sendChatMessage(
+                    userText = prompt,
+                    expectedGeneration = capturedGeneration
+                )
+                synchronized(chatStateLock) {
+                    if (aiStateEpoch == startEpoch &&
+                        activeChatRequestId == requestId &&
+                        !isCleared.get()
+                    ) {
+                        when (result) {
+                            is MutationResult.Success -> {
+                                _aiMentorError.value = null
+                                _failedChatPrompt.value = null
+                                failedChatPromptGeneration = null
+                                _pendingChatPrompt.value = null
+                                recordMutationOutcome(result)
+                            }
+                            is MutationResult.Rejected -> {
+                                _failedChatPrompt.value = null
+                                failedChatPromptGeneration = null
+                                _pendingChatPrompt.value = null
+                                recordMutationOutcome(result)
+                            }
+                        }
+                    }
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: AiMentorUnavailableException) {
-                _aiMentorError.value = GeminiClient.UNAVAILABLE_MESSAGE
+                synchronized(chatStateLock) {
+                    if (aiStateEpoch == startEpoch &&
+                        activeChatRequestId == requestId &&
+                        !isCleared.get()
+                    ) {
+                        _aiMentorError.value = GeminiClient.UNAVAILABLE_MESSAGE
+                        _failedChatPrompt.value = prompt
+                        failedChatPromptGeneration = capturedGeneration
+                        _pendingChatPrompt.value = null
+                    }
+                }
             } catch (_: Exception) {
-                _aiMentorError.value = GeminiClient.UNAVAILABLE_MESSAGE
+                synchronized(chatStateLock) {
+                    if (aiStateEpoch == startEpoch &&
+                        activeChatRequestId == requestId &&
+                        !isCleared.get()
+                    ) {
+                        _aiMentorError.value = GeminiClient.UNAVAILABLE_MESSAGE
+                        _failedChatPrompt.value = prompt
+                        failedChatPromptGeneration = capturedGeneration
+                        _pendingChatPrompt.value = null
+                    }
+                }
             } finally {
-                _isAiLoading.value = false
+                synchronized(chatStateLock) {
+                    cleanupPendingIfOwnedLocked(requestId)
+                }
+            }
+        }
+        synchronized(chatStateLock) {
+            if (launchedJob.isActive && activeChatRequestId == requestId && aiStateEpoch == startEpoch) {
+                activeChatJob = launchedJob
+            }
+        }
+        launchedJob.invokeOnCompletion {
+            synchronized(chatStateLock) {
+                cleanupPendingIfOwnedLocked(requestId)
             }
         }
     }
@@ -818,7 +1046,9 @@ class StudyViewModel internal constructor(
         viewModelScope.launch {
             val outcome = repository.clearChat(expectedGeneration = capturedGeneration)
             if (outcome is MutationResult.Success) {
-                _aiMentorError.value = null
+                synchronized(chatStateLock) {
+                    resetAiChatStateLocked()
+                }
             }
             recordMutationOutcome(outcome)
         }
@@ -1038,6 +1268,9 @@ class StudyViewModel internal constructor(
     }
 
     private fun clearTransientUiStateAfterImport() {
+        synchronized(chatStateLock) {
+            resetAiChatStateLocked()
+        }
         _taskDialogState.value = null
         _generatedRecoveryPlan.value = null
         _generatedRecoveryPlanGeneration = null

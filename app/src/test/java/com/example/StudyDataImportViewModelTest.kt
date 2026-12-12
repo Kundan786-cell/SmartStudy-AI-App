@@ -51,21 +51,28 @@ import com.example.data.model.ChatMessageEntity
 import com.example.data.model.StudyLogEntity
 import com.example.data.model.SubjectEntity
 import com.example.data.model.TaskEntity
+import com.example.data.ai.AiMentorUnavailableException
+import com.example.data.ai.GeminiClient
 import com.example.data.model.UserProfileEntity
+import com.example.data.model.VersionedSnapshotState
 import com.example.data.repository.StudyRepository
 import com.example.viewmodel.StudyImportUiState
 import com.example.viewmodel.StudyViewModel
 import com.squareup.moshi.Moshi
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Runnable
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -1892,6 +1899,1311 @@ class StudyDataImportViewModelTest {
             releaseTxSuccessBoundary.complete(Unit)
             store.clear()
             Dispatchers.resetMain()
+        }
+    }
+
+    private fun newAiChatRepository(
+        database: AppDatabase,
+        ioDispatcher: CoroutineDispatcher,
+        aiResponseProvider: suspend (String) -> Result<String>
+    ): StudyRepository {
+        return StudyRepository(
+            database = database,
+            ioDispatcher = ioDispatcher,
+            aiResponseProvider = aiResponseProvider,
+            importerFactory = { cacheDir ->
+                StudyDataImporter(cacheDir = cacheDir, ioDispatcher = ioDispatcher)
+            }
+        )
+    }
+
+    // Task 0.3A-01: Initial AI chat StateFlows start idle and clean.
+    @Test
+    fun aiChatLifecycle01_initialAiChatStateIsCleanAndIdle() = runBlocking {
+        val db = createDatabase()
+        seedLocalDataset(db)
+        val ioDispatcher = TrackingIoDispatcher()
+        val repo = newAiChatRepository(db, ioDispatcher) { Result.success("unused") }
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val (vm, store) = createViewModel(repo)
+        val collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+
+        try {
+            assertFalse(vm.isAiLoading.value)
+            assertNull(vm.pendingChatPrompt.value)
+            assertNull(vm.failedChatPrompt.value)
+            assertNull(vm.aiMentorError.value)
+            assertNull(vm.lastMutationRejection.value)
+
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                vm.uiSnapshotState.value.displayedGeneration == 0L
+            }
+
+            assertFalse(vm.isAiLoading.value)
+            assertNull(vm.pendingChatPrompt.value)
+            assertNull(vm.failedChatPrompt.value)
+            assertNull(vm.aiMentorError.value)
+            assertNull(vm.lastMutationRejection.value)
+        } finally {
+            collectJob.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    // Task 0.3A-02: Blank prompts are ignored without invoking repository or setting error/loading state.
+    @Test
+    fun aiChatLifecycle02_blankPromptGuardIgnoresWhitespaceAndDoesNotInvokeRepository() = runBlocking {
+        val db = createDatabase()
+        seedLocalDataset(db)
+        val ioDispatcher = TrackingIoDispatcher()
+        val aiCalls = AtomicInteger(0)
+        val repo = newAiChatRepository(db, ioDispatcher) {
+            aiCalls.incrementAndGet()
+            Result.success("unexpected")
+        }
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val (vm, store) = createViewModel(repo)
+        val collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+
+        try {
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                vm.uiSnapshotState.value.displayedGeneration == 0L
+            }
+
+            vm.sendChatMessage("", expectedGeneration = 0L)
+            vm.sendChatMessage("   \n\t  ", expectedGeneration = 0L)
+            vm.sendChatMessage("   ", expectedGeneration = 999L)
+            mainDispatcher.scheduler.advanceUntilIdle()
+
+            assertEquals(0, aiCalls.get())
+            assertFalse(vm.isAiLoading.value)
+            assertNull(vm.pendingChatPrompt.value)
+            assertNull(vm.failedChatPrompt.value)
+            assertNull(vm.aiMentorError.value)
+            assertNull(vm.lastMutationRejection.value)
+            assertTrue(db.chatDao().getAllMessagesSync().isEmpty())
+        } finally {
+            collectJob.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    // Task 0.3A-03: Pending prompt and loading state remain active while provider suspends; DB stays untouched until commit.
+    @Test
+    fun aiChatLifecycle03_pendingPromptStateVisibleWhileRepositorySuspended() = runBlocking {
+        val db = createDatabase()
+        seedLocalDataset(db)
+        val ioDispatcher = TrackingIoDispatcher()
+        val aiCalls = AtomicInteger(0)
+        val enteredProvider = CompletableDeferred<String>()
+        val releaseProvider = CompletableDeferred<Result<String>>()
+        val repo = newAiChatRepository(db, ioDispatcher) { prompt ->
+            aiCalls.incrementAndGet()
+            enteredProvider.complete(prompt)
+            releaseProvider.await()
+        }
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val (vm, store) = createViewModel(repo)
+        val collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+
+        try {
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                vm.uiSnapshotState.value.displayedGeneration == 0L
+            }
+
+            vm.sendChatMessage("  Derive Gauss law  ", expectedGeneration = 0L)
+
+            // Synchronous lock state before dispatcher runs the launched coroutine
+            assertTrue(vm.isAiLoading.value)
+            assertEquals("Derive Gauss law", vm.pendingChatPrompt.value)
+            assertNull(vm.failedChatPrompt.value)
+            assertNull(vm.aiMentorError.value)
+
+            pumpUntil(mainDispatcher, ioDispatcher) { enteredProvider.isCompleted }
+            assertEquals("Derive Gauss law", enteredProvider.await())
+            assertEquals(1, aiCalls.get())
+            assertTrue(vm.isAiLoading.value)
+            assertEquals("Derive Gauss law", vm.pendingChatPrompt.value)
+            assertNull(vm.failedChatPrompt.value)
+            assertNull(vm.aiMentorError.value)
+            assertTrue(db.chatDao().getAllMessagesSync().isEmpty())
+
+            releaseProvider.complete(Result.success("Flux = q / epsilon_0"))
+            pumpUntil(mainDispatcher, ioDispatcher) { !vm.isAiLoading.value && vm.pendingChatPrompt.value == null }
+        } finally {
+            releaseProvider.complete(Result.success("cleanup"))
+            collectJob.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    // Task 0.3A-04: Successful send clears transient states and commits user + model messages atomically.
+    @Test
+    fun aiChatLifecycle04_successfulSendClearsPendingAndPersistsMessages() = runBlocking {
+        val db = createDatabase()
+        seedLocalDataset(db)
+        val ioDispatcher = TrackingIoDispatcher()
+        val recordedPrompts = Collections.synchronizedList(mutableListOf<String>())
+        val repo = newAiChatRepository(db, ioDispatcher) { prompt ->
+            recordedPrompts.add(prompt)
+            Result.success("Work equals force dot displacement.")
+        }
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val (vm, store) = createViewModel(repo)
+        val collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+
+        try {
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                vm.uiSnapshotState.value.displayedGeneration == 0L
+            }
+
+            vm.sendChatMessage("  Define work in physics  ", expectedGeneration = 0L)
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                !vm.isAiLoading.value && vm.pendingChatPrompt.value == null
+            }
+
+            assertEquals(listOf("Define work in physics"), recordedPrompts.toList())
+            assertFalse(vm.isAiLoading.value)
+            assertNull(vm.pendingChatPrompt.value)
+            assertNull(vm.failedChatPrompt.value)
+            assertNull(vm.aiMentorError.value)
+            assertNull(vm.lastMutationRejection.value)
+
+            val messages = db.chatDao().getAllMessagesSync()
+            assertEquals(2, messages.size)
+            assertEquals("user", messages[0].role)
+            assertEquals("Define work in physics", messages[0].content)
+            assertEquals("model", messages[1].role)
+            assertEquals("Work equals force dot displacement.", messages[1].content)
+            assertTrue(messages[1].timestamp > messages[0].timestamp)
+        } finally {
+            collectJob.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    // Task 0.3A-05: Repository rejected outcomes (both preflight ImportInProgress and post-provider StaleGeneration)
+    // record lastMutationRejection without surfacing a false provider-unavailable error or failed prompt.
+    @Test
+    fun aiChatLifecycle05_repositoryRejectedOutcomeDoesNotSetProviderUnavailableError() = runBlocking {
+        val db = createDatabase()
+        seedLocalDataset(db)
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        val ioDispatcher = TrackingIoDispatcher()
+        val aiCalls = AtomicInteger(0)
+        val enteredProvider = CompletableDeferred<Unit>()
+        val releaseProvider = CompletableDeferred<Result<String>>()
+        val repo = newAiChatRepository(db, ioDispatcher) {
+            aiCalls.incrementAndGet()
+            enteredProvider.complete(Unit)
+            releaseProvider.await()
+        }
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val (vm, store) = createViewModel(repo)
+        val collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+
+        try {
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                vm.uiSnapshotState.value.displayedGeneration == 0L
+            }
+
+            // Part A: Preflight ImportInProgress rejection
+            val pendingSession = (coordinator.beginImport() as ImportBeginResult.Acquired).session
+            vm.sendChatMessage("Blocked during pending import", expectedGeneration = 0L)
+            assertEquals(0, aiCalls.get())
+            assertFalse(vm.isAiLoading.value)
+            assertNull(vm.pendingChatPrompt.value)
+            assertNull(vm.failedChatPrompt.value)
+            assertNull(vm.aiMentorError.value)
+            assertEquals(
+                MutationResult.Rejected.ImportInProgress(ImportPhase.PENDING),
+                vm.lastMutationRejection.value
+            )
+            coordinator.endImportAfterFailureOrCancellation(pendingSession)
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                vm.versionedSnapshotState.value is VersionedSnapshotState.Ready
+            }
+
+            // Part B: Mid-flight import commits gen 0 -> 1 directly on coordinator so repository commit returns StaleGeneration
+            vm.sendChatMessage("Question racing external import", expectedGeneration = 0L)
+            pumpUntil(mainDispatcher, ioDispatcher) { enteredProvider.isCompleted }
+            assertEquals(1, aiCalls.get())
+
+            withContext(Dispatchers.IO) {
+                val externalSession = (coordinator.beginImport() as ImportBeginResult.Acquired).session
+                coordinator.activateImportAndRunTransaction(db, externalSession) {
+                    db.clearAllTables()
+                    seedLocalDataset(db, displayName = "Imported Directly")
+                }
+            }
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                vm.uiSnapshotState.value.displayedGeneration == 1L
+            }
+
+            releaseProvider.complete(Result.success("Late reply that must reject at commit"))
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                !vm.isAiLoading.value && vm.pendingChatPrompt.value == null
+            }
+
+            assertEquals(1, aiCalls.get())
+            assertFalse(vm.isAiLoading.value)
+            assertNull(vm.pendingChatPrompt.value)
+            assertNull(vm.failedChatPrompt.value)
+            assertNull(vm.aiMentorError.value)
+            assertEquals(
+                MutationResult.Rejected.StaleGeneration(expected = 0L, actual = 1L),
+                vm.lastMutationRejection.value
+            )
+            assertTrue(db.chatDao().getAllMessagesSync().isEmpty())
+        } finally {
+            releaseProvider.complete(Result.success("cleanup"))
+            collectJob.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    // Task 0.3A-06: AiMentorUnavailableException retains failed prompt, clears pending, sets unavailable message, and writes no DB rows.
+    @Test
+    fun aiChatLifecycle06_unavailableExceptionRetainsFailedPromptAndSetsStaticMessage() = runBlocking {
+        val db = createDatabase()
+        seedLocalDataset(db)
+        val ioDispatcher = TrackingIoDispatcher()
+        // Uses default fail-closed DisabledAiResponseProvider
+        val repo = StudyRepository(db, ioDispatcher)
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val (vm, store) = createViewModel(repo)
+        val collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+
+        try {
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                vm.uiSnapshotState.value.displayedGeneration == 0L
+            }
+
+            vm.sendChatMessage("  Explain Carnot cycle  ", expectedGeneration = 0L)
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                !vm.isAiLoading.value && vm.aiMentorError.value != null
+            }
+
+            assertFalse(vm.isAiLoading.value)
+            assertNull(vm.pendingChatPrompt.value)
+            assertEquals("Explain Carnot cycle", vm.failedChatPrompt.value)
+            assertEquals(GeminiClient.UNAVAILABLE_MESSAGE, vm.aiMentorError.value)
+            assertNull(vm.lastMutationRejection.value)
+            assertTrue(db.chatDao().getAllMessagesSync().isEmpty())
+        } finally {
+            collectJob.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    // Task 0.3A-07: Generic provider exceptions (thrown or wrapped in Result.failure) are sanitized; raw text never leaks.
+    @Test
+    fun aiChatLifecycle07_genericProviderExceptionsAreSanitizedWithoutLeakingDetails() = runBlocking {
+        val db = createDatabase()
+        seedLocalDataset(db)
+        val ioDispatcher = TrackingIoDispatcher()
+        val secretThrow = "AIzaSecretThrownKey987 internal stacktrace"
+        val secretFailure = "https://internal.proxy/v1?key=SECRET_KEY_VALUE_123"
+        val mode = AtomicInteger(0)
+        val repo = newAiChatRepository(db, ioDispatcher) {
+            when (mode.getAndIncrement()) {
+                0 -> throw IllegalStateException(secretThrow)
+                else -> Result.failure(RuntimeException(secretFailure))
+            }
+        }
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val (vm, store) = createViewModel(repo)
+        val collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+
+        try {
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                vm.uiSnapshotState.value.displayedGeneration == 0L
+            }
+
+            // Part A: Direct thrown RuntimeException from provider
+            vm.sendChatMessage("First secret-leak test", expectedGeneration = 0L)
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                !vm.isAiLoading.value && vm.aiMentorError.value != null
+            }
+
+            val err1 = vm.aiMentorError.value
+            assertEquals(GeminiClient.UNAVAILABLE_MESSAGE, err1)
+            assertFalse(err1!!.contains("AIzaSecretThrownKey987"))
+            assertFalse(err1.contains("IllegalStateException"))
+            assertFalse(err1.contains("internal stacktrace"))
+            assertEquals("First secret-leak test", vm.failedChatPrompt.value)
+            assertNull(vm.pendingChatPrompt.value)
+
+            vm.dismissFailedChatPrompt()
+
+            // Part B: Result.failure carrying sensitive runtime exception message
+            vm.sendChatMessage("Second secret-leak test", expectedGeneration = 0L)
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                !vm.isAiLoading.value && vm.aiMentorError.value != null
+            }
+
+            val err2 = vm.aiMentorError.value
+            assertEquals(GeminiClient.UNAVAILABLE_MESSAGE, err2)
+            assertFalse(err2!!.contains("SECRET_KEY_VALUE_123"))
+            assertFalse(err2.contains("internal.proxy"))
+            assertEquals("Second secret-leak test", vm.failedChatPrompt.value)
+            assertNull(vm.pendingChatPrompt.value)
+            assertTrue(db.chatDao().getAllMessagesSync().isEmpty())
+        } finally {
+            collectJob.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    // Task 0.3A-08: Duplicate sendChatMessage() calls while a request is already loading are rejected cleanly.
+    @Test
+    fun aiChatLifecycle08_duplicateSendWhileLoadingIsRejected() = runBlocking {
+        val db = createDatabase()
+        seedLocalDataset(db)
+        val ioDispatcher = TrackingIoDispatcher()
+        val aiCalls = AtomicInteger(0)
+        val recordedPrompts = Collections.synchronizedList(mutableListOf<String>())
+        val enteredFirst = CompletableDeferred<Unit>()
+        val releaseFirst = CompletableDeferred<Result<String>>()
+        val repo = newAiChatRepository(db, ioDispatcher) { prompt ->
+            aiCalls.incrementAndGet()
+            recordedPrompts.add(prompt)
+            enteredFirst.complete(Unit)
+            releaseFirst.await()
+        }
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val (vm, store) = createViewModel(repo)
+        val collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+
+        try {
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                vm.uiSnapshotState.value.displayedGeneration == 0L
+            }
+
+            vm.sendChatMessage("First active question", expectedGeneration = 0L)
+            vm.sendChatMessage("Immediate duplicate before dispatch", expectedGeneration = 0L)
+            pumpUntil(mainDispatcher, ioDispatcher) { enteredFirst.isCompleted }
+
+            vm.sendChatMessage("Duplicate while suspended", expectedGeneration = 0L)
+            mainDispatcher.scheduler.runCurrent()
+
+            assertEquals(1, aiCalls.get())
+            assertEquals(listOf("First active question"), recordedPrompts.toList())
+            assertEquals("First active question", vm.pendingChatPrompt.value)
+            assertTrue(vm.isAiLoading.value)
+
+            releaseFirst.complete(Result.success("First reply"))
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                !vm.isAiLoading.value && vm.pendingChatPrompt.value == null
+            }
+
+            assertEquals(1, aiCalls.get())
+            val messages = db.chatDao().getAllMessagesSync()
+            assertEquals(2, messages.size)
+            assertEquals("First active question", messages[0].content)
+            assertEquals("First reply", messages[1].content)
+        } finally {
+            releaseFirst.complete(Result.success("cleanup"))
+            collectJob.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    // Task 0.3A-09: sendChatMessage() cannot silently replace an active failedChatPrompt, even after dismissAiMentorError().
+    @Test
+    fun aiChatLifecycle09_noReplaceGuardBlocksNewSendWhileFailedPromptExistsEvenAfterErrorDismissal() = runBlocking {
+        val db = createDatabase()
+        seedLocalDataset(db)
+        val ioDispatcher = TrackingIoDispatcher()
+        val aiCalls = AtomicInteger(0)
+        val repo = newAiChatRepository(db, ioDispatcher) {
+            aiCalls.incrementAndGet()
+            Result.failure(AiMentorUnavailableException())
+        }
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val (vm, store) = createViewModel(repo)
+        val collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+
+        try {
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                vm.uiSnapshotState.value.displayedGeneration == 0L
+            }
+
+            vm.sendChatMessage("Original failed prompt", expectedGeneration = 0L)
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                !vm.isAiLoading.value && vm.failedChatPrompt.value != null
+            }
+            assertEquals(1, aiCalls.get())
+            assertEquals(GeminiClient.UNAVAILABLE_MESSAGE, vm.aiMentorError.value)
+
+            // Part A: With banner visible
+            vm.sendChatMessage("Replacement attempt A", expectedGeneration = 0L)
+            mainDispatcher.scheduler.advanceUntilIdle()
+            assertEquals(1, aiCalls.get())
+            assertEquals("Original failed prompt", vm.failedChatPrompt.value)
+            assertNull(vm.pendingChatPrompt.value)
+            assertFalse(vm.isAiLoading.value)
+            assertEquals(GeminiClient.UNAVAILABLE_MESSAGE, vm.aiMentorError.value)
+
+            // Part B: After dismissing only the error banner
+            vm.dismissAiMentorError()
+            assertNull(vm.aiMentorError.value)
+            assertEquals("Original failed prompt", vm.failedChatPrompt.value)
+
+            vm.sendChatMessage("Replacement attempt B", expectedGeneration = 0L)
+            mainDispatcher.scheduler.advanceUntilIdle()
+            assertEquals(1, aiCalls.get())
+            assertEquals("Original failed prompt", vm.failedChatPrompt.value)
+            assertNull(vm.pendingChatPrompt.value)
+            assertFalse(vm.isAiLoading.value)
+            assertNull(vm.aiMentorError.value)
+            assertTrue(db.chatDao().getAllMessagesSync().isEmpty())
+        } finally {
+            collectJob.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    // Task 0.3A-10: dismissAiMentorError() clears the banner while preserving failedChatPrompt and its captured generation for retry.
+    @Test
+    fun aiChatLifecycle10_dismissAiMentorErrorPreservesRetryablePromptAndGeneration() = runBlocking {
+        val db = createDatabase()
+        seedLocalDataset(db)
+        val ioDispatcher = TrackingIoDispatcher()
+        val aiCalls = AtomicInteger(0)
+        val repo = newAiChatRepository(db, ioDispatcher) { prompt ->
+            if (aiCalls.incrementAndGet() == 1) {
+                Result.failure(AiMentorUnavailableException())
+            } else {
+                Result.success("Answered: $prompt")
+            }
+        }
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val (vm, store) = createViewModel(repo)
+        val collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+
+        try {
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                vm.uiSnapshotState.value.displayedGeneration == 0L
+            }
+
+            vm.sendChatMessage("Retryable physics question", expectedGeneration = 0L)
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                !vm.isAiLoading.value && vm.aiMentorError.value != null
+            }
+
+            vm.dismissAiMentorError()
+            assertNull(vm.aiMentorError.value)
+            assertEquals("Retryable physics question", vm.failedChatPrompt.value)
+            assertFalse(vm.isAiLoading.value)
+
+            vm.retryFailedChatMessage()
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                !vm.isAiLoading.value && vm.pendingChatPrompt.value == null
+            }
+
+            assertEquals(2, aiCalls.get())
+            assertNull(vm.failedChatPrompt.value)
+            assertNull(vm.aiMentorError.value)
+            val messages = db.chatDao().getAllMessagesSync()
+            assertEquals(2, messages.size)
+            assertEquals("Retryable physics question", messages[0].content)
+            assertEquals("Answered: Retryable physics question", messages[1].content)
+        } finally {
+            collectJob.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    // Task 0.3A-11: dismissFailedChatPrompt() clears both failed prompt and error banner, unblocking subsequent sends.
+    @Test
+    fun aiChatLifecycle11_dismissFailedChatPromptClearsStateAndAllowsNewSend() = runBlocking {
+        val db = createDatabase()
+        seedLocalDataset(db)
+        val ioDispatcher = TrackingIoDispatcher()
+        val aiCalls = AtomicInteger(0)
+        val recordedPrompts = Collections.synchronizedList(mutableListOf<String>())
+        val repo = newAiChatRepository(db, ioDispatcher) { prompt ->
+            recordedPrompts.add(prompt)
+            if (aiCalls.incrementAndGet() == 1) {
+                Result.failure(AiMentorUnavailableException())
+            } else {
+                Result.success("Success for $prompt")
+            }
+        }
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val (vm, store) = createViewModel(repo)
+        val collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+
+        try {
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                vm.uiSnapshotState.value.displayedGeneration == 0L
+            }
+
+            vm.sendChatMessage("Abandoned failed prompt", expectedGeneration = 0L)
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                !vm.isAiLoading.value && vm.failedChatPrompt.value != null
+            }
+
+            vm.dismissFailedChatPrompt()
+            assertNull(vm.failedChatPrompt.value)
+            assertNull(vm.aiMentorError.value)
+            assertNull(vm.pendingChatPrompt.value)
+            assertFalse(vm.isAiLoading.value)
+
+            // Retry after discard is a no-op because failed prompt was discarded
+            vm.retryFailedChatMessage()
+            mainDispatcher.scheduler.advanceUntilIdle()
+            assertEquals(1, aiCalls.get())
+
+            // New send is now admitted and succeeds
+            vm.sendChatMessage("Fresh prompt after discard", expectedGeneration = 0L)
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                !vm.isAiLoading.value && vm.pendingChatPrompt.value == null
+            }
+
+            assertEquals(listOf("Abandoned failed prompt", "Fresh prompt after discard"), recordedPrompts.toList())
+            val messages = db.chatDao().getAllMessagesSync()
+            assertEquals(2, messages.size)
+            assertEquals("Fresh prompt after discard", messages[0].content)
+            assertEquals("Success for Fresh prompt after discard", messages[1].content)
+        } finally {
+            collectJob.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    // Task 0.3A-12: Successful retry uses the captured pre-failure generation and clears pending/failed/error states.
+    @Test
+    fun aiChatLifecycle12_successfulRetryUsesCapturedGeneration() = runBlocking {
+        val db = createDatabase()
+        seedLocalDataset(db)
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        // Advance database generation to 1L before failure so retry proves captured generation = 1L (not hardcoded 0L)
+        val session = (coordinator.beginImport() as ImportBeginResult.Acquired).session
+        coordinator.activateImportAndRunTransaction(db, session) {
+            db.clearAllTables()
+            seedLocalDataset(db, displayName = "Gen1 User")
+        }
+        assertEquals(1L, coordinator.dbGeneration.value)
+
+        val ioDispatcher = TrackingIoDispatcher()
+        val aiCalls = AtomicInteger(0)
+        val recordedPrompts = Collections.synchronizedList(mutableListOf<String>())
+        val enteredRetry = CompletableDeferred<Unit>()
+        val releaseRetry = CompletableDeferred<Result<String>>()
+        val repo = newAiChatRepository(db, ioDispatcher) { prompt ->
+            recordedPrompts.add(prompt)
+            if (aiCalls.incrementAndGet() == 1) {
+                Result.failure(AiMentorUnavailableException())
+            } else {
+                enteredRetry.complete(Unit)
+                releaseRetry.await()
+            }
+        }
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val (vm, store) = createViewModel(repo)
+        val collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+
+        try {
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                vm.uiSnapshotState.value.displayedGeneration == 1L
+            }
+
+            vm.sendChatMessage("Gen 1 question", expectedGeneration = 1L)
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                !vm.isAiLoading.value && vm.failedChatPrompt.value != null
+            }
+            assertEquals("Gen 1 question", vm.failedChatPrompt.value)
+            assertEquals(GeminiClient.UNAVAILABLE_MESSAGE, vm.aiMentorError.value)
+
+            vm.retryFailedChatMessage()
+
+            // Synchronous transition from failed -> pending before coroutine body resumes
+            assertNull(vm.failedChatPrompt.value)
+            assertNull(vm.aiMentorError.value)
+            assertEquals("Gen 1 question", vm.pendingChatPrompt.value)
+            assertTrue(vm.isAiLoading.value)
+
+            pumpUntil(mainDispatcher, ioDispatcher) { enteredRetry.isCompleted }
+            releaseRetry.complete(Result.success("Gen 1 answer"))
+
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                !vm.isAiLoading.value && vm.pendingChatPrompt.value == null
+            }
+
+            assertEquals(listOf("Gen 1 question", "Gen 1 question"), recordedPrompts.toList())
+            assertNull(vm.pendingChatPrompt.value)
+            assertNull(vm.failedChatPrompt.value)
+            assertNull(vm.aiMentorError.value)
+            assertNull(vm.lastMutationRejection.value)
+
+            val messages = db.chatDao().getAllMessagesSync()
+            assertEquals(2, messages.size)
+            assertEquals("Gen 1 question", messages[0].content)
+            assertEquals("Gen 1 answer", messages[1].content)
+        } finally {
+            releaseRetry.complete(Result.success("cleanup"))
+            collectJob.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    // Task 0.3A-13: Duplicate retryFailedChatMessage() invocations while retry is in flight are rejected.
+    @Test
+    fun aiChatLifecycle13_duplicateRetryWhileInFlightIsRejected() = runBlocking {
+        val db = createDatabase()
+        seedLocalDataset(db)
+        val ioDispatcher = TrackingIoDispatcher()
+        val aiCalls = AtomicInteger(0)
+        val enteredRetry = CompletableDeferred<Unit>()
+        val releaseRetry = CompletableDeferred<Result<String>>()
+        val repo = newAiChatRepository(db, ioDispatcher) {
+            when (aiCalls.incrementAndGet()) {
+                1 -> Result.failure(AiMentorUnavailableException())
+                2 -> {
+                    enteredRetry.complete(Unit)
+                    releaseRetry.await()
+                }
+                else -> Result.success("Unexpected extra retry call")
+            }
+        }
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val (vm, store) = createViewModel(repo)
+        val collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+
+        try {
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                vm.uiSnapshotState.value.displayedGeneration == 0L
+            }
+
+            vm.sendChatMessage("Flaky question", expectedGeneration = 0L)
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                !vm.isAiLoading.value && vm.failedChatPrompt.value != null
+            }
+
+            vm.retryFailedChatMessage()
+            vm.retryFailedChatMessage()
+            pumpUntil(mainDispatcher, ioDispatcher) { enteredRetry.isCompleted }
+            vm.retryFailedChatMessage()
+            mainDispatcher.scheduler.runCurrent()
+
+            assertEquals(2, aiCalls.get())
+            assertEquals("Flaky question", vm.pendingChatPrompt.value)
+            assertNull(vm.failedChatPrompt.value)
+            assertTrue(vm.isAiLoading.value)
+
+            releaseRetry.complete(Result.success("Recovered reply"))
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                !vm.isAiLoading.value && vm.pendingChatPrompt.value == null
+            }
+
+            assertEquals(2, aiCalls.get())
+            assertEquals(2, db.chatDao().getAllMessagesSync().size)
+        } finally {
+            releaseRetry.complete(Result.success("cleanup"))
+            collectJob.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    // Task 0.3A-14: Repeated retry failures continue retaining failedChatPrompt and UNAVAILABLE_MESSAGE until succeeded.
+    @Test
+    fun aiChatLifecycle14_repeatedRetryFailureRetainsFailedPromptUntilEventualSuccess() = runBlocking {
+        val db = createDatabase()
+        seedLocalDataset(db)
+        val ioDispatcher = TrackingIoDispatcher()
+        val aiCalls = AtomicInteger(0)
+        val repo = newAiChatRepository(db, ioDispatcher) { prompt ->
+            when (aiCalls.incrementAndGet()) {
+                1, 2 -> Result.failure(AiMentorUnavailableException())
+                else -> Result.success("Success on attempt 3 for $prompt")
+            }
+        }
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val (vm, store) = createViewModel(repo)
+        val collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+
+        try {
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                vm.uiSnapshotState.value.displayedGeneration == 0L
+            }
+
+            vm.sendChatMessage("Persistent question", expectedGeneration = 0L)
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                !vm.isAiLoading.value && vm.failedChatPrompt.value != null
+            }
+            assertEquals("Persistent question", vm.failedChatPrompt.value)
+            assertEquals(GeminiClient.UNAVAILABLE_MESSAGE, vm.aiMentorError.value)
+
+            // Retry #1 also fails -> failed prompt and banner restored
+            vm.retryFailedChatMessage()
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                !vm.isAiLoading.value && vm.failedChatPrompt.value != null
+            }
+            assertEquals(2, aiCalls.get())
+            assertNull(vm.pendingChatPrompt.value)
+            assertEquals("Persistent question", vm.failedChatPrompt.value)
+            assertEquals(GeminiClient.UNAVAILABLE_MESSAGE, vm.aiMentorError.value)
+            assertTrue(db.chatDao().getAllMessagesSync().isEmpty())
+
+            // Retry #2 succeeds cleanly
+            vm.retryFailedChatMessage()
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                !vm.isAiLoading.value && vm.pendingChatPrompt.value == null
+            }
+            assertEquals(3, aiCalls.get())
+            assertNull(vm.failedChatPrompt.value)
+            assertNull(vm.aiMentorError.value)
+            val messages = db.chatDao().getAllMessagesSync()
+            assertEquals(2, messages.size)
+            assertEquals("Success on attempt 3 for Persistent question", messages[1].content)
+        } finally {
+            collectJob.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    // Task 0.3A-15: Cross-generation stale retry is rejected without calling repository, covering both preflight and locked generation mismatch.
+    @Test
+    fun aiChatLifecycle15_crossGenerationStaleRetryRejectsWithoutCallingRepository() = runBlocking {
+        val db = createDatabase()
+        seedLocalDataset(db)
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        val ioDispatcher = TrackingIoDispatcher()
+        val aiCalls = AtomicInteger(0)
+        val enteredProvider = CompletableDeferred<Unit>()
+        val releaseProvider = CompletableDeferred<Result<String>>()
+        val repo = newAiChatRepository(db, ioDispatcher) {
+            aiCalls.incrementAndGet()
+            enteredProvider.complete(Unit)
+            releaseProvider.await()
+        }
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val (vm, store) = createViewModel(repo)
+        val collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+
+        try {
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                vm.uiSnapshotState.value.displayedGeneration == 0L
+            }
+
+            // Start chat at gen=0L; external coordinator import advances gen 0 -> 1 before provider fails.
+            vm.sendChatMessage("Stale retry prompt", expectedGeneration = 0L)
+            pumpUntil(mainDispatcher, ioDispatcher) { enteredProvider.isCompleted }
+
+            withContext(Dispatchers.IO) {
+                val session = (coordinator.beginImport() as ImportBeginResult.Acquired).session
+                coordinator.activateImportAndRunTransaction(db, session) {
+                    db.clearAllTables()
+                    seedLocalDataset(db, displayName = "External Gen 1")
+                }
+            }
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                vm.uiSnapshotState.value.displayedGeneration == 1L
+            }
+
+            releaseProvider.complete(Result.failure(AiMentorUnavailableException()))
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                !vm.isAiLoading.value && vm.failedChatPrompt.value != null
+            }
+            assertEquals(1, aiCalls.get())
+            assertEquals("Stale retry prompt", vm.failedChatPrompt.value)
+
+            // Part A: retryFailedChatMessage() using captured failedGen=0L hits preflight mismatch against Ready(1L)
+            vm.retryFailedChatMessage()
+            mainDispatcher.scheduler.advanceUntilIdle()
+            assertEquals(1, aiCalls.get())
+            assertEquals(
+                MutationResult.Rejected.StaleGeneration(expected = 0L, actual = 1L),
+                vm.lastMutationRejection.value
+            )
+
+            // Part B: retryFailedChatMessage(expectedGeneration = 1L) passes preflight for Ready(1L),
+            // hits locked readySnapshot.generation != currentFailedGen, clears stale failed state, and rejects.
+            vm.retryFailedChatMessage(expectedGeneration = 1L)
+            mainDispatcher.scheduler.advanceUntilIdle()
+            assertEquals(1, aiCalls.get())
+            assertNull(vm.failedChatPrompt.value)
+            assertNull(vm.aiMentorError.value)
+            assertNull(vm.pendingChatPrompt.value)
+            assertFalse(vm.isAiLoading.value)
+            assertEquals(
+                MutationResult.Rejected.StaleGeneration(expected = 0L, actual = 1L),
+                vm.lastMutationRejection.value
+            )
+            assertTrue(db.chatDao().getAllMessagesSync().isEmpty())
+        } finally {
+            releaseProvider.complete(Result.failure(AiMentorUnavailableException()))
+            collectJob.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    // Task 0.3A-16: Committed ViewModel import invalidates in-flight chat requests via aiStateEpoch and suppresses late completions/failures.
+    @Test
+    fun aiChatLifecycle16_importInvalidatesInFlightChatAndSuppressesLateFailureAndCompletion() = runBlocking {
+        // Sub-case A: Late provider failure after ViewModel import commit cannot restore failedChatPrompt or aiMentorError
+        run {
+            val db = createDatabase()
+            seedLocalDataset(db)
+            val ioDispatcher = TrackingIoDispatcher()
+            val enteredChat = CompletableDeferred<Unit>()
+            val releaseChat = CompletableDeferred<Result<String>>()
+            val chatProviderExited = CompletableDeferred<Unit>()
+            val repo = newAiChatRepository(db, ioDispatcher) {
+                try {
+                    withContext(NonCancellable) {
+                        enteredChat.complete(Unit)
+                        releaseChat.await()
+                    }
+                } finally {
+                    chatProviderExited.complete(Unit)
+                }
+            }
+            val mainDispatcher = StandardTestDispatcher()
+            Dispatchers.setMain(mainDispatcher)
+            val (vm, store) = createViewModel(repo)
+            val collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+
+            try {
+                pumpUntil(mainDispatcher, ioDispatcher) {
+                    vm.uiSnapshotState.value.displayedGeneration == 0L
+                }
+
+                vm.sendChatMessage("In-flight before import (late failure)", expectedGeneration = 0L)
+                pumpUntil(mainDispatcher, ioDispatcher) { enteredChat.isCompleted }
+                assertTrue(vm.isAiLoading.value)
+                assertEquals("In-flight before import (late failure)", vm.pendingChatPrompt.value)
+
+                val uri = VmTestSafDocumentsProvider.putDocument(
+                    docId = "chat_invalidation_fail",
+                    displayName = "chat_invalidation_fail.json",
+                    content = buildValidBackupJson(profileName = "PostImport User A").toByteArray()
+                )
+                vm.stageImportFromUri(uri)
+                pumpUntil(mainDispatcher, ioDispatcher) { vm.importUiState.value is StudyImportUiState.PreviewReady }
+
+                vm.confirmStagedImport(expectedGeneration = 0L)
+                pumpUntil(mainDispatcher, ioDispatcher) {
+                    vm.importUiState.value is StudyImportUiState.Succeeded &&
+                        vm.uiSnapshotState.value.displayedGeneration == 1L
+                }
+
+                assertFalse(vm.isAiLoading.value)
+                assertNull(vm.pendingChatPrompt.value)
+                assertNull(vm.failedChatPrompt.value)
+                assertNull(vm.aiMentorError.value)
+
+                // Release old provider with failure; epoch guard must suppress any UI error/failed prompt restoration
+                releaseChat.complete(Result.failure(AiMentorUnavailableException()))
+                withTimeout(5_000L) { chatProviderExited.await() }
+                mainDispatcher.scheduler.advanceUntilIdle()
+
+                assertFalse(vm.isAiLoading.value)
+                assertNull(vm.pendingChatPrompt.value)
+                assertNull(vm.failedChatPrompt.value)
+                assertNull(vm.aiMentorError.value)
+                assertEquals(
+                    listOf("Explain Lac Operon inducers"),
+                    db.chatDao().getAllMessagesSync().map { it.content }
+                )
+            } finally {
+                releaseChat.complete(Result.failure(AiMentorUnavailableException()))
+                collectJob.cancelAndJoin()
+                store.clear()
+                Dispatchers.resetMain()
+            }
+        }
+
+        // Sub-case B: Late provider success after ViewModel import commit suppresses recordMutationOutcome and writes nothing
+        run {
+            val db = createDatabase()
+            seedLocalDataset(db)
+            val ioDispatcher = TrackingIoDispatcher()
+            val enteredChat = CompletableDeferred<Unit>()
+            val releaseChat = CompletableDeferred<Result<String>>()
+            val chatProviderExited = CompletableDeferred<Unit>()
+            val repo = newAiChatRepository(db, ioDispatcher) {
+                try {
+                    withContext(NonCancellable) {
+                        enteredChat.complete(Unit)
+                        releaseChat.await()
+                    }
+                } finally {
+                    chatProviderExited.complete(Unit)
+                }
+            }
+            val mainDispatcher = StandardTestDispatcher()
+            Dispatchers.setMain(mainDispatcher)
+            val (vm, store) = createViewModel(repo)
+            val collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+
+            try {
+                pumpUntil(mainDispatcher, ioDispatcher) {
+                    vm.uiSnapshotState.value.displayedGeneration == 0L
+                }
+
+                vm.sendChatMessage("In-flight before import (late success)", expectedGeneration = 0L)
+                pumpUntil(mainDispatcher, ioDispatcher) { enteredChat.isCompleted }
+
+                val uri = VmTestSafDocumentsProvider.putDocument(
+                    docId = "chat_invalidation_success",
+                    displayName = "chat_invalidation_success.json",
+                    content = buildValidBackupJson(profileName = "PostImport User B").toByteArray()
+                )
+                vm.stageImportFromUri(uri)
+                pumpUntil(mainDispatcher, ioDispatcher) { vm.importUiState.value is StudyImportUiState.PreviewReady }
+
+                vm.confirmStagedImport(expectedGeneration = 0L)
+                pumpUntil(mainDispatcher, ioDispatcher) {
+                    vm.importUiState.value is StudyImportUiState.Succeeded &&
+                        vm.uiSnapshotState.value.displayedGeneration == 1L
+                }
+
+                releaseChat.complete(Result.success("Stale reply from gen 0"))
+                withTimeout(5_000L) { chatProviderExited.await() }
+                mainDispatcher.scheduler.advanceUntilIdle()
+
+                assertFalse(vm.isAiLoading.value)
+                assertNull(vm.pendingChatPrompt.value)
+                assertNull(vm.failedChatPrompt.value)
+                assertNull(vm.aiMentorError.value)
+                assertNull(vm.lastMutationRejection.value)
+                assertEquals(
+                    listOf("Explain Lac Operon inducers"),
+                    db.chatDao().getAllMessagesSync().map { it.content }
+                )
+            } finally {
+                releaseChat.complete(Result.success("cleanup"))
+                collectJob.cancelAndJoin()
+                store.clear()
+                Dispatchers.resetMain()
+            }
+        }
+    }
+
+    // Task 0.3A-17: External generation advance while idle clears an obsolete pre-import failedChatPrompt and aiMentorError.
+    @Test
+    fun aiChatLifecycle17_externalGenerationAdvanceClearsObsoleteFailedPrompt() = runBlocking {
+        val db = createDatabase()
+        seedLocalDataset(db)
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        val ioDispatcher = TrackingIoDispatcher()
+        val aiCalls = AtomicInteger(0)
+        val repo = newAiChatRepository(db, ioDispatcher) { prompt ->
+            if (aiCalls.incrementAndGet() == 1) {
+                Result.failure(AiMentorUnavailableException())
+            } else {
+                Result.success("Post-import reply for $prompt")
+            }
+        }
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val (vm, store) = createViewModel(repo)
+        val collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+
+        try {
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                vm.uiSnapshotState.value.displayedGeneration == 0L
+            }
+
+            vm.sendChatMessage("Pre-import obsolete question", expectedGeneration = 0L)
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                !vm.isAiLoading.value && vm.failedChatPrompt.value != null
+            }
+            assertEquals("Pre-import obsolete question", vm.failedChatPrompt.value)
+            assertEquals(GeminiClient.UNAVAILABLE_MESSAGE, vm.aiMentorError.value)
+
+            // Advance generation externally via coordinator (bypassing ViewModel import path)
+            withContext(Dispatchers.IO) {
+                val session = (coordinator.beginImport() as ImportBeginResult.Acquired).session
+                coordinator.activateImportAndRunTransaction(db, session) {
+                    db.clearAllTables()
+                    seedLocalDataset(db, displayName = "Externally Imported User")
+                }
+            }
+
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                vm.uiSnapshotState.value.displayedGeneration == 1L &&
+                    vm.failedChatPrompt.value == null &&
+                    vm.aiMentorError.value == null
+            }
+
+            assertNull(vm.failedChatPrompt.value)
+            assertNull(vm.aiMentorError.value)
+            assertNull(vm.pendingChatPrompt.value)
+
+            // Sending on the new generation is now unblocked
+            vm.sendChatMessage("New gen 1 question", expectedGeneration = 1L)
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                !vm.isAiLoading.value && vm.pendingChatPrompt.value == null
+            }
+
+            assertEquals(2, aiCalls.get())
+            val messages = db.chatDao().getAllMessagesSync()
+            assertEquals(2, messages.size)
+            assertEquals("New gen 1 question", messages[0].content)
+            assertEquals("Post-import reply for New gen 1 question", messages[1].content)
+        } finally {
+            collectJob.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    // Task 0.3A-18: clearChat() rejection preserves failed state; successful clearChat() cancels active work and resets all chat state.
+    @Test
+    fun aiChatLifecycle18_clearChatRejectionPreservesFailedStateAndSuccessResetsAllChatState() = runBlocking {
+        val db = createDatabase()
+        seedLocalDataset(db)
+        db.withTransaction {
+            db.chatDao().insertMessage(ChatMessageEntity(role = "user", content = "Saved msg", timestamp = 1_000L))
+        }
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        val ioDispatcher = TrackingIoDispatcher()
+        val aiCalls = AtomicInteger(0)
+        val enteredSecondSend = CompletableDeferred<Unit>()
+        val releaseSecondSend = CompletableDeferred<Result<String>>()
+        val secondSendCancelled = CompletableDeferred<Unit>()
+        val repo = newAiChatRepository(db, ioDispatcher) {
+            if (aiCalls.incrementAndGet() == 1) {
+                Result.failure(AiMentorUnavailableException())
+            } else {
+                enteredSecondSend.complete(Unit)
+                try {
+                    releaseSecondSend.await()
+                } catch (ce: CancellationException) {
+                    secondSendCancelled.complete(Unit)
+                    throw ce
+                }
+            }
+        }
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val (vm, store) = createViewModel(repo)
+        val collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+
+        try {
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                vm.uiSnapshotState.value.displayedGeneration == 0L
+            }
+
+            vm.sendChatMessage("Failed before clearChat", expectedGeneration = 0L)
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                !vm.isAiLoading.value && vm.failedChatPrompt.value != null
+            }
+
+            // Part A: Preflight StaleGeneration rejection on clearChat preserves failed state & DB chat history
+            vm.clearChat(expectedGeneration = 999L)
+            assertEquals(
+                MutationResult.Rejected.StaleGeneration(expected = 999L, actual = 0L),
+                vm.lastMutationRejection.value
+            )
+            assertEquals("Failed before clearChat", vm.failedChatPrompt.value)
+            assertEquals(GeminiClient.UNAVAILABLE_MESSAGE, vm.aiMentorError.value)
+            assertEquals(1, db.chatDao().getAllMessagesSync().size)
+
+            // Part B: Async repository rejection on clearChat preserves failed state
+            val gateArmed = AtomicBoolean(true)
+            var pendingImportForClear: com.example.data.db.ImportSession? = null
+            ioDispatcher.onBeforeDispatch = {
+                if (gateArmed.compareAndSet(true, false)) {
+                    pendingImportForClear = (coordinator.beginImport() as ImportBeginResult.Acquired).session
+                }
+            }
+            vm.clearChat(expectedGeneration = 0L)
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                vm.lastMutationRejection.value == MutationResult.Rejected.ImportInProgress(ImportPhase.PENDING)
+            }
+            ioDispatcher.onBeforeDispatch = null
+            assertEquals("Failed before clearChat", vm.failedChatPrompt.value)
+            assertEquals(GeminiClient.UNAVAILABLE_MESSAGE, vm.aiMentorError.value)
+            assertEquals(1, db.chatDao().getAllMessagesSync().size)
+            coordinator.endImportAfterFailureOrCancellation(checkNotNull(pendingImportForClear))
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                vm.versionedSnapshotState.value is VersionedSnapshotState.Ready
+            }
+
+            // Part C: Successful clearChat resets failed state, error banner, and DB chat history
+            vm.clearChat(expectedGeneration = 0L)
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                db.chatDao().getAllMessagesSync().isEmpty() && vm.failedChatPrompt.value == null
+            }
+            assertNull(vm.failedChatPrompt.value)
+            assertNull(vm.pendingChatPrompt.value)
+            assertNull(vm.aiMentorError.value)
+            assertFalse(vm.isAiLoading.value)
+            assertNull(vm.lastMutationRejection.value)
+
+            // Part D: Successful clearChat while a new chat request is in flight cancels it and resets pending state
+            vm.sendChatMessage("In-flight interrupted by clearChat", expectedGeneration = 0L)
+            pumpUntil(mainDispatcher, ioDispatcher) { enteredSecondSend.isCompleted }
+            assertEquals("In-flight interrupted by clearChat", vm.pendingChatPrompt.value)
+            assertTrue(vm.isAiLoading.value)
+
+            vm.clearChat(expectedGeneration = 0L)
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                secondSendCancelled.isCompleted && !vm.isAiLoading.value && vm.pendingChatPrompt.value == null
+            }
+            assertNull(vm.pendingChatPrompt.value)
+            assertNull(vm.failedChatPrompt.value)
+            assertNull(vm.aiMentorError.value)
+            assertFalse(vm.isAiLoading.value)
+        } finally {
+            ioDispatcher.onBeforeDispatch = null
+            releaseSecondSend.complete(Result.success("cleanup"))
+            collectJob.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    // Task 0.3A-19: Cancellation cleans up without error/failed prompt, and combined isAiLoading stays true while either chat or backlog plan is active.
+    @Test
+    fun aiChatLifecycle19_cancellationCleanupAndConcurrentPlanChatLoadingIsolation() = runBlocking {
+        // Part A: ViewModel cancellation via onCleared() cleans pending state without creating failedPrompt or aiMentorError
+        run {
+            val db = createDatabase()
+            seedLocalDataset(db)
+            val ioDispatcher = TrackingIoDispatcher()
+            val enteredAi = CompletableDeferred<Unit>()
+            val cancelledInProvider = CompletableDeferred<Unit>()
+            val repo = newAiChatRepository(db, ioDispatcher) {
+                enteredAi.complete(Unit)
+                try {
+                    awaitCancellation()
+                } finally {
+                    cancelledInProvider.complete(Unit)
+                }
+            }
+            val mainDispatcher = StandardTestDispatcher()
+            Dispatchers.setMain(mainDispatcher)
+            val (vm, store) = createViewModel(repo)
+            val collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+
+            try {
+                pumpUntil(mainDispatcher, ioDispatcher) {
+                    vm.uiSnapshotState.value.displayedGeneration == 0L
+                }
+
+                vm.sendChatMessage("Cancelled via onCleared", expectedGeneration = 0L)
+                pumpUntil(mainDispatcher, ioDispatcher) { enteredAi.isCompleted }
+                assertTrue(vm.isAiLoading.value)
+                assertEquals("Cancelled via onCleared", vm.pendingChatPrompt.value)
+
+                store.clear()
+                withTimeout(5_000L) { cancelledInProvider.await() }
+                mainDispatcher.scheduler.advanceUntilIdle()
+
+                assertFalse(vm.isAiLoading.value)
+                assertNull(vm.pendingChatPrompt.value)
+                assertNull(vm.failedChatPrompt.value)
+                assertNull(vm.aiMentorError.value)
+                assertTrue(db.chatDao().getAllMessagesSync().isEmpty())
+            } finally {
+                collectJob.cancelAndJoin()
+                store.clear()
+                Dispatchers.resetMain()
+            }
+        }
+
+        // Part B: Concurrent backlog-plan and chat loading isolation (both finish-order directions)
+        run {
+            val db = createDatabase()
+            seedLocalDataset(db)
+            val ioDispatcher = TrackingIoDispatcher()
+            val pauseNextPlanDispatch = AtomicBoolean(false)
+            val enteredPlan = CompletableDeferred<Unit>()
+            val releasePlan = CompletableDeferred<Unit>()
+            ioDispatcher.onBeforeDispatch = {
+                if (pauseNextPlanDispatch.compareAndSet(true, false)) {
+                    enteredPlan.complete(Unit)
+                    releasePlan.await()
+                }
+            }
+
+            val enteredChat = CompletableDeferred<Unit>()
+            val releaseChat = CompletableDeferred<Result<String>>()
+            val repo = newAiChatRepository(db, ioDispatcher) {
+                enteredChat.complete(Unit)
+                releaseChat.await()
+            }
+            val mainDispatcher = StandardTestDispatcher()
+            Dispatchers.setMain(mainDispatcher)
+            val (vm, store) = createViewModel(repo)
+            val collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+
+            try {
+                pumpUntil(mainDispatcher, ioDispatcher) {
+                    vm.uiSnapshotState.value.displayedGeneration == 0L
+                }
+
+                // Launch backlog plan generation (paused on ioDispatcher), then launch chat concurrently
+                pauseNextPlanDispatch.set(true)
+                vm.generateBacklogRecoveryPlan(expectedGeneration = 0L)
+                mainDispatcher.scheduler.runCurrent()
+                withTimeout(5_000L) { enteredPlan.await() }
+                assertTrue(vm.isAiLoading.value)
+
+                // Plan loading must NOT block sendChatMessage()
+                vm.sendChatMessage("Concurrent chat during plan", expectedGeneration = 0L)
+                assertEquals("Concurrent chat during plan", vm.pendingChatPrompt.value)
+                assertTrue(vm.isAiLoading.value)
+                pumpUntil(mainDispatcher, ioDispatcher) { enteredChat.isCompleted }
+
+                // Complete backlog plan FIRST while chat is still suspended -> isAiLoading stays true
+                releasePlan.complete(Unit)
+                pumpUntil(mainDispatcher, ioDispatcher) { vm.generatedRecoveryPlan.value != null }
+                assertTrue(vm.isAiLoading.value)
+                assertEquals("Concurrent chat during plan", vm.pendingChatPrompt.value)
+
+                // Now complete chat -> isAiLoading becomes false
+                releaseChat.complete(Result.success("Concurrent chat reply"))
+                pumpUntil(mainDispatcher, ioDispatcher) {
+                    !vm.isAiLoading.value && vm.pendingChatPrompt.value == null
+                }
+                assertFalse(vm.isAiLoading.value)
+                assertNull(vm.pendingChatPrompt.value)
+                assertNull(vm.aiMentorError.value)
+            } finally {
+                ioDispatcher.onBeforeDispatch = null
+                releasePlan.complete(Unit)
+                releaseChat.complete(Result.success("cleanup"))
+                collectJob.cancelAndJoin()
+                store.clear()
+                Dispatchers.resetMain()
+            }
         }
     }
 
