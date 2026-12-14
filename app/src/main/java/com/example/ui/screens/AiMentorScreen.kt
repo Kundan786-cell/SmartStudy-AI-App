@@ -33,7 +33,6 @@ import com.example.ui.theme.CyanSecondary
 import com.example.ui.theme.IndigoPrimary
 import com.example.ui.theme.StatusCritical
 import com.example.ui.theme.StatusWarning
-import kotlinx.coroutines.launch
 
 @Composable
 fun AiMentorScreen(
@@ -53,7 +52,6 @@ fun AiMentorScreen(
 ) {
     var inputText by rememberSaveable { mutableStateOf("") }
     val listState = rememberLazyListState()
-    val coroutineScope = rememberCoroutineScope()
 
     val hasPendingPrompt = pendingChatPrompt != null
     val hasFailedPrompt = failedChatPrompt != null
@@ -360,7 +358,7 @@ fun AiMentorScreen(
                                         )
                                         val pendingCd = stringResource(R.string.ai_mentor_pending_cd)
                                         Row(
-                                            modifier = Modifier.semantics {
+                                            modifier = Modifier.semantics(mergeDescendants = true) {
                                                 contentDescription = pendingCd
                                             },
                                             verticalAlignment = Alignment.CenterVertically,
@@ -429,7 +427,7 @@ fun AiMentorScreen(
                         item(key = "failed_prompt_card") {
                             AiMentorFailedPromptCard(
                                 failedChatPrompt = failedChatPrompt,
-                                isActionEnabled = !isAiLoading && !hasPendingPrompt,
+                                isActionEnabled = !isAiLoading && !hasPendingPrompt && !isImportInProgress,
                                 onRetryFailedMessage = onRetryFailedMessage,
                                 onDismissFailedPrompt = onDismissFailedPrompt,
                                 horizontalPadding = 0.dp
@@ -441,7 +439,7 @@ fun AiMentorScreen(
                 if (!isCompactHeight && failedChatPrompt != null) {
                     AiMentorFailedPromptCard(
                         failedChatPrompt = failedChatPrompt,
-                        isActionEnabled = !isAiLoading && !hasPendingPrompt,
+                        isActionEnabled = !isAiLoading && !hasPendingPrompt && !isImportInProgress,
                         onRetryFailedMessage = onRetryFailedMessage,
                         onDismissFailedPrompt = onDismissFailedPrompt
                     )
@@ -509,11 +507,6 @@ fun AiMentorScreen(
                                     val query = inputText
                                     inputText = ""
                                     onSendMessage(query)
-                                    coroutineScope.launch {
-                                        if (messages.isNotEmpty()) {
-                                            listState.animateScrollToItem(messages.size - 1)
-                                        }
-                                    }
                                 }
                             },
                             modifier = Modifier

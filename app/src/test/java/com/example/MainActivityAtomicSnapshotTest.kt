@@ -51,6 +51,7 @@ import com.example.data.db.DatabaseCoordinatorRegistry
 import com.example.data.db.DatabaseMutationCoordinator
 import com.example.data.db.ImportBeginResult
 import com.example.data.db.ImportPhase
+import com.example.data.db.ImportSession
 import com.example.data.db.MutationResult
 import com.example.data.model.BacklogEntity
 import com.example.data.model.ChapterEntity
@@ -1755,8 +1756,15 @@ class MainActivityAtomicSnapshotTest {
         composeTestRule.waitForIdle()
 
         composeTestRule.onNodeWithTag("ai_mentor_pending_prompt_card").assertIsDisplayed()
-        composeTestRule.onNodeWithContentDescription("Message sending in progress", useUnmergedTree = true)
+        val pendingCdNode = composeTestRule
+            .onNodeWithContentDescription("Message sending in progress")
             .assertIsDisplayed()
+            .fetchSemanticsNode()
+        val pendingMergedTextNode = composeTestRule
+            .onNodeWithText("Sending…")
+            .assertIsDisplayed()
+            .fetchSemanticsNode()
+        assertEquals(pendingCdNode.id, pendingMergedTextNode.id)
         composeTestRule.onNodeWithText("Sending…", useUnmergedTree = true).assertIsDisplayed()
 
         val firstChip = composeTestRule.onNodeWithText("Lenz's Law & Faraday JEE problems")
@@ -1785,6 +1793,9 @@ class MainActivityAtomicSnapshotTest {
             }
         )
         val (vm, store) = createViewModel(repo)
+
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        var activeImportSession: ImportSession? = null
 
         try {
             composeTestRule.setContent {
@@ -1815,7 +1826,8 @@ class MainActivityAtomicSnapshotTest {
                         onDismissError = { vm.dismissAiMentorError() },
                         onDismissFailedPrompt = { vm.dismissFailedChatPrompt() },
                         onClearChat = {},
-                        isAiAvailable = true
+                        isAiAvailable = true,
+                        isImportInProgress = uiState.isImportInProgress
                     )
                 }
             }
@@ -1850,7 +1862,35 @@ class MainActivityAtomicSnapshotTest {
             assertEquals("Lenz's Law & Faraday JEE problems", vm.failedChatPrompt.value)
             composeTestRule.onNodeWithTag("ai_mentor_failed_prompt_card").assertIsDisplayed()
             assertEquals(1, db.chatDao().getAllMessagesSync().size)
+
+            // Active import disables Retry & Discard while preserving failed recovery state
+            val session = (coordinator.beginImport() as ImportBeginResult.Acquired).session
+            activeImportSession = session
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.uiSnapshotState.value.isImportInProgress
+            }
+            composeTestRule.waitForIdle()
+
+            composeTestRule.onNodeWithTag("ai_mentor_retry_button").assertIsNotEnabled()
+            composeTestRule.onNodeWithTag("ai_mentor_discard_button").assertIsNotEnabled()
+            composeTestRule.onNodeWithText("Waiting for backup restore to finish before sending.")
+                .assertIsDisplayed()
+
+            coordinator.endImportAfterFailureOrCancellation(session)
+            activeImportSession = null
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                !vm.uiSnapshotState.value.isImportInProgress
+            }
+            composeTestRule.waitForIdle()
+
+            composeTestRule.onNodeWithTag("ai_mentor_retry_button").assertIsEnabled()
+            composeTestRule.onNodeWithTag("ai_mentor_discard_button").assertIsEnabled()
         } finally {
+            activeImportSession?.let { session ->
+                runCatching { coordinator.endImportAfterFailureOrCancellation(session) }
+            }
             store.clear()
         }
     }
@@ -1942,6 +1982,7 @@ class MainActivityAtomicSnapshotTest {
             }
         )
         val (vm, store) = createViewModel(repo)
+        var activeImportSession: ImportSession? = null
 
         try {
             composeTestRule.setContent {
@@ -1990,6 +2031,7 @@ class MainActivityAtomicSnapshotTest {
 
             // Begin active import -> sending & chips disabled, notice shown, draft preserved, 0 provider calls
             val session = (coordinator.beginImport() as ImportBeginResult.Acquired).session
+            activeImportSession = session
             composeTestRule.waitUntil(timeoutMillis = 5_000L) {
                 Shadows.shadowOf(Looper.getMainLooper()).idle()
                 vm.uiSnapshotState.value.isImportInProgress
@@ -2007,6 +2049,7 @@ class MainActivityAtomicSnapshotTest {
 
             // Ending import restores send eligibility while keeping the draft intact
             coordinator.endImportAfterFailureOrCancellation(session)
+            activeImportSession = null
             composeTestRule.waitUntil(timeoutMillis = 5_000L) {
                 Shadows.shadowOf(Looper.getMainLooper()).idle()
                 !vm.uiSnapshotState.value.isImportInProgress
@@ -2018,6 +2061,9 @@ class MainActivityAtomicSnapshotTest {
             composeTestRule.onNodeWithTag("send_chat_button").assertIsEnabled()
             composeTestRule.onAllNodesWithTag("ai_mentor_send_blocked_notice").assertCountEquals(0)
         } finally {
+            activeImportSession?.let { session ->
+                runCatching { coordinator.endImportAfterFailureOrCancellation(session) }
+            }
             store.clear()
         }
     }
@@ -2051,5 +2097,200 @@ class MainActivityAtomicSnapshotTest {
         composeTestRule.onNodeWithTag("chat_input_field")
             .assertTextContains("Saved draft across rotation")
         composeTestRule.onNodeWithTag("send_chat_button").assertIsEnabled()
+    }
+
+    @Test
+    fun aiMentorScreen_compactHeightLongHistoryWithPendingPromptKeepsRecoveryVisible(): Unit = runBlocking {
+        val db = createDatabase()
+        seedDataset(db = db, tag = "CompactPending", today = LocalDate.now().toString())
+        db.withTransaction {
+            db.chatDao().clearHistory()
+            (1..20).forEach { idx ->
+                db.chatDao().insertMessage(
+                    ChatMessageEntity(
+                        role = if (idx % 2 == 1) "user" else "model",
+                        content = "Long history message $idx",
+                        timestamp = 10_000L + idx
+                    )
+                )
+            }
+        }
+
+        val callCount = AtomicInteger(0)
+        val attempt1Entered = CompletableDeferred<Unit>()
+        val releaseAttempt1 = CompletableDeferred<Result<String>>()
+        val retryEntered = CompletableDeferred<Unit>()
+        val releaseRetry = CompletableDeferred<Result<String>>()
+
+        val repo = StudyRepository(
+            database = db,
+            ioDispatcher = Dispatchers.IO,
+            aiResponseProvider = {
+                when (callCount.incrementAndGet()) {
+                    1 -> {
+                        attempt1Entered.complete(Unit)
+                        releaseAttempt1.await()
+                    }
+                    2 -> {
+                        retryEntered.complete(Unit)
+                        releaseRetry.await()
+                    }
+                    else -> Result.success("Unexpected extra call")
+                }
+            }
+        )
+        val (vm, store) = createViewModel(repo)
+
+        try {
+            composeTestRule.setContent {
+                val uiState by vm.uiSnapshotState.collectAsStateWithLifecycle()
+                val isAiLoading by vm.isAiLoading.collectAsStateWithLifecycle()
+                val aiMentorError by vm.aiMentorError.collectAsStateWithLifecycle()
+                val pendingChatPrompt by vm.pendingChatPrompt.collectAsStateWithLifecycle()
+                val failedChatPrompt by vm.failedChatPrompt.collectAsStateWithLifecycle()
+                val displayedGeneration = uiState.displayedGeneration
+
+                MyApplicationTheme {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(360.dp)
+                    ) {
+                        AiMentorScreen(
+                            messages = uiState.snapshot?.chatMessages.orEmpty(),
+                            isAiLoading = isAiLoading,
+                            aiMentorError = aiMentorError,
+                            pendingChatPrompt = pendingChatPrompt,
+                            failedChatPrompt = failedChatPrompt,
+                            onSendMessage = { text ->
+                                dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                                    vm.sendChatMessage(text, expectedGeneration = gen)
+                                }
+                            },
+                            onRetryFailedMessage = {
+                                dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                                    vm.retryFailedChatMessage(expectedGeneration = gen)
+                                }
+                            },
+                            onDismissError = { vm.dismissAiMentorError() },
+                            onDismissFailedPrompt = { vm.dismissFailedChatPrompt() },
+                            onClearChat = {},
+                            isAiAvailable = true,
+                            isImportInProgress = uiState.isImportInProgress
+                        )
+                    }
+                }
+            }
+
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.uiSnapshotState.value.displayedGeneration == 0L &&
+                    vm.uiSnapshotState.value.snapshot?.chatMessages?.size == 20
+            }
+            composeTestRule.waitForIdle()
+
+            // Long history auto-scrolls to bottom while keeping composer visible & enabled
+            composeTestRule.onNodeWithTag("chat_input_field").assertIsDisplayed().assertIsEnabled()
+            composeTestRule.onNodeWithTag("send_chat_button").assertIsDisplayed()
+            composeTestRule.onAllNodesWithText("Long history message 1").assertCountEquals(0)
+
+            // Submit a prompt -> enters pending state at compact height
+            composeTestRule.onNodeWithTag("chat_input_field")
+                .performTextInput("Compact pending doubt")
+            composeTestRule.onNodeWithTag("send_chat_button").assertIsEnabled().performClick()
+
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                attempt1Entered.isCompleted &&
+                    vm.isAiLoading.value &&
+                    vm.pendingChatPrompt.value == "Compact pending doubt"
+            }
+            composeTestRule.waitForIdle()
+
+            composeTestRule.onNodeWithTag("ai_mentor_chat_list")
+                .performScrollToNode(hasTestTag("ai_mentor_pending_prompt_card"))
+            composeTestRule.onNodeWithTag("ai_mentor_pending_prompt_card").assertIsDisplayed()
+            composeTestRule.onAllNodesWithText("Compact pending doubt").assertCountEquals(1)
+            val pendingCdNode = composeTestRule
+                .onNodeWithContentDescription("Message sending in progress")
+                .assertIsDisplayed()
+                .fetchSemanticsNode()
+            val pendingMergedTextNode = composeTestRule
+                .onNodeWithText("Sending…")
+                .assertIsDisplayed()
+                .fetchSemanticsNode()
+            assertEquals(pendingCdNode.id, pendingMergedTextNode.id)
+            composeTestRule.onNodeWithTag("chat_input_field").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("send_chat_button").assertIsNotEnabled()
+            composeTestRule.onAllNodesWithText("Long history message 1").assertCountEquals(0)
+
+            // Fail pending attempt -> error banner and failed recovery card surface cleanly without scroll reset
+            releaseAttempt1.complete(Result.failure(AiMentorUnavailableException()))
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                !vm.isAiLoading.value &&
+                    vm.pendingChatPrompt.value == null &&
+                    vm.aiMentorError.value == GeminiClient.UNAVAILABLE_MESSAGE &&
+                    vm.failedChatPrompt.value == "Compact pending doubt"
+            }
+            composeTestRule.waitForIdle()
+
+            composeTestRule.onNodeWithTag("ai_mentor_error_banner").assertIsDisplayed()
+            composeTestRule.onAllNodesWithText("Long history message 1").assertCountEquals(0)
+
+            composeTestRule.onNodeWithTag("ai_mentor_chat_list")
+                .performScrollToNode(hasTestTag("ai_mentor_failed_prompt_card"))
+            composeTestRule.onNodeWithTag("ai_mentor_failed_prompt_card").assertIsDisplayed()
+            composeTestRule.onAllNodesWithText("Compact pending doubt").assertCountEquals(1)
+            composeTestRule.onNodeWithTag("ai_mentor_retry_button").assertIsEnabled()
+            composeTestRule.onNodeWithTag("ai_mentor_discard_button").assertIsEnabled()
+
+            // Dismiss error banner -> stays at bottom with failed recovery card intact
+            composeTestRule.onNodeWithTag("ai_mentor_chat_list")
+                .performScrollToNode(hasTestTag("ai_mentor_error_banner"))
+            composeTestRule.onNodeWithTag("ai_mentor_dismiss_error_button").performClick()
+            composeTestRule.waitForIdle()
+
+            assertNull(vm.aiMentorError.value)
+            composeTestRule.onAllNodesWithTag("ai_mentor_error_banner").assertCountEquals(0)
+            composeTestRule.onAllNodesWithText("Long history message 1").assertCountEquals(0)
+            composeTestRule.onNodeWithTag("ai_mentor_chat_list")
+                .performScrollToNode(hasTestTag("ai_mentor_failed_prompt_card"))
+            composeTestRule.onNodeWithTag("ai_mentor_failed_prompt_card").assertIsDisplayed()
+
+            // Retry -> enters pending once, then commits user + model messages without duplicating prompt
+            composeTestRule.onNodeWithTag("ai_mentor_retry_button")
+                .performScrollTo()
+                .assertIsDisplayed()
+                .performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                retryEntered.isCompleted && vm.pendingChatPrompt.value == "Compact pending doubt"
+            }
+            composeTestRule.waitForIdle()
+
+            composeTestRule.onNodeWithTag("ai_mentor_chat_list")
+                .performScrollToNode(hasTestTag("ai_mentor_pending_prompt_card"))
+            composeTestRule.onNodeWithTag("ai_mentor_pending_prompt_card").assertIsDisplayed()
+            composeTestRule.onAllNodesWithText("Compact pending doubt").assertCountEquals(1)
+
+            releaseRetry.complete(Result.success("Resolved compact reply"))
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                !vm.isAiLoading.value &&
+                    vm.pendingChatPrompt.value == null &&
+                    vm.uiSnapshotState.value.snapshot?.chatMessages?.size == 22
+            }
+            composeTestRule.waitForIdle()
+
+            composeTestRule.onNodeWithTag("chat_input_field").assertIsDisplayed()
+            composeTestRule.onAllNodesWithText("Long history message 1").assertCountEquals(0)
+            assertEquals(2, callCount.get())
+            assertEquals(1, db.chatDao().getAllMessagesSync().count { it.content == "Compact pending doubt" })
+        } finally {
+            releaseAttempt1.complete(Result.failure(AiMentorUnavailableException()))
+            releaseRetry.complete(Result.failure(AiMentorUnavailableException()))
+            store.clear()
+        }
     }
 }
