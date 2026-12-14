@@ -3,33 +3,48 @@ package com.example
 import android.app.Application
 import android.content.Context
 import android.os.Looper
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.room.Room
 import androidx.room.withTransaction
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.example.data.ai.AiMentorUnavailableException
 import com.example.data.ai.GeminiClient
 import com.example.data.db.AppDatabase
 import com.example.data.db.DatabaseCoordinatorRegistry
@@ -1402,5 +1417,639 @@ class MainActivityAtomicSnapshotTest {
         composeTestRule.onNodeWithTag("send_chat_button").assertIsNotEnabled()
         composeTestRule.onNodeWithTag("clear_chat_button").performClick()
         assertTrue(cleared)
+    }
+
+    @Test
+    fun aiMentorScreen_rendersPendingErrorAndIndependentRecoveryControlsWithoutClearingInput() {
+        var aiMentorError by mutableStateOf<String?>(null)
+        var pendingPrompt by mutableStateOf<String?>("Explain Gauss Law")
+        var failedPrompt by mutableStateOf<String?>(null)
+        var isAiLoading by mutableStateOf(true)
+        var dismissErrorCalls = 0
+        var retryCalls = 0
+        var discardCalls = 0
+
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                AiMentorScreen(
+                    messages = emptyList(),
+                    isAiLoading = isAiLoading,
+                    aiMentorError = aiMentorError,
+                    pendingChatPrompt = pendingPrompt,
+                    failedChatPrompt = failedPrompt,
+                    onSendMessage = {},
+                    onRetryFailedMessage = { retryCalls++ },
+                    onDismissError = {
+                        dismissErrorCalls++
+                        aiMentorError = null
+                    },
+                    onDismissFailedPrompt = {
+                        discardCalls++
+                        failedPrompt = null
+                    },
+                    onClearChat = {},
+                    isAiAvailable = true
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        // 1. Pending prompt displayed once with loading indication and disabled submission
+        composeTestRule.onNodeWithTag("ai_mentor_pending_prompt_card").assertIsDisplayed()
+        composeTestRule.onAllNodesWithText("Explain Gauss Law").assertCountEquals(1)
+        composeTestRule.onNodeWithTag("ai_mentor_loading_indicator").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("ai_mentor_send_blocked_notice").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("chat_input_field").performTextInput("Draft while pending")
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("chat_input_field").assertTextContains("Draft while pending")
+        composeTestRule.onNodeWithTag("send_chat_button").assertIsNotEnabled()
+
+        // 2. Failure state: error banner + failed recovery card appear; draft input is NOT cleared
+        composeTestRule.runOnIdle {
+            pendingPrompt = null
+            isAiLoading = false
+            aiMentorError = GeminiClient.UNAVAILABLE_MESSAGE
+            failedPrompt = "Explain Gauss Law"
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onAllNodesWithTag("ai_mentor_pending_prompt_card").assertCountEquals(0)
+        composeTestRule.onNodeWithTag("ai_mentor_error_banner").assertIsDisplayed()
+        composeTestRule.onNodeWithText(GeminiClient.UNAVAILABLE_MESSAGE).assertIsDisplayed()
+        composeTestRule.onNodeWithTag("ai_mentor_failed_prompt_card").assertIsDisplayed()
+        composeTestRule.onAllNodesWithText("Explain Gauss Law").assertCountEquals(1)
+        composeTestRule.onNodeWithTag("ai_mentor_retry_button").assertIsDisplayed().assertIsEnabled()
+        composeTestRule.onNodeWithTag("ai_mentor_discard_button").assertIsDisplayed().assertIsEnabled()
+        composeTestRule.onNodeWithTag("send_chat_button").assertIsNotEnabled()
+        composeTestRule.onNodeWithTag("chat_input_field").assertTextContains("Draft while pending")
+
+        // 3. Dismissing error banner keeps Retry/Discard card visible, submission blocked, and draft intact
+        composeTestRule.onNodeWithTag("ai_mentor_dismiss_error_button").performClick()
+        composeTestRule.waitForIdle()
+
+        assertEquals(1, dismissErrorCalls)
+        composeTestRule.onAllNodesWithTag("ai_mentor_error_banner").assertCountEquals(0)
+        composeTestRule.onNodeWithTag("ai_mentor_failed_prompt_card").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("ai_mentor_retry_button").assertIsDisplayed().assertIsEnabled()
+        composeTestRule.onNodeWithTag("ai_mentor_discard_button").assertIsDisplayed().assertIsEnabled()
+        composeTestRule.onNodeWithTag("ai_mentor_send_blocked_notice").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("send_chat_button").assertIsNotEnabled()
+        composeTestRule.onNodeWithTag("chat_input_field").assertTextContains("Draft while pending")
+
+        // 4. Retry & Discard invoke their respective callbacks and clearing failed prompt re-enables send
+        composeTestRule.onNodeWithTag("ai_mentor_retry_button").performClick()
+        composeTestRule.waitForIdle()
+        assertEquals(1, retryCalls)
+
+        composeTestRule.onNodeWithTag("ai_mentor_discard_button").performClick()
+        composeTestRule.waitForIdle()
+        assertEquals(1, discardCalls)
+        composeTestRule.onAllNodesWithTag("ai_mentor_failed_prompt_card").assertCountEquals(0)
+        composeTestRule.onAllNodesWithTag("ai_mentor_send_blocked_notice").assertCountEquals(0)
+        composeTestRule.onNodeWithTag("chat_input_field").assertTextContains("Draft while pending")
+        composeTestRule.onNodeWithTag("send_chat_button").assertIsEnabled()
+    }
+
+    @Test
+    fun aiMentorScreen_wiredToViewModelDrivesErrorDismissalRetryDiscardAndNonClearingInput() = runBlocking {
+        val db = createDatabase()
+        val today = LocalDate.now().toString()
+        seedDataset(db = db, tag = "WiredUi", today = today)
+
+        val callCount = AtomicInteger(0)
+        val firstAttemptFailed = CompletableDeferred<Unit>()
+        val retryEntered = CompletableDeferred<Unit>()
+        val releaseRetry = CompletableDeferred<Result<String>>()
+        val repo = StudyRepository(
+            database = db,
+            ioDispatcher = Dispatchers.IO,
+            aiResponseProvider = { prompt ->
+                when (callCount.incrementAndGet()) {
+                    1 -> {
+                        firstAttemptFailed.complete(Unit)
+                        Result.failure(AiMentorUnavailableException())
+                    }
+                    2 -> {
+                        retryEntered.complete(Unit)
+                        releaseRetry.await()
+                    }
+                    else -> Result.failure(AiMentorUnavailableException())
+                }
+            }
+        )
+        val (vm, store) = createViewModel(repo)
+
+        try {
+            composeTestRule.setContent {
+                val uiState by vm.uiSnapshotState.collectAsStateWithLifecycle()
+                val isAiLoading by vm.isAiLoading.collectAsStateWithLifecycle()
+                val aiMentorError by vm.aiMentorError.collectAsStateWithLifecycle()
+                val pendingChatPrompt by vm.pendingChatPrompt.collectAsStateWithLifecycle()
+                val failedChatPrompt by vm.failedChatPrompt.collectAsStateWithLifecycle()
+                val displayedGeneration = uiState.displayedGeneration
+                val messages = uiState.snapshot?.chatMessages.orEmpty()
+
+                MyApplicationTheme {
+                    AiMentorScreen(
+                        messages = messages,
+                        isAiLoading = isAiLoading,
+                        aiMentorError = aiMentorError,
+                        pendingChatPrompt = pendingChatPrompt,
+                        failedChatPrompt = failedChatPrompt,
+                        onSendMessage = { text ->
+                            dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                                vm.sendChatMessage(text, expectedGeneration = gen)
+                            }
+                        },
+                        onRetryFailedMessage = {
+                            dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                                vm.retryFailedChatMessage(expectedGeneration = gen)
+                            }
+                        },
+                        onDismissError = { vm.dismissAiMentorError() },
+                        onDismissFailedPrompt = { vm.dismissFailedChatPrompt() },
+                        onClearChat = {
+                            dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                                vm.clearChat(expectedGeneration = gen)
+                            }
+                        },
+                        isAiAvailable = true
+                    )
+                }
+            }
+
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.uiSnapshotState.value.displayedGeneration == 0L
+            }
+
+            // Send initial message from UI -> fails with AiMentorUnavailableException
+            composeTestRule.onNodeWithTag("chat_input_field").performTextInput("Derive Bohr radius")
+            composeTestRule.onNodeWithTag("send_chat_button").performClick()
+
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                firstAttemptFailed.isCompleted &&
+                    !vm.isAiLoading.value &&
+                    vm.aiMentorError.value != null &&
+                    vm.failedChatPrompt.value == "Derive Bohr radius"
+            }
+            composeTestRule.waitForIdle()
+
+            composeTestRule.onNodeWithTag("ai_mentor_error_banner").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("ai_mentor_failed_prompt_card").assertIsDisplayed()
+
+            // Type next draft while failed card is present -> send disabled, draft kept
+            composeTestRule.onNodeWithTag("chat_input_field").performTextInput("Next question draft")
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("send_chat_button").assertIsNotEnabled()
+            composeTestRule.onNodeWithTag("chat_input_field").assertTextContains("Next question draft")
+
+            // Dismiss error banner -> banner disappears, failed recovery card stays, send remains disabled
+            composeTestRule.onNodeWithTag("ai_mentor_dismiss_error_button").performClick()
+            composeTestRule.waitForIdle()
+            assertNull(vm.aiMentorError.value)
+            assertEquals("Derive Bohr radius", vm.failedChatPrompt.value)
+            composeTestRule.onAllNodesWithTag("ai_mentor_error_banner").assertCountEquals(0)
+            composeTestRule.onNodeWithTag("ai_mentor_failed_prompt_card").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("send_chat_button").assertIsNotEnabled()
+
+            // Tap Retry -> transitions to pending prompt bubble, preserves draft input, commits on completion
+            composeTestRule.onNodeWithTag("ai_mentor_retry_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                retryEntered.isCompleted && vm.pendingChatPrompt.value == "Derive Bohr radius"
+            }
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("ai_mentor_pending_prompt_card").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("send_chat_button").assertIsNotEnabled()
+            composeTestRule.onNodeWithTag("chat_input_field").assertTextContains("Next question draft")
+
+            releaseRetry.complete(Result.success("r_n = 0.529 * n^2 / Z Angstrom"))
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                !vm.isAiLoading.value &&
+                    vm.pendingChatPrompt.value == null &&
+                    vm.uiSnapshotState.value.snapshot?.chatMessages?.any {
+                        it.content == "r_n = 0.529 * n^2 / Z Angstrom"
+                    } == true
+            }
+            composeTestRule.waitForIdle()
+
+            // Draft in composer is now submittable again; submit it -> fails (#3), then Discard clears failed state
+            composeTestRule.onNodeWithTag("send_chat_button").assertIsEnabled().performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                !vm.isAiLoading.value && vm.failedChatPrompt.value == "Next question draft"
+            }
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("ai_mentor_failed_prompt_card").assertIsDisplayed()
+
+            composeTestRule.onNodeWithTag("ai_mentor_discard_button").performClick()
+            composeTestRule.waitForIdle()
+            assertNull(vm.failedChatPrompt.value)
+            assertNull(vm.aiMentorError.value)
+            composeTestRule.onAllNodesWithTag("ai_mentor_failed_prompt_card").assertCountEquals(0)
+            composeTestRule.onAllNodesWithTag("ai_mentor_error_banner").assertCountEquals(0)
+            assertEquals(3, callCount.get())
+        } finally {
+            releaseRetry.complete(Result.success("cleanup"))
+            store.clear()
+        }
+    }
+
+    @Test
+    fun smartStudyApp_aiMentorWiringPreservesFailClosedContainmentAndSurfacesLifecycleErrors() {
+        val db = createDatabase()
+        runBlocking {
+            seedDataset(db = db, tag = "AppWired", onboardingCompleted = true)
+        }
+        val prodRepo = StudyRepository(db)
+        val (vm, store) = createViewModel(prodRepo)
+
+        try {
+            composeTestRule.setContent {
+                MyApplicationTheme {
+                    SmartStudyApp(viewModel = vm)
+                }
+            }
+
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("dashboard_screen")
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+
+            composeTestRule.onNodeWithTag("nav_ai_mentor").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("ai_mentor_screen")
+                    .fetchSemanticsNodes().isNotEmpty() &&
+                    composeTestRule.onAllNodesWithText("AppWired question")
+                        .fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.waitForIdle()
+
+            // Existing fail-closed containment UI intact
+            composeTestRule.onNodeWithTag("ai_mentor_status_text").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("ai_mentor_unavailable_banner").assertIsDisplayed()
+            composeTestRule.onNodeWithText("AppWired question").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("chat_input_field").assertIsNotEnabled()
+            composeTestRule.onNodeWithTag("send_chat_button").assertIsNotEnabled()
+
+            // Triggering ViewModel send surfaces aiMentorError & failedChatPrompt through SmartStudyApp wiring
+            composeTestRule.runOnUiThread {
+                vm.sendChatMessage("Blocked containment prompt", expectedGeneration = 0L)
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                !vm.isAiLoading.value &&
+                    vm.aiMentorError.value == GeminiClient.UNAVAILABLE_MESSAGE &&
+                    vm.failedChatPrompt.value == "Blocked containment prompt"
+            }
+            composeTestRule.waitForIdle()
+
+            composeTestRule.onNodeWithTag("ai_mentor_chat_list")
+                .performScrollToNode(hasTestTag("ai_mentor_failed_prompt_card"))
+            composeTestRule.onNodeWithTag("ai_mentor_failed_prompt_card").assertIsDisplayed()
+            composeTestRule.onNodeWithText("Blocked containment prompt").assertIsDisplayed()
+
+            composeTestRule.onNodeWithTag("ai_mentor_chat_list")
+                .performScrollToNode(hasTestTag("ai_mentor_error_banner"))
+            composeTestRule.onNodeWithTag("ai_mentor_error_banner").assertIsDisplayed()
+
+            // Dismiss error banner via SmartStudyApp wiring -> recovery card persists; Discard clears it
+            composeTestRule.onNodeWithTag("ai_mentor_dismiss_error_button").performClick()
+            composeTestRule.waitForIdle()
+            assertNull(vm.aiMentorError.value)
+            composeTestRule.onAllNodesWithTag("ai_mentor_error_banner").assertCountEquals(0)
+            composeTestRule.onNodeWithTag("ai_mentor_chat_list")
+                .performScrollToNode(hasTestTag("ai_mentor_failed_prompt_card"))
+            composeTestRule.onNodeWithTag("ai_mentor_failed_prompt_card").assertIsDisplayed()
+
+            composeTestRule.onNodeWithTag("ai_mentor_discard_button").performClick()
+            composeTestRule.waitForIdle()
+            assertNull(vm.failedChatPrompt.value)
+            composeTestRule.onAllNodesWithTag("ai_mentor_failed_prompt_card").assertCountEquals(0)
+        } finally {
+            store.clear()
+        }
+    }
+
+    @Test
+    fun aiMentorScreen_disablesSuggestionChipsAndBlocksSendWhilePromptPending() {
+        var sendCalls = 0
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                AiMentorScreen(
+                    messages = emptyList(),
+                    isAiLoading = true,
+                    pendingChatPrompt = "Explain Gauss Law",
+                    failedChatPrompt = null,
+                    onSendMessage = { sendCalls++ },
+                    onClearChat = {},
+                    isAiAvailable = true
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("ai_mentor_pending_prompt_card").assertIsDisplayed()
+        composeTestRule.onNodeWithContentDescription("Message sending in progress", useUnmergedTree = true)
+            .assertIsDisplayed()
+        composeTestRule.onNodeWithText("Sending…", useUnmergedTree = true).assertIsDisplayed()
+
+        val firstChip = composeTestRule.onNodeWithText("Lenz's Law & Faraday JEE problems")
+        firstChip.assertIsDisplayed().assertIsNotEnabled()
+        firstChip.performClick()
+        composeTestRule.onNodeWithTag("send_chat_button").assertIsNotEnabled()
+        composeTestRule.waitForIdle()
+
+        assertEquals(0, sendCalls)
+        composeTestRule.onNodeWithTag("ai_mentor_pending_prompt_card").assertIsDisplayed()
+    }
+
+    @Test
+    fun aiMentorScreen_disablesSuggestionChipsWhileFailedPromptUnresolved(): Unit = runBlocking {
+        val db = createDatabase()
+        seedDataset(db = db, tag = "ChipFailed", today = LocalDate.now().toString())
+        val callCount = AtomicInteger(0)
+        val firstAttemptDone = CompletableDeferred<Unit>()
+        val repo = StudyRepository(
+            database = db,
+            ioDispatcher = Dispatchers.IO,
+            aiResponseProvider = {
+                callCount.incrementAndGet()
+                firstAttemptDone.complete(Unit)
+                Result.failure(AiMentorUnavailableException())
+            }
+        )
+        val (vm, store) = createViewModel(repo)
+
+        try {
+            composeTestRule.setContent {
+                val uiState by vm.uiSnapshotState.collectAsStateWithLifecycle()
+                val isAiLoading by vm.isAiLoading.collectAsStateWithLifecycle()
+                val aiMentorError by vm.aiMentorError.collectAsStateWithLifecycle()
+                val pendingChatPrompt by vm.pendingChatPrompt.collectAsStateWithLifecycle()
+                val failedChatPrompt by vm.failedChatPrompt.collectAsStateWithLifecycle()
+                val displayedGeneration = uiState.displayedGeneration
+
+                MyApplicationTheme {
+                    AiMentorScreen(
+                        messages = uiState.snapshot?.chatMessages.orEmpty(),
+                        isAiLoading = isAiLoading,
+                        aiMentorError = aiMentorError,
+                        pendingChatPrompt = pendingChatPrompt,
+                        failedChatPrompt = failedChatPrompt,
+                        onSendMessage = { text ->
+                            dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                                vm.sendChatMessage(text, expectedGeneration = gen)
+                            }
+                        },
+                        onRetryFailedMessage = {
+                            dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                                vm.retryFailedChatMessage(expectedGeneration = gen)
+                            }
+                        },
+                        onDismissError = { vm.dismissAiMentorError() },
+                        onDismissFailedPrompt = { vm.dismissFailedChatPrompt() },
+                        onClearChat = {},
+                        isAiAvailable = true
+                    )
+                }
+            }
+
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.uiSnapshotState.value.displayedGeneration == 0L
+            }
+
+            // Trigger suggestion chip #1 -> fails and populates unresolved failed prompt
+            composeTestRule.onNodeWithText("Lenz's Law & Faraday JEE problems").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                firstAttemptDone.isCompleted &&
+                    !vm.isAiLoading.value &&
+                    vm.failedChatPrompt.value == "Lenz's Law & Faraday JEE problems"
+            }
+            composeTestRule.waitForIdle()
+
+            composeTestRule.onNodeWithTag("ai_mentor_failed_prompt_card").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("ai_mentor_retry_button").assertIsDisplayed().assertIsEnabled()
+            composeTestRule.onNodeWithTag("ai_mentor_discard_button").assertIsDisplayed().assertIsEnabled()
+            composeTestRule.onNodeWithTag("ai_mentor_send_blocked_notice").assertIsDisplayed()
+
+            // Suggestion chip #2 is disabled and clicking cannot replace unresolved failed prompt
+            val secondChip = composeTestRule.onNodeWithText("Aldol vs Cannizzaro comparison")
+            secondChip.assertIsDisplayed().assertIsNotEnabled()
+            secondChip.performClick()
+            composeTestRule.waitForIdle()
+
+            assertEquals(1, callCount.get())
+            assertEquals("Lenz's Law & Faraday JEE problems", vm.failedChatPrompt.value)
+            composeTestRule.onNodeWithTag("ai_mentor_failed_prompt_card").assertIsDisplayed()
+            assertEquals(1, db.chatDao().getAllMessagesSync().size)
+        } finally {
+            store.clear()
+        }
+    }
+
+    @Test
+    fun aiMentorScreen_compactHeightLongHistoryKeepsErrorBannerDiscoverable() {
+        val longHistory = (1..20).map { idx ->
+            ChatMessageEntity(
+                id = idx.toLong(),
+                role = if (idx % 2 == 1) "user" else "model",
+                content = "Long history message $idx"
+            )
+        }
+        var aiMentorError by mutableStateOf<String?>(null)
+        var failedPrompt by mutableStateOf<String?>(null)
+
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(360.dp)
+                ) {
+                    AiMentorScreen(
+                        messages = longHistory,
+                        isAiLoading = false,
+                        aiMentorError = aiMentorError,
+                        failedChatPrompt = failedPrompt,
+                        onSendMessage = {},
+                        onDismissError = { aiMentorError = null },
+                        onDismissFailedPrompt = { failedPrompt = null },
+                        onClearChat = {},
+                        isAiAvailable = true
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        // Composer is visible and usable at compact height
+        composeTestRule.onNodeWithTag("chat_input_field").assertIsDisplayed().assertIsEnabled()
+        composeTestRule.onNodeWithTag("send_chat_button").assertIsDisplayed()
+
+        // Trigger error + failed recovery in same frame on long history
+        composeTestRule.runOnIdle {
+            aiMentorError = GeminiClient.UNAVAILABLE_MESSAGE
+            failedPrompt = "Unsent compact prompt"
+        }
+        composeTestRule.waitForIdle()
+
+        // Auto-scroll keeps error banner directly discoverable at bottom without scrolling past 20 items
+        composeTestRule.onNodeWithTag("ai_mentor_error_banner").assertIsDisplayed()
+        composeTestRule.onAllNodesWithText("Long history message 1").assertCountEquals(0)
+
+        // Failed recovery card is immediately reachable right below error banner; composer stays pinned
+        composeTestRule.onNodeWithTag("ai_mentor_chat_list")
+            .performScrollToNode(hasTestTag("ai_mentor_failed_prompt_card"))
+        composeTestRule.onNodeWithTag("ai_mentor_failed_prompt_card").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Unsent compact prompt").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("ai_mentor_retry_button").assertIsEnabled()
+        composeTestRule.onNodeWithTag("ai_mentor_discard_button").assertIsEnabled()
+        composeTestRule.onNodeWithTag("chat_input_field").assertIsDisplayed()
+
+        // Scroll 1 item to dismiss error banner -> failed recovery card remains, no jump back to item 1
+        composeTestRule.onNodeWithTag("ai_mentor_chat_list")
+            .performScrollToNode(hasTestTag("ai_mentor_error_banner"))
+        composeTestRule.onNodeWithTag("ai_mentor_dismiss_error_button").performClick()
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onAllNodesWithTag("ai_mentor_error_banner").assertCountEquals(0)
+        composeTestRule.onAllNodesWithText("Long history message 1").assertCountEquals(0)
+        composeTestRule.onNodeWithTag("ai_mentor_chat_list")
+            .performScrollToNode(hasTestTag("ai_mentor_failed_prompt_card"))
+        composeTestRule.onNodeWithTag("ai_mentor_failed_prompt_card").assertIsDisplayed()
+    }
+
+    @Test
+    fun aiMentorScreen_preservesDraftWhenSendBlockedByActiveImport(): Unit = runBlocking {
+        val db = createDatabase()
+        seedDataset(db = db, tag = "ImportDraft", today = LocalDate.now().toString())
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        val callCount = AtomicInteger(0)
+        val repo = StudyRepository(
+            database = db,
+            ioDispatcher = Dispatchers.IO,
+            aiResponseProvider = {
+                callCount.incrementAndGet()
+                Result.success("Unused")
+            }
+        )
+        val (vm, store) = createViewModel(repo)
+
+        try {
+            composeTestRule.setContent {
+                val uiState by vm.uiSnapshotState.collectAsStateWithLifecycle()
+                val isAiLoading by vm.isAiLoading.collectAsStateWithLifecycle()
+                val aiMentorError by vm.aiMentorError.collectAsStateWithLifecycle()
+                val pendingChatPrompt by vm.pendingChatPrompt.collectAsStateWithLifecycle()
+                val failedChatPrompt by vm.failedChatPrompt.collectAsStateWithLifecycle()
+                val displayedGeneration = uiState.displayedGeneration
+
+                MyApplicationTheme {
+                    AiMentorScreen(
+                        messages = uiState.snapshot?.chatMessages.orEmpty(),
+                        isAiLoading = isAiLoading,
+                        aiMentorError = aiMentorError,
+                        pendingChatPrompt = pendingChatPrompt,
+                        failedChatPrompt = failedChatPrompt,
+                        onSendMessage = { text ->
+                            dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                                vm.sendChatMessage(text, expectedGeneration = gen)
+                            }
+                        },
+                        onRetryFailedMessage = {
+                            dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                                vm.retryFailedChatMessage(expectedGeneration = gen)
+                            }
+                        },
+                        onDismissError = { vm.dismissAiMentorError() },
+                        onDismissFailedPrompt = { vm.dismissFailedChatPrompt() },
+                        onClearChat = {},
+                        isAiAvailable = true,
+                        isImportInProgress = uiState.isImportInProgress
+                    )
+                }
+            }
+
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.uiSnapshotState.value.displayedGeneration == 0L
+            }
+
+            composeTestRule.onNodeWithTag("chat_input_field")
+                .performTextInput("Active import physics draft")
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("send_chat_button").assertIsEnabled()
+
+            // Begin active import -> sending & chips disabled, notice shown, draft preserved, 0 provider calls
+            val session = (coordinator.beginImport() as ImportBeginResult.Acquired).session
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.uiSnapshotState.value.isImportInProgress
+            }
+            composeTestRule.waitForIdle()
+
+            composeTestRule.onNodeWithTag("send_chat_button").assertIsNotEnabled()
+            composeTestRule.onNodeWithText("Lenz's Law & Faraday JEE problems").assertIsNotEnabled()
+            composeTestRule.onNodeWithTag("ai_mentor_send_blocked_notice").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("chat_input_field")
+                .assertTextContains("Active import physics draft")
+            assertEquals(0, callCount.get())
+            assertNull(vm.pendingChatPrompt.value)
+            assertNull(vm.failedChatPrompt.value)
+
+            // Ending import restores send eligibility while keeping the draft intact
+            coordinator.endImportAfterFailureOrCancellation(session)
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                !vm.uiSnapshotState.value.isImportInProgress
+            }
+            composeTestRule.waitForIdle()
+
+            composeTestRule.onNodeWithTag("chat_input_field")
+                .assertTextContains("Active import physics draft")
+            composeTestRule.onNodeWithTag("send_chat_button").assertIsEnabled()
+            composeTestRule.onAllNodesWithTag("ai_mentor_send_blocked_notice").assertCountEquals(0)
+        } finally {
+            store.clear()
+        }
+    }
+
+    @Test
+    fun aiMentorScreen_preservesUnsentDraftAcrossSavedStateRestoration() {
+        val restorationTester = StateRestorationTester(composeTestRule)
+        restorationTester.setContent {
+            MyApplicationTheme {
+                AiMentorScreen(
+                    messages = emptyList(),
+                    isAiLoading = false,
+                    onSendMessage = {},
+                    onClearChat = {},
+                    isAiAvailable = true
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("chat_input_field")
+            .performTextInput("Saved draft across rotation")
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("chat_input_field")
+            .assertTextContains("Saved draft across rotation")
+        composeTestRule.onNodeWithTag("send_chat_button").assertIsEnabled()
+
+        restorationTester.emulateSavedInstanceStateRestore()
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("chat_input_field")
+            .assertTextContains("Saved draft across rotation")
+        composeTestRule.onNodeWithTag("send_chat_button").assertIsEnabled()
     }
 }

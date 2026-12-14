@@ -194,4 +194,18 @@
     <string name="settings_ai_badge_unavailable">UNAVAILABLE</string>
     <string name="settings_ai_badge_connected">AVAILABLE</string>
     <string name="settings_ai_status_description">AI Mentor is temporarily unavailable while secure AI setup is being completed. Local study planner, syllabus, tasks, Pomodoro timer, and backups remain active.</string>
+
+    <!-- AI Mentor Chat Lifecycle UI Strings -->
+    <string name="ai_mentor_pending_status">Sending…</string>
+    <string name="ai_mentor_pending_cd">Message sending in progress</string>
+    <string name="ai_mentor_failed_status">Message not sent</string>
+    <string name="ai_mentor_failed_cd">Message failed to send</string>
+    <string name="ai_mentor_error_title">Unable to Reach AI Mentor</string>
+    <string name="ai_mentor_dismiss_error_cd">Dismiss AI Mentor error</string>
+    <string name="ai_mentor_action_retry">Retry</string>
+    <string name="ai_mentor_action_discard">Discard</string>
+    <string name="ai_mentor_send_blocked_pending">Waiting for your current prompt to finish before sending another.</string>
+    <string name="ai_mentor_send_blocked_failed">Retry or discard your unsent prompt before sending a new message.</string>
+    <string name="ai_mentor_send_blocked_import">Waiting for backup restore to finish before sending.</string>
+    <string name="ai_mentor_send_blocked_loading">Please wait while the current AI operation finishes.</string>
 </resources>

@@ -110,6 +110,9 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
     val todayDate = uiState.todayDate
     val selectedDate = uiState.selectedDate
     val isAiLoading by viewModel.isAiLoading.collectAsStateWithLifecycle()
+    val aiMentorError by viewModel.aiMentorError.collectAsStateWithLifecycle()
+    val pendingChatPrompt by viewModel.pendingChatPrompt.collectAsStateWithLifecycle()
+    val failedChatPrompt by viewModel.failedChatPrompt.collectAsStateWithLifecycle()
     val generatedRecoveryPlan by viewModel.generatedRecoveryPlan.collectAsStateWithLifecycle()
     val backlogDailyBufferHours by viewModel.backlogDailyBufferHours.collectAsStateWithLifecycle()
     val isCommittingPlan by viewModel.isCommittingPlan.collectAsStateWithLifecycle()
@@ -616,16 +619,27 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                 ScreenTab.AI_MENTOR -> AiMentorScreen(
                     messages = snapshot.chatMessages,
                     isAiLoading = isAiLoading,
+                    aiMentorError = aiMentorError,
+                    pendingChatPrompt = pendingChatPrompt,
+                    failedChatPrompt = failedChatPrompt,
                     onSendMessage = { text ->
                         dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
                             viewModel.sendChatMessage(text, expectedGeneration = gen)
                         }
                     },
+                    onRetryFailedMessage = {
+                        dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                            viewModel.retryFailedChatMessage(expectedGeneration = gen)
+                        }
+                    },
+                    onDismissError = { viewModel.dismissAiMentorError() },
+                    onDismissFailedPrompt = { viewModel.dismissFailedChatPrompt() },
                     onClearChat = {
                         dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
                             viewModel.clearChat(expectedGeneration = gen)
                         }
-                    }
+                    },
+                    isImportInProgress = uiState.isImportInProgress
                 )
 
                 ScreenTab.ANALYTICS -> AnalyticsScreen(
