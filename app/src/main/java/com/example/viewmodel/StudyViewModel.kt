@@ -11,6 +11,7 @@ import com.example.data.db.AppDatabase
 import com.example.data.db.ImportPhase
 import com.example.data.db.MutationResult
 import com.example.data.db.SnapshotReadResult
+import com.example.data.export.BackupCacheTempRegistry
 import com.example.data.export.ExportRecordCounts
 import com.example.data.export.StudyDataExporter
 import com.example.data.export.StudyDataImporter
@@ -34,6 +35,7 @@ import com.example.ui.components.ImportErrorFormatter
 import com.example.ui.components.ImportErrorUiState
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -44,12 +46,15 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.isActive
 import androidx.annotation.VisibleForTesting
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZoneId
@@ -339,7 +344,12 @@ class StudyViewModel internal constructor(
     private val chatStateLock = Any()
     private val importAdmissionActive = AtomicBoolean(false)
     private val orphanCleanupScheduled = AtomicBoolean(false)
-    private val cleanupScope = CoroutineScope(SupervisorJob())
+    private val cleanupExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        if (throwable is CancellationException) return@CoroutineExceptionHandler
+        if (isFatalJvmError(throwable)) throw throwable
+        reportCleanupFailure(throwable)
+    }
+    private val cleanupScope = CoroutineScope(SupervisorJob() + cleanupExceptionHandler)
     private var _generatedRecoveryPlanGeneration: Long? = null
     private var activePomodoroGeneration: Long? = null
     private var failedChatPromptGeneration: Long? = null
@@ -363,6 +373,13 @@ class StudyViewModel internal constructor(
     internal var startupOrphanCleanupJob: Job? = null
         private set
 
+    @VisibleForTesting
+    internal var lastStagedCleanupJob: Job? = null
+        private set
+
+    @VisibleForTesting
+    internal var cleanupFailureListener: ((Throwable) -> Unit)? = null
+
     init {
         if (autoInitialize) {
             ensureStartupInitialized()
@@ -383,25 +400,66 @@ class StudyViewModel internal constructor(
         }
     }
 
+    private fun isFatalJvmError(throwable: Throwable): Boolean =
+        throwable is VirtualMachineError ||
+            throwable is ThreadDeath ||
+            throwable is LinkageError
+
+    private fun reportCleanupFailure(throwable: Throwable) {
+        try {
+            android.util.Log.w("StudyViewModel", "Cleanup operation failed", throwable)
+        } catch (_: RuntimeException) {
+            // Safe fallback when android.util.Log is unmocked in JVM tests
+        }
+        cleanupFailureListener?.invoke(throwable)
+    }
+
+    private fun reconcileDeletedTempRegistryEntry(stagedFile: File) {
+        val isAbsentFromDisk = try {
+            val path = stagedFile.toPath()
+            !Files.exists(path, LinkOption.NOFOLLOW_LINKS) && !stagedFile.exists()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            if (isFatalJvmError(t)) throw t
+            false
+        }
+        if (isAbsentFromDisk) {
+            BackupCacheTempRegistry.unregister(stagedFile)
+        }
+    }
+
     private fun scheduleStartupOrphanCleanup() {
         if (isCleared.get() || !orphanCleanupScheduled.compareAndSet(false, true)) return
         val appCacheDir = getApplication<Application>().cacheDir
-        val heldPreviewPath = runCatching {
+        val heldPreviewPath = try {
             extractSessionPreview(_importUiState.value)?.preview?.stagedFile?.canonicalPath
-        }.getOrNull()
+        } catch (e: Exception) {
+            null
+        }
         val extraProtected = if (heldPreviewPath != null) setOf(heldPreviewPath) else emptySet()
         startupOrphanCleanupJob = cleanupScope.launch(cleanupDispatcher) {
-            runCatching {
+            try {
                 StudyDataImporter(
                     cacheDir = appCacheDir,
                     ioDispatcher = cleanupDispatcher
                 ).cleanupOrphanedStagedFiles(extraProtected)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (isFatalJvmError(t)) throw t
+                reportCleanupFailure(t)
             }
-            runCatching {
+            try {
                 StudyDataExporter.cleanupOrphanedExportFiles(
                     cacheDir = appCacheDir,
                     extraProtectedCanonicalPaths = extraProtected
                 )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (isFatalJvmError(t)) throw t
+                reportCleanupFailure(t)
             }
         }
     }
@@ -1133,10 +1191,8 @@ class StudyViewModel internal constructor(
             repository.importPhase.value != ImportPhase.IDLE
     }
 
-    private fun resolveActiveImportPhaseForRejection(): ImportPhase {
-        val currentPhase = repository.importPhase.value
-        return if (currentPhase != ImportPhase.IDLE) currentPhase else ImportPhase.PENDING
-    }
+    private fun resolveActiveImportPhaseForRejection(): ImportPhase =
+        repository.importPhase.value
 
     fun startPomodoroForTask(
         task: TaskEntity?,
@@ -1144,7 +1200,8 @@ class StudyViewModel internal constructor(
         durationMinutes: Int? = null
     ) {
         synchronized(pomodoroImportLock) {
-            if (isCleared.get() || isImportAdmissionOrPhaseActiveLocked()) {
+            if (isCleared.get()) return
+            if (isImportAdmissionOrPhaseActiveLocked()) {
                 publishMutationRejection(
                     MutationResult.Rejected.ImportInProgress(
                         resolveActiveImportPhaseForRejection()
@@ -1188,26 +1245,66 @@ class StudyViewModel internal constructor(
         _isPomodoroRunning.value = true
         _hasActivePomodoroSession.value = true
 
+        launchPomodoroCountdownLocked()
+    }
+
+    private fun launchPomodoroCountdownLocked() {
         pomodoroJob?.cancel()
-        pomodoroJob = viewModelScope.launch {
-            while (_pomodoroRemainingSeconds.value > 0 && _isPomodoroRunning.value) {
+        val countdownJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val selfJob = currentCoroutineContext()[Job]
+            while (selfJob?.isActive == true) {
+                val shouldContinue = synchronized(pomodoroImportLock) {
+                    !isCleared.get() &&
+                        pomodoroJob === selfJob &&
+                        _isPomodoroRunning.value &&
+                        _pomodoroRemainingSeconds.value > 0
+                }
+                if (!shouldContinue) break
                 delay(1000)
-                _pomodoroRemainingSeconds.value -= 1
-            }
-            if (_pomodoroRemainingSeconds.value <= 0) {
-                _isPomodoroRunning.value = false
-                finishPomodoroSession()
+                var reachedZero = false
+                var shouldAutoFinish = false
+                val stillRunning = synchronized(pomodoroImportLock) {
+                    if (selfJob.isActive != true ||
+                        isCleared.get() ||
+                        pomodoroJob !== selfJob ||
+                        !_isPomodoroRunning.value
+                    ) {
+                        return@synchronized false
+                    }
+                    val nextRemaining = (_pomodoroRemainingSeconds.value - 1).coerceAtLeast(0)
+                    _pomodoroRemainingSeconds.value = nextRemaining
+                    if (nextRemaining <= 0) {
+                        _isPomodoroRunning.value = false
+                        reachedZero = true
+                        shouldAutoFinish = !isImportAdmissionOrPhaseActiveLocked()
+                        false
+                    } else {
+                        true
+                    }
+                }
+                if (reachedZero) {
+                    if (shouldAutoFinish) {
+                        finishPomodoroSession()
+                    }
+                    break
+                }
+                if (!stillRunning) break
             }
         }
+        pomodoroJob = countdownJob
+        countdownJob.start()
     }
 
     fun togglePomodoroPause() {
+        var shouldFinishCompletedSession = false
         synchronized(pomodoroImportLock) {
             if (_isPomodoroRunning.value) {
                 _isPomodoroRunning.value = false
                 pomodoroJob?.cancel()
+                pomodoroJob = null
             } else {
-                if (isCleared.get() || isImportAdmissionOrPhaseActiveLocked()) {
+                if (isCleared.get()) return
+                if (isImportAdmissionOrPhaseActiveLocked()) {
                     publishMutationRejection(
                         MutationResult.Rejected.ImportInProgress(
                             resolveActiveImportPhaseForRejection()
@@ -1215,27 +1312,29 @@ class StudyViewModel internal constructor(
                     )
                     return
                 }
-                _isPomodoroRunning.value = true
-                _hasActivePomodoroSession.value = true
-                pomodoroJob?.cancel()
-                pomodoroJob = viewModelScope.launch {
-                    while (_pomodoroRemainingSeconds.value > 0 && _isPomodoroRunning.value) {
-                        delay(1000)
-                        _pomodoroRemainingSeconds.value -= 1
-                    }
-                    if (_pomodoroRemainingSeconds.value <= 0) {
-                        _isPomodoroRunning.value = false
-                        finishPomodoroSession()
-                    }
+                if (_pomodoroRemainingSeconds.value <= 0 &&
+                    (_hasActivePomodoroSession.value || activePomodoroGeneration != null)
+                ) {
+                    shouldFinishCompletedSession = true
+                } else {
+                    _isPomodoroRunning.value = true
+                    _hasActivePomodoroSession.value = true
+                    launchPomodoroCountdownLocked()
                 }
             }
+        }
+        if (shouldFinishCompletedSession) {
+            finishPomodoroSession()
         }
     }
 
     fun resetPomodoro() {
-        _isPomodoroRunning.value = false
-        pomodoroJob?.cancel()
-        _pomodoroRemainingSeconds.value = _pomodoroTotalSeconds.value
+        synchronized(pomodoroImportLock) {
+            _isPomodoroRunning.value = false
+            pomodoroJob?.cancel()
+            pomodoroJob = null
+            _pomodoroRemainingSeconds.value = _pomodoroTotalSeconds.value
+        }
     }
 
     fun finishPomodoroSession() {
@@ -1245,8 +1344,28 @@ class StudyViewModel internal constructor(
         val capturedGeneration: Long?
         synchronized(pomodoroImportLock) {
             _isPomodoroRunning.value = false
-            _hasActivePomodoroSession.value = false
             pomodoroJob?.cancel()
+            pomodoroJob = null
+
+            val hasSessionOrElapsed = _hasActivePomodoroSession.value ||
+                activePomodoroGeneration != null ||
+                _activePomodoroTask.value != null ||
+                _pomodoroRemainingSeconds.value < _pomodoroTotalSeconds.value
+
+            if (isCleared.get() || !hasSessionOrElapsed) {
+                return
+            }
+
+            if (isImportAdmissionOrPhaseActiveLocked()) {
+                publishMutationRejection(
+                    MutationResult.Rejected.ImportInProgress(
+                        resolveActiveImportPhaseForRejection()
+                    )
+                )
+                return
+            }
+
+            _hasActivePomodoroSession.value = false
             task = _activePomodoroTask.value
             subject = task?.subjectId?.takeIf { it.isNotBlank() }
                 ?: _activePomodoroSubjectId.value.ifBlank { "general" }
@@ -1287,6 +1406,7 @@ class StudyViewModel internal constructor(
             _isPomodoroRunning.value = false
             _hasActivePomodoroSession.value = false
             pomodoroJob?.cancel()
+            pomodoroJob = null
             activePomodoroGeneration = null
             _pomodoroRemainingSeconds.value = _pomodoroTotalSeconds.value
             _activePomodoroTask.value = null
@@ -1333,11 +1453,22 @@ class StudyViewModel internal constructor(
     private fun launchStagedFileCleanup(preview: StudyImportSessionPreview?) {
         val stagedFile = preview?.preview?.stagedFile ?: return
         val appCacheDir = getApplication<Application>().cacheDir
-        cleanupScope.launch(repository.ioDispatcher) {
-            repository.cleanupStagedImportFile(
-                stagedFile = stagedFile,
-                cacheDir = appCacheDir
-            )
+        lastStagedCleanupJob = cleanupScope.launch(repository.ioDispatcher) {
+            try {
+                repository.cleanupStagedImportFile(
+                    stagedFile = stagedFile,
+                    cacheDir = appCacheDir
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (isFatalJvmError(t)) throw t
+                reportCleanupFailure(t)
+            } finally {
+                withContext(NonCancellable) {
+                    reconcileDeletedTempRegistryEntry(stagedFile)
+                }
+            }
         }
     }
 

@@ -2665,6 +2665,246 @@ class MainActivityAtomicSnapshotTest {
         }
     }
 
+    @Test
+    fun mainActivity_dismissedPomodoroDialogStaysDismissedAcrossRecreationAndOpensForNewOrRestartedSession(): Unit = runBlocking {
+        val db = createDatabase()
+        val today = LocalDate.now().toString()
+        val task1Id = seedDataset(db, tag = "P3Recreate", today = today, loggedMinutes = 0)
+        val task2Id = withContext(Dispatchers.IO) {
+            db.taskDao().insertTask(
+                TaskEntity(
+                    subjectId = "chemistry",
+                    title = "Organic Mechanisms Second Task",
+                    description = "Second Pomodoro target",
+                    taskType = "PROBLEM_SOLVING",
+                    priority = "MEDIUM",
+                    status = "PENDING",
+                    scheduledDate = today,
+                    scheduledStartTime = "14:00",
+                    estimatedMinutes = 30
+                )
+            )
+        }
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        val repository = StudyRepository(db)
+        val (vm, store) = createViewModel(repository)
+        val restorationTester = StateRestorationTester(composeTestRule)
+        val importsDir = File(context.cacheDir, StudyDataImporter.IMPORTS_CACHE_DIR_NAME).apply {
+            deleteRecursively()
+            mkdirs()
+        }
+
+        SnapshotTestSafDocumentsProvider.reset()
+        val providerInfo = ProviderInfo().apply {
+            authority = SNAPSHOT_TEST_SAF_AUTHORITY
+            packageName = context.packageName
+            name = SnapshotTestSafDocumentsProvider::class.java.name
+            exported = true
+            grantUriPermissions = true
+            readPermission = android.Manifest.permission.MANAGE_DOCUMENTS
+            writePermission = android.Manifest.permission.MANAGE_DOCUMENTS
+        }
+        Robolectric.buildContentProvider(SnapshotTestSafDocumentsProvider::class.java).create(providerInfo)
+        Shadows.shadowOf(context.packageManager).addResolveInfoForIntent(
+            Intent(DocumentsContract.PROVIDER_INTERFACE),
+            ResolveInfo().apply { this.providerInfo = providerInfo }
+        )
+        val backupUri = SnapshotTestSafDocumentsProvider.putLatchedDocument(
+            docId = "p3_recreate_preview_doc",
+            displayName = "p3_recreate.json",
+            content = buildTestBackupJson(displayName = "P3 Recreate", today = today).toByteArray(Charsets.UTF_8),
+            onBeforeComplete = {}
+        )
+
+        try {
+            restorationTester.setContent {
+                MyApplicationTheme {
+                    SmartStudyApp(viewModel = vm)
+                }
+            }
+
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("dashboard_screen")
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+
+            val task2 = vm.uiSnapshotState.value.allTasks.single { it.id == task2Id }
+
+            // 1. Start Task 1 via UI -> dialog opens; recreating while OPEN keeps dialog open
+            composeTestRule.onNodeWithTag("dashboard_screen")
+                .performScrollToNode(hasTestTag("start_pomodoro_next_up_button"))
+            composeTestRule.onNodeWithTag("start_pomodoro_next_up_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("pomodoro_dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+            assertEquals(task1Id, vm.activePomodoroTask.value?.id)
+
+            restorationTester.emulateSavedInstanceStateRestore()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("pomodoro_dialog").assertIsDisplayed()
+
+            // 2. Dismiss/minimize dialog -> recreating while DISMISSED keeps dialog dismissed & pill active
+            composeTestRule.onNodeWithTag("close_pomodoro_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onAllNodesWithTag("pomodoro_dialog").assertCountEquals(0)
+            composeTestRule.onNodeWithTag("pomodoro_active_pill").assertIsDisplayed()
+            assertTrue(vm.hasActivePomodoroSession.value)
+
+            restorationTester.emulateSavedInstanceStateRestore()
+            composeTestRule.waitForIdle()
+            composeTestRule.onAllNodesWithTag("pomodoro_dialog").assertCountEquals(0)
+            composeTestRule.onNodeWithTag("pomodoro_active_pill").assertIsDisplayed()
+            assertTrue(vm.hasActivePomodoroSession.value)
+            assertEquals(task1Id, vm.activePomodoroTask.value?.id)
+
+            // 3. Tapping active Pomodoro pill reopens dialog; dismissing & recreating again keeps it closed
+            composeTestRule.onNodeWithTag("pomodoro_active_pill").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("pomodoro_dialog").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("close_pomodoro_button").performClick()
+            composeTestRule.waitForIdle()
+            restorationTester.emulateSavedInstanceStateRestore()
+            composeTestRule.waitForIdle()
+            composeTestRule.onAllNodesWithTag("pomodoro_dialog").assertCountEquals(0)
+
+            // 4. Starting a genuinely new task (Task 2) opens dialog automatically
+            composeTestRule.runOnUiThread {
+                vm.startPomodoroForTask(task2, expectedGeneration = 0L)
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("pomodoro_dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("pomodoro_dialog").assertIsDisplayed()
+            assertEquals(task2Id, vm.activePomodoroTask.value?.id)
+
+            // Minimize Task 2 & navigate to Settings -> PreviewReady -> Error(ACTIVE_POMODORO_SESSION) + recreation never pops dialog over Import UI
+            composeTestRule.onNodeWithTag("close_pomodoro_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("topbar_settings_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("settings_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            composeTestRule.runOnUiThread {
+                vm.stageImportFromUri(backupUri)
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("import_preview_dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("import_preview_confirm_button").performScrollTo().performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.importUiState.value is StudyImportUiState.Error && !vm.uiSnapshotState.value.isImportInProgress
+            }
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("settings_screen").performScrollToNode(hasTestTag("import_error_card"))
+            composeTestRule.onNodeWithTag("import_error_card").assertIsDisplayed()
+
+            restorationTester.emulateSavedInstanceStateRestore()
+            composeTestRule.waitForIdle()
+            composeTestRule.onAllNodesWithTag("pomodoro_dialog").assertCountEquals(0)
+            composeTestRule.onNodeWithTag("pomodoro_active_pill").assertIsDisplayed().assertIsEnabled()
+
+            // Clear import error and switch back to Dashboard
+            composeTestRule.onNodeWithTag("import_error_dismiss_button").performScrollTo().performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("nav_dashboard").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("dashboard_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            // 5. Same-task restart after session dismissal opens dialog cleanly, and same-task UI restart while minimized also opens dialog
+            composeTestRule.onNodeWithTag("pomodoro_active_pill").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("pomodoro_dismiss_session_button").performScrollTo().performClick()
+            composeTestRule.waitForIdle()
+            assertFalse(vm.hasActivePomodoroSession.value)
+
+            composeTestRule.onNodeWithTag("dashboard_screen")
+                .performScrollToNode(hasTestTag("start_pomodoro_next_up_button"))
+            composeTestRule.onNodeWithTag("start_pomodoro_next_up_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("pomodoro_dialog").assertIsDisplayed()
+            assertEquals(task1Id, vm.activePomodoroTask.value?.id)
+
+            // Minimize Task 1, then restart same Task 1 from Dashboard UI while active & minimized -> opens dialog cleanly
+            composeTestRule.onNodeWithTag("close_pomodoro_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onAllNodesWithTag("pomodoro_dialog").assertCountEquals(0)
+
+            composeTestRule.onNodeWithTag("start_pomodoro_next_up_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("pomodoro_dialog").assertIsDisplayed()
+
+            // Dismiss again and recreate -> remains dismissed
+            composeTestRule.onNodeWithTag("close_pomodoro_button").performClick()
+            composeTestRule.waitForIdle()
+            restorationTester.emulateSavedInstanceStateRestore()
+            composeTestRule.waitForIdle()
+            composeTestRule.onAllNodesWithTag("pomodoro_dialog").assertCountEquals(0)
+            assertEquals(0L, coordinator.dbGeneration.value)
+        } finally {
+            SnapshotTestSafDocumentsProvider.reset()
+            store.clear()
+            importsDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun mainActivity_uiOnlyImportSnackbarPreservesMessageWithIdleImportPhase(): Unit = runBlocking {
+        val db = createDatabase()
+        val today = LocalDate.now().toString()
+        seedDataset(db, tag = "P3SnackUi", today = today, loggedMinutes = 0)
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        val repository = StudyRepository(db)
+        val (vm, store) = createViewModel(repository)
+
+        try {
+            composeTestRule.setContent {
+                MyApplicationTheme {
+                    SmartStudyApp(viewModel = vm)
+                }
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("dashboard_screen")
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+
+            assertTrue(vm.requestImportLaunch())
+            assertEquals(ImportPhase.IDLE, coordinator.importPhase.value)
+            composeTestRule.waitForIdle()
+
+            composeTestRule.onNodeWithTag("dashboard_screen")
+                .performScrollToNode(hasTestTag("start_pomodoro_next_up_button"))
+            composeTestRule.waitForIdle()
+            composeTestRule.mainClock.autoAdvance = false
+            composeTestRule.onNodeWithTag("start_pomodoro_next_up_button").performClick()
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            composeTestRule.mainClock.advanceTimeBy(200L)
+
+            val expectedImportRejectedText = context.getString(R.string.mutation_rejected_import_in_progress)
+            assertEquals(
+                MutationResult.Rejected.ImportInProgress(ImportPhase.IDLE),
+                vm.lastMutationRejection.value
+            )
+            assertFalse(vm.hasActivePomodoroSession.value)
+            composeTestRule.onAllNodesWithTag("pomodoro_dialog").assertCountEquals(0)
+            composeTestRule.onNodeWithTag("mutation_rejection_snackbar_host").assertIsDisplayed()
+            composeTestRule.onNodeWithText(expectedImportRejectedText).assertIsDisplayed()
+        } finally {
+            composeTestRule.mainClock.autoAdvance = true
+            vm.onImportPickerCancelled()
+            store.clear()
+        }
+    }
+
     private fun buildTestBackupJson(displayName: String, today: String): String {
         val doc = StudyDataExportDocument(
             formatVersion = 1,

@@ -164,6 +164,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
 
     var currentScreen by rememberSaveable { mutableStateOf(ScreenTab.DASHBOARD) }
     var showPomodoroDialog by rememberSaveable { mutableStateOf(false) }
+    var lastAutoOpenedPomodoroTaskId by rememberSaveable { mutableStateOf<Long?>(null) }
 
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -216,9 +217,13 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
         }
     }
 
-    // If active pomodoro was launched while import UI is not active, automatically show dialog.
-    LaunchedEffect(activePomodoroTask) {
-        if (activePomodoroTask != null && !isImportModalOrTransitionActive) {
+    // Auto-open dialog once per active Pomodoro task without reopening minimized sessions across recreation.
+    LaunchedEffect(activePomodoroTask?.id, hasActivePomodoroSession, isImportModalOrTransitionActive) {
+        val task = activePomodoroTask
+        if (task == null || !hasActivePomodoroSession) {
+            lastAutoOpenedPomodoroTaskId = null
+        } else if (!isImportModalOrTransitionActive && lastAutoOpenedPomodoroTaskId != task.id) {
+            lastAutoOpenedPomodoroTaskId = task.id
             showPomodoroDialog = true
         }
     }
@@ -521,6 +526,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                         dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
                             viewModel.startPomodoroForTask(task, expectedGeneration = gen)
                             if (viewModel.hasActivePomodoroSession.value && !isImportModalOrTransitionActive) {
+                                lastAutoOpenedPomodoroTaskId = viewModel.activePomodoroTask.value?.id
                                 showPomodoroDialog = true
                             }
                         }
@@ -549,6 +555,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                         dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
                             viewModel.startPomodoroForTask(task, expectedGeneration = gen)
                             if (viewModel.hasActivePomodoroSession.value && !isImportModalOrTransitionActive) {
+                                lastAutoOpenedPomodoroTaskId = viewModel.activePomodoroTask.value?.id
                                 showPomodoroDialog = true
                             }
                         }
@@ -592,6 +599,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                         dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
                             viewModel.startPomodoroForTask(task, expectedGeneration = gen)
                             if (viewModel.hasActivePomodoroSession.value && !isImportModalOrTransitionActive) {
+                                lastAutoOpenedPomodoroTaskId = viewModel.activePomodoroTask.value?.id
                                 showPomodoroDialog = true
                             }
                         }

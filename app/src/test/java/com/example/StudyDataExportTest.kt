@@ -32,6 +32,7 @@ import com.example.data.db.DatabaseCoordinatorRegistry
 import com.example.data.db.ImportBeginResult
 import com.example.data.db.ImportPhase
 import com.example.data.db.MutationResult
+import com.example.data.export.BackupCacheTempRegistry
 import com.example.data.export.CleanupStatus
 import com.example.data.export.ExportBacklog
 import com.example.data.export.ExportChapter
@@ -43,8 +44,10 @@ import com.example.data.export.ExportTask
 import com.example.data.export.ExportUserProfile
 import com.example.data.export.StudyDataExportDocument
 import com.example.data.export.StudyDataExporter
+import com.example.data.export.StudyDataImporter
 import com.example.data.export.StudyExportFailureReason
 import com.example.data.export.StudyExportResult
+import com.example.data.export.StudyImportStageResult
 import com.example.data.model.BacklogEntity
 import com.example.data.model.ChapterEntity
 import com.example.data.model.ChatMessageEntity
@@ -67,6 +70,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import okio.BufferedSink
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -1246,6 +1250,576 @@ class StudyDataExportTest {
         val gen1Json = JSONObject(gen1File.readText())
         assertEquals(StudyDataExportDocument.ALLOWED_TOP_LEVEL_KEYS, gen1Json.keys().asSequence().toSet())
         assertFalse(gen1Json.has("exportedGeneration"))
+    }
+
+    @Test
+    fun exportExactTwentyThousandRecordLimitSucceedsAndImportsCleanly() = runBlocking {
+        seedBulkTasksSnapshot(totalRecords = StudyDataImporter.MAX_TOTAL_RECORDS)
+
+        val outFile = File(tempDir, "exact_20k_records.json")
+        val exporter = StudyDataExporter(database = database, cacheDir = tempDir)
+        val result = exporter.exportToUri(context.contentResolver, Uri.fromFile(outFile))
+
+        assertTrue("Expected Success at exact 20,000 limit, got $result", result is StudyExportResult.Success)
+        val success = result as StudyExportResult.Success
+        assertEquals(StudyDataImporter.MAX_TOTAL_RECORDS, success.recordCounts.totalRecords)
+        assertEquals(19_998, success.recordCounts.tasks)
+        assertTrue(outFile.exists() && outFile.length() <= StudyDataImporter.MAX_BACKUP_BYTES)
+        assertTrue(listStagingCacheFiles().isEmpty())
+        assertTrue(BackupCacheTempRegistry.snapshotForTests().none { it.startsWith(tempDir.canonicalPath) })
+
+        // Verify v1 importer accepts the exact 20,000-record streamed export
+        registerExportTestSafProvider()
+        val safInputUri = ExportTestSafDocumentsProvider.putPopulatedDocument(
+            docId = "import_20k_doc",
+            displayName = "exact_20k_records.json",
+            content = outFile.readBytes()
+        )
+        val importer = StudyDataImporter(tempDir)
+        val stageResult = importer.stageAndValidate(context.contentResolver, safInputUri)
+        assertTrue("Expected PreviewReady for 20k export, got $stageResult", stageResult is StudyImportStageResult.PreviewReady)
+        val preview = (stageResult as StudyImportStageResult.PreviewReady).preview
+        assertEquals(StudyDataImporter.MAX_TOTAL_RECORDS, preview.recordCounts.totalRecords)
+        importer.cleanupStagedFile(preview.stagedFile)
+    }
+
+    @Test
+    fun exportTwentyThousandOneRecordsRejectedFailFastWithCleanup() = runBlocking {
+        seedBulkTasksSnapshot(totalRecords = StudyDataImporter.MAX_TOTAL_RECORDS + 1)
+
+        val cursorEntered = AtomicBoolean(false)
+        registerExportTestSafProvider()
+        val docId = "reject_20001_saf"
+        val docUri = ExportTestSafDocumentsProvider.putEmptyDocument(docId, "over_limit.json")
+        val localTarget = File(tempDir, "over_limit_local.json")
+
+        val exporter = StudyDataExporter(
+            database = database,
+            cacheDir = tempDir,
+            appContext = context,
+            cursorRowHook = { _, _ -> cursorEntered.set(true) }
+        )
+
+        val safResult = exporter.exportToUri(context.contentResolver, docUri)
+        assertTrue("Expected TOO_MANY_RECORDS failure for SAF, got $safResult", safResult is StudyExportResult.Failure)
+        val safFailure = safResult as StudyExportResult.Failure
+        assertEquals(StudyExportFailureReason.TOO_MANY_RECORDS, safFailure.reason)
+        assertEquals(CleanupStatus.DELETED_INCOMPLETE_DESTINATION, safFailure.cleanupStatus)
+        assertFalse("SAF placeholder must be deleted on 20,001 limit failure", ExportTestSafDocumentsProvider.hasDocument(docId))
+        assertEquals(0, ExportTestSafDocumentsProvider.writeOpenCalls.get())
+        assertFalse("Must reject 20,001 records from COUNT(*) before iterating cursors", cursorEntered.get())
+
+        val fileResult = exporter.exportToUri(context.contentResolver, Uri.fromFile(localTarget))
+        assertTrue("Expected TOO_MANY_RECORDS failure for file URI, got $fileResult", fileResult is StudyExportResult.Failure)
+        assertEquals(StudyExportFailureReason.TOO_MANY_RECORDS, (fileResult as StudyExportResult.Failure).reason)
+        assertFalse(localTarget.exists())
+        assertTrue(listStagingCacheFiles().isEmpty())
+    }
+
+    @Test
+    fun exportExactTwentyFiveMiBByteLimitSucceedsAndOneByteOverFails() = runBlocking {
+        database.userProfileDao().insertOrUpdate(
+            UserProfileEntity(id = 1L, displayName = "Byte Limit User", onboardingCompleted = true)
+        )
+        database.subjectDao().insertAll(
+            listOf(SubjectEntity("physics", "Physics", "#3B82F6", "atom", 0, 0, 5))
+        )
+
+        // 899 large chat messages + 1 adjustable tail message stays well under 20,000 records
+        val chunkPayload = "a".repeat(29_080)
+        val messageCount = 900
+        val writableDb = database.openHelper.writableDatabase
+        writableDb.beginTransaction()
+        try {
+            val stmt = writableDb.compileStatement(
+                "INSERT INTO chat_messages (id, role, content, timestamp) VALUES (?, ?, ?, ?)"
+            )
+            for (i in 1..messageCount) {
+                stmt.bindLong(1, i.toLong())
+                stmt.bindString(2, "user")
+                stmt.bindString(3, if (i < messageCount) chunkPayload else "x")
+                stmt.bindLong(4, 1773500000000L + i)
+                stmt.executeInsert()
+                stmt.clearBindings()
+            }
+            writableDb.setTransactionSuccessful()
+        } finally {
+            writableDb.endTransaction()
+        }
+
+        val fixedMillis = 1773500000000L
+        val baselineExporter = StudyDataExporter(
+            database = database,
+            cacheDir = tempDir,
+            clockMillis = { fixedMillis }
+        )
+        val measureFile = File(tempDir, "measure_25mib.json")
+        val measureRes = baselineExporter.exportToUri(context.contentResolver, Uri.fromFile(measureFile))
+        assertTrue("Expected baseline success, got $measureRes", measureRes is StudyExportResult.Success)
+        val baseBytes = (measureRes as StudyExportResult.Success).byteCount
+        val remainingBytes = StudyDataImporter.MAX_BACKUP_BYTES - baseBytes
+        assertTrue("Expected positive remaining headroom ($remainingBytes)", remainingBytes in 100L..32_000L)
+
+        // Expand final chat message so UTF-8 JSON hits exact MAX_BACKUP_BYTES (26,214,400)
+        val exactContent = "x" + "b".repeat(remainingBytes.toInt())
+        writableDb.execSQL("UPDATE chat_messages SET content = ? WHERE id = ?", arrayOf<Any>(exactContent, messageCount))
+
+        val exactFile = File(tempDir, "exact_25mib.json")
+        val exactRes = baselineExporter.exportToUri(context.contentResolver, Uri.fromFile(exactFile))
+        assertTrue("Expected Success at exact 25 MiB, got $exactRes", exactRes is StudyExportResult.Success)
+        val exactSuccess = exactRes as StudyExportResult.Success
+        assertEquals(StudyDataImporter.MAX_BACKUP_BYTES, exactSuccess.byteCount)
+        assertEquals(StudyDataImporter.MAX_BACKUP_BYTES, exactFile.length())
+        assertTrue(listStagingCacheFiles().isEmpty())
+
+        // Verify v1 importer accepts exact 25 MiB export
+        registerExportTestSafProvider()
+        val exactSafInputUri = ExportTestSafDocumentsProvider.putPopulatedDocument(
+            docId = "import_exact_25mib",
+            displayName = "exact_25mib.json",
+            content = exactFile.readBytes()
+        )
+        val importer = StudyDataImporter(tempDir)
+        val stageExact = importer.stageAndValidate(context.contentResolver, exactSafInputUri)
+        assertTrue("Expected PreviewReady at exact 25 MiB, got $stageExact", stageExact is StudyImportStageResult.PreviewReady)
+        importer.cleanupStagedFile((stageExact as StudyImportStageResult.PreviewReady).preview.stagedFile)
+
+        // Push serialized size to exact 25 MiB + 1 byte -> must fail BACKUP_TOO_LARGE
+        writableDb.execSQL("UPDATE chat_messages SET content = ? WHERE id = ?", arrayOf<Any>(exactContent + "c", messageCount))
+        val overByteLocal = File(tempDir, "over_by_one_byte.json")
+        val overSafDocId = "over_by_one_saf"
+        val overSafUri = ExportTestSafDocumentsProvider.putEmptyDocument(overSafDocId, "over_by_one.json")
+
+        val overSafExporter = StudyDataExporter(
+            database = database,
+            cacheDir = tempDir,
+            appContext = context,
+            clockMillis = { fixedMillis }
+        )
+        val overLocalRes = overSafExporter.exportToUri(context.contentResolver, Uri.fromFile(overByteLocal))
+        assertTrue("Expected Failure at 25 MiB + 1 byte, got $overLocalRes", overLocalRes is StudyExportResult.Failure)
+        assertEquals(StudyExportFailureReason.BACKUP_TOO_LARGE, (overLocalRes as StudyExportResult.Failure).reason)
+        assertFalse(overByteLocal.exists())
+
+        val overSafRes = overSafExporter.exportToUri(context.contentResolver, overSafUri)
+        assertTrue("Expected SAF Failure at 25 MiB + 1 byte, got $overSafRes", overSafRes is StudyExportResult.Failure)
+        val overSafFailure = overSafRes as StudyExportResult.Failure
+        assertEquals(StudyExportFailureReason.BACKUP_TOO_LARGE, overSafFailure.reason)
+        assertEquals(CleanupStatus.DELETED_INCOMPLETE_DESTINATION, overSafFailure.cleanupStatus)
+        assertFalse(ExportTestSafDocumentsProvider.hasDocument(overSafDocId))
+        assertEquals(0, ExportTestSafDocumentsProvider.writeOpenCalls.get())
+        assertTrue(listStagingCacheFiles().isEmpty())
+
+        // Also confirm postSerializeHook bytes count toward 25 MiB limit (reset to exact 25 MiB + 1 hook byte)
+        writableDb.execSQL("UPDATE chat_messages SET content = ? WHERE id = ?", arrayOf<Any>(exactContent, messageCount))
+        val hookOverflowFile = File(tempDir, "hook_overflow.json")
+        val hookOverflowExporter = StudyDataExporter(
+            database = database,
+            cacheDir = tempDir,
+            clockMillis = { fixedMillis },
+            postSerializeHook = { sink -> sink.writeUtf8(" ") }
+        )
+        val hookRes = hookOverflowExporter.exportToUri(context.contentResolver, Uri.fromFile(hookOverflowFile))
+        assertTrue("Expected BACKUP_TOO_LARGE when postSerializeHook pushes past 25 MiB, got $hookRes", hookRes is StudyExportResult.Failure)
+        assertEquals(StudyExportFailureReason.BACKUP_TOO_LARGE, (hookRes as StudyExportResult.Failure).reason)
+        assertFalse(hookOverflowFile.exists())
+        assertTrue(listStagingCacheFiles().isEmpty())
+
+        // Verify multibyte UTF-8 characters are counted by UTF-8 bytes (1 char 'अ' = 3 UTF-8 bytes)
+        writableDb.execSQL(
+            "UPDATE chat_messages SET content = ? WHERE id = ?",
+            arrayOf<Any>(exactContent.dropLast(2) + "अ", messageCount)
+        )
+        val utf8OverFile = File(tempDir, "utf8_over_limit.json")
+        val utf8OverRes = baselineExporter.exportToUri(context.contentResolver, Uri.fromFile(utf8OverFile))
+        assertTrue("Expected BACKUP_TOO_LARGE when 3-byte UTF-8 char crosses 25 MiB, got $utf8OverRes", utf8OverRes is StudyExportResult.Failure)
+        assertEquals(StudyExportFailureReason.BACKUP_TOO_LARGE, (utf8OverRes as StudyExportResult.Failure).reason)
+        assertFalse(utf8OverFile.exists())
+        assertTrue(listStagingCacheFiles().isEmpty())
+    }
+
+    @Test
+    fun exportPreservesDeterministicOrderByIdAscAcrossAllTables() = runBlocking {
+        database.userProfileDao().insertOrUpdate(
+            UserProfileEntity(id = 1L, displayName = "Ordering User", onboardingCompleted = true)
+        )
+        // Insert String & Long PKs deliberately out of ascending id order
+        database.subjectDao().insertAll(
+            listOf(
+                SubjectEntity("subj_c", "Chemistry", "#10B981", "flask", 1, 0, 5),
+                SubjectEntity("subj_a", "Physics", "#3B82F6", "atom", 1, 0, 3),
+                SubjectEntity("subj_b", "Maths", "#F59E0B", "sigma", 1, 0, 4)
+            )
+        )
+        database.chapterDao().insertAll(
+            listOf(
+                ChapterEntity("ch_3", "subj_c", "Ch 3", "12", "HIGH", "MASTERED", 5, ""),
+                ChapterEntity("ch_1", "subj_a", "Ch 1", "11", "MEDIUM", "NOT_STARTED", 2, ""),
+                ChapterEntity("ch_2", "subj_b", "Ch 2", "12", "LOW", "REVISION_PENDING", 4, "")
+            )
+        )
+        database.backlogDao().insertAll(
+            listOf(
+                BacklogEntity("bl_z", "subj_c", "Ch 3", "Topic Z", "MODERATE", "EASY", 1f, 0f, "UNRESOLVED", null, "MANUAL_ENTRY", 300L),
+                BacklogEntity("bl_a", "subj_a", "Ch 1", "Topic A", "CRITICAL", "HARD", 2f, 0f, "UNRESOLVED", null, "MISSED_DEADLINE", 100L),
+                BacklogEntity("bl_m", "subj_b", "Ch 2", "Topic M", "HIGH", "MODERATE", 1.5f, 0f, "SCHEDULED", "2026-03-18", "UNATTENDED_COACHING", 200L)
+            )
+        )
+        database.taskDao().insertTasks(
+            listOf(
+                TaskEntity(id = 30L, subjectId = "subj_c", title = "Task 30", scheduledDate = "2026-03-10"),
+                TaskEntity(id = 10L, subjectId = "subj_a", title = "Task 10", scheduledDate = "2026-03-15"),
+                TaskEntity(id = 20L, subjectId = "subj_b", title = "Task 20", scheduledDate = "2026-03-12")
+            )
+        )
+        listOf(500L, 100L, 300L).forEach { logId ->
+            database.studyLogDao().insertLog(
+                StudyLogEntity(id = logId, taskId = null, subjectId = "subj_a", sessionMinutes = 20, sessionDate = "2026-03-14", timestamp = 1773500000000L + logId)
+            )
+        }
+        listOf(90L, 10L, 40L).forEach { msgId ->
+            database.chatDao().insertMessage(
+                ChatMessageEntity(id = msgId, role = "user", content = "Message $msgId", timestamp = 1773500000000L + msgId)
+            )
+        }
+
+        val outFile = File(tempDir, "ordered_export.json")
+        val result = StudyDataExporter(database, tempDir).exportToUri(context.contentResolver, Uri.fromFile(outFile))
+        assertTrue(result is StudyExportResult.Success)
+
+        val dataJson = JSONObject(outFile.readText(Charsets.UTF_8)).getJSONObject("data")
+        fun extractStringIds(arr: JSONArray): List<String> = (0 until arr.length()).map { arr.getJSONObject(it).getString("id") }
+        fun extractLongIds(arr: JSONArray): List<Long> = (0 until arr.length()).map { arr.getJSONObject(it).getLong("id") }
+
+        assertEquals(listOf("subj_a", "subj_b", "subj_c"), extractStringIds(dataJson.getJSONArray("subjects")))
+        assertEquals(listOf("ch_1", "ch_2", "ch_3"), extractStringIds(dataJson.getJSONArray("chapters")))
+        assertEquals(listOf("bl_a", "bl_m", "bl_z"), extractStringIds(dataJson.getJSONArray("backlogs")))
+        assertEquals(listOf(10L, 20L, 30L), extractLongIds(dataJson.getJSONArray("tasks")))
+        assertEquals(listOf(100L, 300L, 500L), extractLongIds(dataJson.getJSONArray("studyLogs")))
+        assertEquals(listOf(10L, 40L, 90L), extractLongIds(dataJson.getJSONArray("chatMessages")))
+    }
+
+    @Test
+    fun exportRecordDigestCatchesChangedMissingReorderedAndCorruptedStagedRecords() = runBlocking {
+        database.userProfileDao().insertOrUpdate(
+            UserProfileEntity(id = 1L, displayName = "Digest Owner", onboardingCompleted = true)
+        )
+        database.subjectDao().insertAll(listOf(SubjectEntity("physics", "Physics", "#3B82F6", "atom", 1, 0, 5)))
+        database.taskDao().insertTasks(
+            listOf(
+                TaskEntity(id = 1L, subjectId = "physics", title = "Task Alpha", scheduledDate = "2026-03-14"),
+                TaskEntity(id = 2L, subjectId = "physics", title = "Task Beta", scheduledDate = "2026-03-15")
+            )
+        )
+
+        registerExportTestSafProvider()
+
+        suspend fun assertRejectedTampering(
+            docId: String,
+            mutator: (JSONObject) -> String
+        ) {
+            val safUri = ExportTestSafDocumentsProvider.putEmptyDocument(docId, "$docId.json")
+            val exporter = StudyDataExporter(
+                database = database,
+                cacheDir = tempDir,
+                appContext = context,
+                postStageWriteHook = { stagedFile ->
+                    val json = JSONObject(stagedFile.readText(Charsets.UTF_8))
+                    stagedFile.writeText(mutator(json), Charsets.UTF_8)
+                }
+            )
+            val result = exporter.exportToUri(context.contentResolver, safUri)
+            assertTrue("Expected SERIALIZATION_OR_VALIDATION_ERROR for $docId, got $result", result is StudyExportResult.Failure)
+            val failure = result as StudyExportResult.Failure
+            assertEquals(StudyExportFailureReason.SERIALIZATION_OR_VALIDATION_ERROR, failure.reason)
+            assertEquals(CleanupStatus.DELETED_INCOMPLETE_DESTINATION, failure.cleanupStatus)
+            assertFalse(ExportTestSafDocumentsProvider.hasDocument(docId))
+            assertTrue(listStagingCacheFiles().isEmpty())
+        }
+
+        // 1. Changed field value (counts intact, valid JSON -> caught by SHA-256 record digest)
+        assertRejectedTampering("tamper_changed") { root ->
+            val tasks = root.getJSONObject("data").getJSONArray("tasks")
+            tasks.getJSONObject(0).put("title", "Task Tampered")
+            root.toString()
+        }
+
+        // 2. Reordered records within tasks array (counts & items valid -> caught by SHA-256 record digest)
+        assertRejectedTampering("tamper_reordered") { root ->
+            val tasks = root.getJSONObject("data").getJSONArray("tasks")
+            val first = tasks.getJSONObject(0)
+            val second = tasks.getJSONObject(1)
+            val reordered = JSONArray().put(second).put(first)
+            root.getJSONObject("data").put("tasks", reordered)
+            root.toString()
+        }
+
+        // 3. Missing record in staged JSON array
+        assertRejectedTampering("tamper_missing") { root ->
+            val tasks = root.getJSONObject("data").getJSONArray("tasks")
+            val single = JSONArray().put(tasks.getJSONObject(0))
+            root.getJSONObject("data").put("tasks", single)
+            root.toString()
+        }
+
+        // 4. Corrupted record (unknown extra field rejected by strict failOnUnknown adapter)
+        assertRejectedTampering("tamper_corrupted_field") { root ->
+            root.getJSONObject("data").getJSONArray("tasks").getJSONObject(0).put("unexpectedField", true)
+            root.toString()
+        }
+    }
+
+    @Test
+    fun exportBlocksConcurrentMutationAndImportDuringCursorSnapshotThenReleasesLockBeforeHookAndSaf() = runBlocking {
+        assertTrue(repository.initializeDatabaseIfEmpty() is MutationResult.Success)
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(database)
+        val initialGen = coordinator.dbGeneration.value
+
+        val enteredTasksCursor = CompletableDeferred<Unit>()
+        val allowCursorContinue = CompletableDeferred<Unit>()
+        val postHookRanWithUnlockedMutex = AtomicBoolean(false)
+
+        val exporter = StudyDataExporter(
+            database = database,
+            cacheDir = tempDir,
+            appContext = context,
+            cursorRowHook = { tableName, rowIndex ->
+                if (tableName == "tasks" && rowIndex == 0) {
+                    enteredTasksCursor.complete(Unit)
+                    runBlocking { allowCursorContinue.await() }
+                }
+            },
+            postSerializeHook = { _ ->
+                val importAcquire = runBlocking(Dispatchers.IO) {
+                    withTimeout(2_000) {
+                        coordinator.beginImport()
+                    }
+                }
+                if (importAcquire is ImportBeginResult.Acquired) {
+                    postHookRanWithUnlockedMutex.set(true)
+                    runBlocking(Dispatchers.IO) {
+                        coordinator.endImportAfterFailureOrCancellation(importAcquire.session)
+                    }
+                }
+            }
+        )
+
+        val outFile = File(tempDir, "concurrent_snapshot_export.json")
+        val initialTaskCount = database.taskDao().getAllTasksSync().size
+
+        val exportJob = async(Dispatchers.IO) {
+            exporter.exportToUri(context.contentResolver, Uri.fromFile(outFile))
+        }
+        enteredTasksCursor.await()
+
+        // Launch concurrent mutation while cursor snapshot transaction holds coordinator lock
+        val mutationCompletedWhileLocked = AtomicBoolean(false)
+        val mutationJob = async(Dispatchers.IO) {
+            val res = repository.addTask(
+                TaskEntity(subjectId = "physics", title = "Concurrent Task", scheduledDate = "2026-03-14"),
+                expectedGeneration = initialGen
+            )
+            mutationCompletedWhileLocked.set(res is MutationResult.Success)
+            res
+        }
+
+        // Mutation cannot complete while cursor snapshot lock is held; release cursor streaming now
+        assertFalse("Mutation must block while snapshot read lock is held", mutationCompletedWhileLocked.get())
+        allowCursorContinue.complete(Unit)
+
+        val exportResult = exportJob.await()
+        val mutationResult = mutationJob.await()
+
+        assertTrue("Expected export Success, got $exportResult", exportResult is StudyExportResult.Success)
+        assertTrue("Expected concurrent mutation Success after lock release, got $mutationResult", mutationResult is MutationResult.Success)
+        assertTrue("beginImport() must be able to acquire lock inside postSerializeHook once snapshot lock releases", postHookRanWithUnlockedMutex.get())
+        val success = exportResult as StudyExportResult.Success
+        assertEquals("Exported snapshot must reflect pre-mutation task count", initialTaskCount, success.recordCounts.tasks)
+        assertEquals(initialTaskCount + 1, database.taskDao().getAllTasksSync().size)
+        assertTrue(listStagingCacheFiles().isEmpty())
+    }
+
+    @Test
+    fun exportCancellationDuringCursorIterationClosesCursorsReleasesMutexAndCleansArtifacts() = runBlocking {
+        assertTrue(repository.initializeDatabaseIfEmpty() is MutationResult.Success)
+        registerExportTestSafProvider()
+        val docId = "cancel_during_cursor_doc"
+        val docUri = ExportTestSafDocumentsProvider.putEmptyDocument(docId, "cancel_cursor.json")
+
+        val enteredCursor = CountDownLatch(1)
+        val releaseCursorWait = CountDownLatch(1)
+
+        val exporter = StudyDataExporter(
+            database = database,
+            cacheDir = tempDir,
+            appContext = context,
+            cursorRowHook = { tableName, rowIndex ->
+                if (tableName == "tasks" && rowIndex == 0) {
+                    enteredCursor.countDown()
+                    releaseCursorWait.await(5, TimeUnit.SECONDS)
+                }
+            }
+        )
+
+        val job = async(Dispatchers.IO) {
+            exporter.exportToUri(context.contentResolver, docUri)
+        }
+        assertTrue(enteredCursor.await(5, TimeUnit.SECONDS))
+        job.cancel()
+        releaseCursorWait.countDown()
+
+        try {
+            job.await()
+            fail("Expected CancellationException during cursor iteration")
+        } catch (_: CancellationException) {
+            // Expected
+        }
+
+        // Mutex & transaction must be released so subsequent mutations succeed immediately
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(database)
+        val mutationAfterCancel = withTimeout(2_000) {
+            repository.addTask(
+                TaskEntity(subjectId = "physics", title = "Post-Cancel Task", scheduledDate = "2026-03-14"),
+                expectedGeneration = coordinator.dbGeneration.value
+            )
+        }
+        assertTrue("Coordinator mutex must be unlocked after cursor cancellation", mutationAfterCancel is MutationResult.Success)
+        assertTrue("Staging cache files must be deleted after cursor cancellation", listStagingCacheFiles().isEmpty())
+        assertTrue(BackupCacheTempRegistry.snapshotForTests().none { it.startsWith(tempDir.canonicalPath) })
+        assertFalse("SAF placeholder must be deleted after cursor cancellation", ExportTestSafDocumentsProvider.hasDocument(docId))
+        assertEquals(1, ExportTestSafDocumentsProvider.deleteCalls.get())
+        assertEquals(0, ExportTestSafDocumentsProvider.writeOpenCalls.get())
+    }
+
+    @Test
+    fun exportRepeatedCallsToUriAndStreamLeaveZeroArtifactsAndTrackGenerations() = runBlocking {
+        assertTrue(repository.initializeDatabaseIfEmpty() is MutationResult.Success)
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(database)
+        val exporter = StudyDataExporter(database = database, cacheDir = tempDir, appContext = context)
+
+        // 1. Export via exportToStream (streaming path!)
+        val streamBuffer = java.io.ByteArrayOutputStream()
+        val streamRes = exporter.exportToStream { streamBuffer }
+        assertTrue("Expected stream export success, got $streamRes", streamRes is StudyExportResult.Success)
+        assertTrue(streamBuffer.size() > 0)
+        assertTrue(listStagingCacheFiles().isEmpty())
+
+        // 2. Repeated exportToUri calls across evolving mutations
+        repeat(3) { idx ->
+            val gen = coordinator.dbGeneration.value
+            val addOutcome = repository.addTask(
+                TaskEntity(subjectId = "physics", title = "Repeated Task #$idx", scheduledDate = "2026-03-14"),
+                expectedGeneration = gen
+            )
+            assertTrue(addOutcome is MutationResult.Success)
+
+            val file = File(tempDir, "repeated_export_$idx.json")
+            val res = exporter.exportToUri(context.contentResolver, Uri.fromFile(file))
+            assertTrue("Expected repeated export #$idx success, got $res", res is StudyExportResult.Success)
+            assertEquals(file.length(), (res as StudyExportResult.Success).byteCount)
+            assertTrue(listStagingCacheFiles().isEmpty())
+            assertTrue(BackupCacheTempRegistry.snapshotForTests().none { it.startsWith(tempDir.canonicalPath) })
+        }
+    }
+
+    @Test
+    fun exportSafPartialWriteFailureCleansUpPlaceholderAndPreservesDb() = runBlocking {
+        assertTrue(repository.initializeDatabaseIfEmpty() is MutationResult.Success)
+        registerExportTestSafProvider()
+        val docId = "saf_partial_cleanup_doc"
+        val docUri = ExportTestSafDocumentsProvider.putEmptyDocument(docId, "saf_partial.json", supportsDelete = true)
+
+        val exporter = StudyDataExporter(
+            database = database,
+            cacheDir = tempDir,
+            appContext = context,
+            outputStreamWrapper = { delegate ->
+                object : OutputStream() {
+                    private var written = 0
+                    override fun write(b: Int) {
+                        if (written >= 32) throw IOException("Simulated SAF I/O failure")
+                        delegate.write(b)
+                        written++
+                    }
+
+                    override fun write(b: ByteArray, off: Int, len: Int) {
+                        val chunk = minOf(len, (32 - written).coerceAtLeast(0))
+                        if (chunk > 0) {
+                            delegate.write(b, off, chunk)
+                            written += chunk
+                        }
+                        if (chunk < len) throw IOException("Simulated SAF I/O failure")
+                    }
+
+                    override fun flush() = delegate.flush()
+                    override fun close() = delegate.close()
+                }
+            }
+        )
+
+        val result = exporter.exportToUri(context.contentResolver, docUri)
+        assertTrue(result is StudyExportResult.Failure)
+        val failure = result as StudyExportResult.Failure
+        assertEquals(StudyExportFailureReason.STORAGE_WRITE_ERROR, failure.reason)
+        assertEquals(CleanupStatus.DELETED_INCOMPLETE_DESTINATION, failure.cleanupStatus)
+        assertFalse(ExportTestSafDocumentsProvider.hasDocument(docId))
+        assertTrue(listStagingCacheFiles().isEmpty())
+    }
+
+    @Test
+    fun exportBuildExportDocumentCompatibilityApiEnforcesRecordLimit() = runBlocking {
+        seedBulkTasksSnapshot(totalRecords = StudyDataImporter.MAX_TOTAL_RECORDS + 1)
+        val exporter = StudyDataExporter(database = database, cacheDir = tempDir)
+
+        try {
+            exporter.buildExportDocument()
+            fail("Expected TOO_MANY_RECORDS rejection from buildExportDocument() at 20,001 records")
+        } catch (t: Throwable) {
+            assertTrue(
+                "Expected record limit message, got ${t.message}",
+                t.message?.contains("20000") == true || t.message?.contains("20001") == true
+            )
+        }
+    }
+
+    private fun seedBulkTasksSnapshot(totalRecords: Int) {
+        val taskCount = totalRecords - 2
+        require(taskCount >= 0)
+        database.userProfileDao().let {
+            runBlocking {
+                it.insertOrUpdate(
+                    UserProfileEntity(id = 1L, displayName = "Bulk Limit User", onboardingCompleted = true)
+                )
+            }
+        }
+        runBlocking {
+            database.subjectDao().insertAll(
+                listOf(SubjectEntity("physics", "Physics", "#3B82F6", "atom", 0, 0, 5))
+            )
+        }
+        val db = database.openHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            val stmt = db.compileStatement(
+                """
+                INSERT INTO tasks (
+                    id, subjectId, chapterId, title, description, taskType, priority,
+                    status, scheduledDate, scheduledStartTime, estimatedMinutes,
+                    actualMinutesSpent, isBacklog, backlogReferenceId, createdAt, completedAt
+                ) VALUES (?, 'physics', NULL, ?, '', 'THEORY', 'MEDIUM', 'PENDING', '2026-03-14', NULL, 30, 0, 0, NULL, ?, NULL)
+                """.trimIndent()
+            )
+            for (i in 1..taskCount) {
+                stmt.bindLong(1, i.toLong())
+                stmt.bindString(2, "T$i")
+                stmt.bindLong(3, 1773500000000L + i)
+                stmt.executeInsert()
+                stmt.clearBindings()
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     private fun listStagingCacheFiles(): List<File> =

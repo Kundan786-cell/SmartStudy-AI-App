@@ -80,6 +80,7 @@ import android.provider.DocumentsContract
 import android.provider.DocumentsProvider
 import android.provider.OpenableColumns
 import android.system.Os
+import com.example.data.export.BackupCacheTempRegistry
 import com.example.data.export.ExportBacklog
 import com.example.data.export.ExportChapter
 import com.example.data.export.ExportChatMessage
@@ -93,7 +94,9 @@ import com.example.data.export.StudyDataExportDocument
 import com.example.data.export.StudyDataExporter
 import com.example.data.export.StudyDataImporter
 import com.example.data.export.StudyExportResult
+import com.example.data.export.StudyImportFailureReason
 import com.example.data.export.StudyImportStageResult
+import com.example.viewmodel.StudyImportUiState
 import com.squareup.moshi.Moshi
 import org.robolectric.Robolectric
 import org.robolectric.Shadows
@@ -104,7 +107,9 @@ import java.io.FilterOutputStream
 import java.time.LocalDate
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.CoroutineContext
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -1491,6 +1496,489 @@ class StartupRecoveryViewModelTest {
             store.clear()
             Dispatchers.resetMain()
             exportOutDir.deleteRecursively()
+            importsDir.deleteRecursively()
+        }
+    }
+
+    // 17. P3-01: UI-only import states report ImportPhase.IDLE (not synthetic PENDING); cleared VM emits no rejection.
+    @Test
+    fun pomodoroRejectionDuringUiOnlyImportStatesReportsIdlePhaseAndClearedVmEmitsNothing(): Unit = runBlocking {
+        val db = createDatabase()
+        seedUnreconciledDataset(db, tag = "P3Phase")
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val store = ViewModelStore()
+
+        val importsDir = File(context.cacheDir, StudyDataImporter.IMPORTS_CACHE_DIR_NAME).apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        CleanupTestSafDocumentsProvider.reset()
+        val providerInfo = ProviderInfo().apply {
+            authority = CLEANUP_TEST_SAF_AUTHORITY
+            packageName = context.packageName
+            name = CleanupTestSafDocumentsProvider::class.java.name
+            exported = true
+            grantUriPermissions = true
+            readPermission = android.Manifest.permission.MANAGE_DOCUMENTS
+            writePermission = android.Manifest.permission.MANAGE_DOCUMENTS
+        }
+        Robolectric.buildContentProvider(CleanupTestSafDocumentsProvider::class.java).create(providerInfo)
+        Shadows.shadowOf(context.packageManager).addResolveInfoForIntent(
+            Intent(DocumentsContract.PROVIDER_INTERFACE),
+            ResolveInfo().apply { this.providerInfo = providerInfo }
+        )
+
+        val enteredStaging = CompletableDeferred<Unit>()
+        val releaseStaging = CompletableDeferred<Unit>()
+        val stagedUri = CleanupTestSafDocumentsProvider.putLatchedDocument(
+            docId = "p3_phase_latched",
+            displayName = "p3_phase.json",
+            content = buildMinimalBackupJson("P3 Phase").toByteArray(Charsets.UTF_8),
+            onBeforeComplete = {
+                enteredStaging.complete(Unit)
+                runBlocking { releaseStaging.await() }
+            }
+        )
+
+        var collectJob: Job? = null
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            pumpUntil(mainDispatcher, ioDispatcher) { vm.uiSnapshotState.value.displayedGeneration == 0L }
+            val task = vm.uiSnapshotState.value.allTasks.single()
+
+            // SelectingFile while coordinator phase is IDLE -> ImportInProgress(IDLE)
+            assertTrue(vm.requestImportLaunch())
+            assertEquals(ImportPhase.IDLE, coordinator.importPhase.value)
+            vm.startPomodoroForTask(task, expectedGeneration = 0L, durationMinutes = 10)
+            assertEquals(MutationResult.Rejected.ImportInProgress(ImportPhase.IDLE), vm.lastMutationRejection.value)
+            vm.togglePomodoroPause()
+            assertEquals(MutationResult.Rejected.ImportInProgress(ImportPhase.IDLE), vm.lastMutationRejection.value)
+
+            // StagingAndValidating while coordinator phase is IDLE -> ImportInProgress(IDLE)
+            vm.stageImportFromUri(stagedUri)
+            withTimeout(5_000L) { enteredStaging.await() }
+            mainDispatcher.scheduler.runCurrent()
+            assertTrue(vm.importUiState.value is StudyImportUiState.StagingAndValidating)
+            assertEquals(ImportPhase.IDLE, coordinator.importPhase.value)
+            val prevEventId = vm.mutationRejectionNotice.value?.eventId ?: 0L
+            vm.startPomodoroForTask(task, expectedGeneration = 0L, durationMinutes = 10)
+            assertEquals(MutationResult.Rejected.ImportInProgress(ImportPhase.IDLE), vm.lastMutationRejection.value)
+            assertTrue((vm.mutationRejectionNotice.value?.eventId ?: 0L) > prevEventId)
+
+            // PreviewReady while coordinator phase is IDLE -> ImportInProgress(IDLE)
+            releaseStaging.complete(Unit)
+            pumpUntil(mainDispatcher, ioDispatcher) { vm.importUiState.value is StudyImportUiState.PreviewReady }
+            assertEquals(ImportPhase.IDLE, coordinator.importPhase.value)
+            val beforePreviewStartEventId = vm.mutationRejectionNotice.value!!.eventId
+            vm.startPomodoroForTask(task, expectedGeneration = 0L, durationMinutes = 10)
+            assertEquals(MutationResult.Rejected.ImportInProgress(ImportPhase.IDLE), vm.lastMutationRejection.value)
+            assertTrue(vm.mutationRejectionNotice.value!!.eventId > beforePreviewStartEventId)
+
+            vm.cancelPreview()
+            vm.lastStagedCleanupJob?.join()
+
+            // Cleared ViewModel must NOT emit rejection events or start a Pomodoro session
+            val lastEventIdBeforeClear = vm.mutationRejectionNotice.value!!.eventId
+            store.clear()
+            vm.startPomodoroForTask(task, expectedGeneration = 0L, durationMinutes = 10)
+            vm.togglePomodoroPause()
+            assertFalse(vm.hasActivePomodoroSession.value)
+            assertFalse(vm.isPomodoroRunning.value)
+            assertEquals(lastEventIdBeforeClear, vm.mutationRejectionNotice.value?.eventId)
+        } finally {
+            releaseStaging.complete(Unit)
+            collectJob?.cancelAndJoin()
+            CleanupTestSafDocumentsProvider.reset()
+            store.clear()
+            Dispatchers.resetMain()
+            importsDir.deleteRecursively()
+        }
+    }
+
+    // 18. P3-02: Countdown reaching zero during SelectingFile, StagingAndValidating, or PreviewReady preserves session & commits once on explicit finish after cancel.
+    @Test
+    fun pomodoroCountdownZeroDuringImportUiStatesPreservesSessionBlocksWriteAndRecordsOnceAfterCancel(): Unit = runBlocking {
+        val db = createDatabase()
+        seedUnreconciledDataset(db, tag = "P3Timer")
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val store = ViewModelStore()
+
+        val importsDir = File(context.cacheDir, StudyDataImporter.IMPORTS_CACHE_DIR_NAME).apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        CleanupTestSafDocumentsProvider.reset()
+        val providerInfo = ProviderInfo().apply {
+            authority = CLEANUP_TEST_SAF_AUTHORITY
+            packageName = context.packageName
+            name = CleanupTestSafDocumentsProvider::class.java.name
+            exported = true
+            grantUriPermissions = true
+            readPermission = android.Manifest.permission.MANAGE_DOCUMENTS
+            writePermission = android.Manifest.permission.MANAGE_DOCUMENTS
+        }
+        Robolectric.buildContentProvider(CleanupTestSafDocumentsProvider::class.java).create(providerInfo)
+        Shadows.shadowOf(context.packageManager).addResolveInfoForIntent(
+            Intent(DocumentsContract.PROVIDER_INTERFACE),
+            ResolveInfo().apply { this.providerInfo = providerInfo }
+        )
+
+        val enteredStaging = CompletableDeferred<Unit>()
+        val releaseStaging = CompletableDeferred<Unit>()
+        val latchedUri = CleanupTestSafDocumentsProvider.putLatchedDocument(
+            docId = "p3_timer_latched",
+            displayName = "p3_timer.json",
+            content = buildMinimalBackupJson("P3 Timer").toByteArray(Charsets.UTF_8),
+            onBeforeComplete = {
+                enteredStaging.complete(Unit)
+                runBlocking { releaseStaging.await() }
+            }
+        )
+        val immediateUri = CleanupTestSafDocumentsProvider.putImmediateDocument(
+            docId = "p3_timer_immediate",
+            displayName = "p3_timer_immediate.json",
+            content = buildMinimalBackupJson("P3 Timer Immediate").toByteArray(Charsets.UTF_8)
+        )
+
+        var collectJob: Job? = null
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            pumpUntil(mainDispatcher, ioDispatcher) { vm.uiSnapshotState.value.displayedGeneration == 0L }
+            val task = vm.uiSnapshotState.value.allTasks.single()
+            val baselineLogs = db.studyLogDao().getAllLogsSync().size
+
+            // Part A: Zero reached during SelectingFile preserves session without DB write
+            vm.startPomodoroForTask(task, expectedGeneration = 0L, durationMinutes = 1)
+            mainDispatcher.scheduler.advanceTimeBy(30_000L)
+            mainDispatcher.scheduler.runCurrent()
+            assertTrue(vm.requestImportLaunch())
+            assertTrue(vm.importUiState.value is StudyImportUiState.SelectingFile)
+            val dispatchesBeforeZeroSelect = ioDispatcher.totalDispatches
+
+            mainDispatcher.scheduler.advanceTimeBy(35_000L)
+            mainDispatcher.scheduler.runCurrent()
+            assertFalse(vm.isPomodoroRunning.value)
+            assertEquals(0, vm.pomodoroRemainingSeconds.value)
+            assertEquals(60, vm.pomodoroTotalSeconds.value)
+            assertTrue(vm.hasActivePomodoroSession.value)
+            assertEquals(task.id, vm.activePomodoroTask.value?.id)
+            assertEquals("physics", vm.activePomodoroSubjectId.value)
+            assertTrue(StudyViewModel.isPomodoroSessionVisible(vm.hasActivePomodoroSession.value, vm.isPomodoroRunning.value, vm.activePomodoroTask.value, vm.pomodoroRemainingSeconds.value, vm.pomodoroTotalSeconds.value))
+            assertTrue(vm.importUiState.value is StudyImportUiState.SelectingFile)
+            assertEquals(dispatchesBeforeZeroSelect, ioDispatcher.totalDispatches)
+            assertEquals(baselineLogs, db.studyLogDao().getAllLogsSync().size)
+
+            // Return to Idle via picker cancel -> explicit finish records once cleanly
+            vm.onImportPickerCancelled()
+            vm.finishPomodoroSession()
+            withTimeout(5_000L) {
+                while (db.studyLogDao().getAllLogsSync().size != baselineLogs + 1 ||
+                    vm.uiSnapshotState.value.snapshot?.studyLogs?.size != baselineLogs + 1
+                ) {
+                    mainDispatcher.scheduler.runCurrent()
+                    kotlinx.coroutines.yield()
+                }
+            }
+            val logsAfterFirstFinish = db.studyLogDao().getAllLogsSync()
+            assertEquals(baselineLogs + 1, logsAfterFirstFinish.size)
+            assertFalse(vm.hasActivePomodoroSession.value)
+            // Repeated finish call must not duplicate
+            val dispatchesAfterFinish = ioDispatcher.totalDispatches
+            vm.finishPomodoroSession()
+            mainDispatcher.scheduler.runCurrent()
+            assertEquals(dispatchesAfterFinish, ioDispatcher.totalDispatches)
+            assertEquals(baselineLogs + 1, db.studyLogDao().getAllLogsSync().size)
+
+            // Part B: Zero reached during StagingAndValidating preserves session & does not cancel staging
+            vm.startPomodoroForTask(task, expectedGeneration = 0L, durationMinutes = 1)
+            mainDispatcher.scheduler.advanceTimeBy(30_000L)
+            mainDispatcher.scheduler.runCurrent()
+            vm.stageImportFromUri(latchedUri)
+            withTimeout(5_000L) { enteredStaging.await() }
+            mainDispatcher.scheduler.runCurrent()
+            assertTrue(vm.importUiState.value is StudyImportUiState.StagingAndValidating)
+            mainDispatcher.scheduler.advanceTimeBy(35_000L)
+            mainDispatcher.scheduler.runCurrent()
+            assertFalse(vm.isPomodoroRunning.value)
+            assertEquals(0, vm.pomodoroRemainingSeconds.value)
+            assertTrue(vm.hasActivePomodoroSession.value)
+            assertEquals(task.id, vm.activePomodoroTask.value?.id)
+            assertTrue(vm.importUiState.value is StudyImportUiState.StagingAndValidating)
+            assertEquals(baselineLogs + 1, db.studyLogDao().getAllLogsSync().size)
+
+            // Transition to PreviewReady; confirm must hit retryable ACTIVE_POMODORO_SESSION
+            releaseStaging.complete(Unit)
+            pumpUntil(mainDispatcher, ioDispatcher) { vm.importUiState.value is StudyImportUiState.PreviewReady }
+            val stagedFileFromStaging = (vm.importUiState.value as StudyImportUiState.PreviewReady).sessionPreview.preview.stagedFile
+            assertTrue(stagedFileFromStaging.exists())
+
+            vm.confirmStagedImport(expectedGeneration = 0L)
+            pumpUntil(mainDispatcher, ioDispatcher) { vm.importUiState.value is StudyImportUiState.Error }
+            val errState = vm.importUiState.value as StudyImportUiState.Error
+            assertEquals(StudyImportFailureReason.ACTIVE_POMODORO_SESSION, errState.errorState.reason)
+            assertTrue(errState.errorState.isRetryable)
+            assertTrue(errState.errorState.stagedFilePreserved)
+            assertNotNull(errState.preservedPreview)
+            assertTrue(stagedFileFromStaging.exists())
+            vm.dismissImportFeedback()
+            vm.lastStagedCleanupJob?.join()
+            vm.dismissPomodoro()
+
+            // Part C: Zero reached during PreviewReady & direct finish during PreviewReady preserves state + commits once after cancel
+            vm.startPomodoroForTask(task, expectedGeneration = 0L, durationMinutes = 1)
+            mainDispatcher.scheduler.advanceTimeBy(30_000L)
+            mainDispatcher.scheduler.runCurrent()
+            vm.stageImportFromUri(immediateUri)
+            pumpUntil(mainDispatcher, ioDispatcher) { vm.importUiState.value is StudyImportUiState.PreviewReady }
+            val stagedFilePreview = (vm.importUiState.value as StudyImportUiState.PreviewReady).sessionPreview.preview.stagedFile
+
+            mainDispatcher.scheduler.advanceTimeBy(35_000L)
+            mainDispatcher.scheduler.runCurrent()
+            assertFalse(vm.isPomodoroRunning.value)
+            assertEquals(0, vm.pomodoroRemainingSeconds.value)
+            assertTrue(vm.hasActivePomodoroSession.value)
+            assertEquals(task.id, vm.activePomodoroTask.value?.id)
+            assertTrue(vm.importUiState.value is StudyImportUiState.PreviewReady)
+            assertTrue(stagedFilePreview.exists())
+            assertEquals(baselineLogs + 1, db.studyLogDao().getAllLogsSync().size)
+
+            // Direct finish during PreviewReady rejects with ImportInProgress(IDLE) without wiping session or staged preview
+            vm.finishPomodoroSession()
+            assertEquals(MutationResult.Rejected.ImportInProgress(ImportPhase.IDLE), vm.lastMutationRejection.value)
+            assertTrue(vm.hasActivePomodoroSession.value)
+            assertEquals(0, vm.pomodoroRemainingSeconds.value)
+            assertEquals(task.id, vm.activePomodoroTask.value?.id)
+            assertTrue(vm.importUiState.value is StudyImportUiState.PreviewReady)
+            assertTrue(stagedFilePreview.exists())
+
+            // Cancelling Preview allows finishing once cleanly; repeated finish does not duplicate
+            vm.cancelPreview()
+            vm.lastStagedCleanupJob?.join()
+            assertFalse(stagedFilePreview.exists())
+            assertEquals(StudyImportUiState.Idle, vm.importUiState.value)
+
+            vm.finishPomodoroSession()
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                db.studyLogDao().getAllLogsSync().size == baselineLogs + 2
+            }
+            assertEquals(baselineLogs + 2, db.studyLogDao().getAllLogsSync().size)
+            assertFalse(vm.hasActivePomodoroSession.value)
+            vm.finishPomodoroSession()
+            mainDispatcher.scheduler.runCurrent()
+            assertEquals(baselineLogs + 2, db.studyLogDao().getAllLogsSync().size)
+            assertEquals(0L, coordinator.dbGeneration.value)
+        } finally {
+            releaseStaging.complete(Unit)
+            collectJob?.cancelAndJoin()
+            CleanupTestSafDocumentsProvider.reset()
+            store.clear()
+            Dispatchers.resetMain()
+            importsDir.deleteRecursively()
+        }
+    }
+
+    // 19. P3-02: Pausing, resetting, or dismissing mid-tick causes zero extra countdown decrements.
+    @Test
+    fun pomodoroPauseResetAndDismissRacesCauseZeroExtraDecrement(): Unit = runBlocking {
+        val db = createDatabase()
+        seedUnreconciledDataset(db, tag = "P3Tick")
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            pumpUntil(mainDispatcher, ioDispatcher) { vm.uiSnapshotState.value.displayedGeneration == 0L }
+            val task = vm.uiSnapshotState.value.allTasks.single()
+
+            vm.startPomodoroForTask(task, expectedGeneration = 0L, durationMinutes = 5)
+            mainDispatcher.scheduler.advanceTimeBy(1_500L)
+            mainDispatcher.scheduler.runCurrent()
+            assertEquals(299, vm.pomodoroRemainingSeconds.value)
+
+            vm.togglePomodoroPause()
+            mainDispatcher.scheduler.advanceTimeBy(2_000L)
+            mainDispatcher.scheduler.runCurrent()
+            assertFalse(vm.isPomodoroRunning.value)
+            assertEquals(299, vm.pomodoroRemainingSeconds.value)
+
+            vm.togglePomodoroPause()
+            mainDispatcher.scheduler.advanceTimeBy(1_500L)
+            mainDispatcher.scheduler.runCurrent()
+            assertEquals(298, vm.pomodoroRemainingSeconds.value)
+
+            vm.resetPomodoro()
+            mainDispatcher.scheduler.advanceTimeBy(2_000L)
+            mainDispatcher.scheduler.runCurrent()
+            assertFalse(vm.isPomodoroRunning.value)
+            assertEquals(300, vm.pomodoroRemainingSeconds.value)
+
+            vm.togglePomodoroPause()
+            mainDispatcher.scheduler.advanceTimeBy(500L)
+            mainDispatcher.scheduler.runCurrent()
+            vm.dismissPomodoro()
+            mainDispatcher.scheduler.advanceTimeBy(2_000L)
+            mainDispatcher.scheduler.runCurrent()
+            assertFalse(vm.hasActivePomodoroSession.value)
+            assertEquals(300, vm.pomodoroRemainingSeconds.value)
+        } finally {
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    // 20. P3-04: Cleanup scope reports ordinary exceptions, preserves existing temp registry entries, unregisters absent files, and propagates cancellation cleanly.
+    @Test
+    fun stagedCleanupExceptionHandlingContainsErrorsReconcilesRegistryAndPropagatesCancellation(): Unit = runBlocking {
+        val db = createDatabase()
+        seedUnreconciledDataset(db, tag = "P3Cleanup")
+        val ioDispatcher = TrackingIoDispatcher()
+        val throwOnCleanup = AtomicBoolean(false)
+        val repository = StudyRepository(
+            database = db,
+            ioDispatcher = ioDispatcher,
+            aiResponseProvider = { Result.failure(IllegalStateException("AI Mentor disabled")) },
+            importerFactory = { cacheDir ->
+                if (throwOnCleanup.get()) {
+                    throw IllegalStateException("Simulated cleanup exception")
+                }
+                StudyDataImporter(cacheDir = cacheDir, ioDispatcher = ioDispatcher)
+            }
+        )
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val store = ViewModelStore()
+
+        val importsDir = File(context.cacheDir, StudyDataImporter.IMPORTS_CACHE_DIR_NAME).apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        CleanupTestSafDocumentsProvider.reset()
+        val providerInfo = ProviderInfo().apply {
+            authority = CLEANUP_TEST_SAF_AUTHORITY
+            packageName = context.packageName
+            name = CleanupTestSafDocumentsProvider::class.java.name
+            exported = true
+            grantUriPermissions = true
+            readPermission = android.Manifest.permission.MANAGE_DOCUMENTS
+            writePermission = android.Manifest.permission.MANAGE_DOCUMENTS
+        }
+        Robolectric.buildContentProvider(CleanupTestSafDocumentsProvider::class.java).create(providerInfo)
+        Shadows.shadowOf(context.packageManager).addResolveInfoForIntent(
+            Intent(DocumentsContract.PROVIDER_INTERFACE),
+            ResolveInfo().apply { this.providerInfo = providerInfo }
+        )
+
+        val uriExisting = CleanupTestSafDocumentsProvider.putImmediateDocument(
+            docId = "p3_cleanup_existing",
+            displayName = "p3_cleanup_existing.json",
+            content = buildMinimalBackupJson("Cleanup Existing").toByteArray(Charsets.UTF_8)
+        )
+        val uriAbsent = CleanupTestSafDocumentsProvider.putImmediateDocument(
+            docId = "p3_cleanup_absent",
+            displayName = "p3_cleanup_absent.json",
+            content = buildMinimalBackupJson("Cleanup Absent").toByteArray(Charsets.UTF_8)
+        )
+        val uriCancel = CleanupTestSafDocumentsProvider.putImmediateDocument(
+            docId = "p3_cleanup_cancel",
+            displayName = "p3_cleanup_cancel.json",
+            content = buildMinimalBackupJson("Cleanup Cancel").toByteArray(Charsets.UTF_8)
+        )
+
+        val reportedFailures = mutableListOf<Throwable>()
+        var collectJob: Job? = null
+        var vmRef: StudyViewModel? = null
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false)
+            vmRef = vm
+            vm.cleanupFailureListener = { throwable -> reportedFailures.add(throwable) }
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            pumpUntil(mainDispatcher, ioDispatcher) { vm.uiSnapshotState.value.displayedGeneration == 0L }
+
+            // Part A: Existing staged file remains registered when cleanup throws
+            vm.stageImportFromUri(uriExisting)
+            pumpUntil(mainDispatcher, ioDispatcher) { vm.importUiState.value is StudyImportUiState.PreviewReady }
+            val existingFile = (vm.importUiState.value as StudyImportUiState.PreviewReady).sessionPreview.preview.stagedFile
+            assertTrue(existingFile.exists())
+            assertTrue(existingFile.canonicalPath in BackupCacheTempRegistry.snapshotForTests())
+
+            val dispatchesBeforeCancel1 = ioDispatcher.totalDispatches
+            throwOnCleanup.set(true)
+            vm.cancelPreview()
+            withTimeout(5_000L) { checkNotNull(vm.lastStagedCleanupJob).join() }
+
+            assertTrue("launchStagedFileCleanup must keep using repository.ioDispatcher", ioDispatcher.totalDispatches > dispatchesBeforeCancel1)
+            assertEquals(1, reportedFailures.size)
+            assertTrue(reportedFailures[0] is IllegalStateException)
+            assertTrue("Existing file must stay registered in BackupCacheTempRegistry", existingFile.canonicalPath in BackupCacheTempRegistry.snapshotForTests())
+            existingFile.delete()
+            BackupCacheTempRegistry.unregister(existingFile)
+
+            // Part B: Absent staged file is unregistered even when cleanup throws
+            throwOnCleanup.set(false)
+            vm.stageImportFromUri(uriAbsent)
+            pumpUntil(mainDispatcher, ioDispatcher) { vm.importUiState.value is StudyImportUiState.PreviewReady }
+            val absentFile = (vm.importUiState.value as StudyImportUiState.PreviewReady).sessionPreview.preview.stagedFile
+            assertTrue(absentFile.canonicalPath in BackupCacheTempRegistry.snapshotForTests())
+            assertTrue(absentFile.delete())
+
+            throwOnCleanup.set(true)
+            vm.cancelPreview()
+            withTimeout(5_000L) { checkNotNull(vm.lastStagedCleanupJob).join() }
+
+            assertEquals(2, reportedFailures.size)
+            assertFalse("Absent file must be unregistered even on cleanup error", absentFile.canonicalPath in BackupCacheTempRegistry.snapshotForTests())
+
+            // Part C: Cancellation propagates cleanly without invoking failure listener
+            throwOnCleanup.set(false)
+            vm.stageImportFromUri(uriCancel)
+            pumpUntil(mainDispatcher, ioDispatcher) { vm.importUiState.value is StudyImportUiState.PreviewReady }
+            val cancelFile = (vm.importUiState.value as StudyImportUiState.PreviewReady).sessionPreview.preview.stagedFile
+
+            val cleanupStarted = CompletableDeferred<Unit>()
+            val allowCleanupResume = CompletableDeferred<Unit>()
+            ioDispatcher.onBeforeDispatch = {
+                if (!cleanupStarted.isCompleted) {
+                    cleanupStarted.complete(Unit)
+                    allowCleanupResume.await()
+                }
+            }
+            vm.cancelPreview()
+            val cleanupJob = checkNotNull(vm.lastStagedCleanupJob)
+            withTimeout(5_000L) { cleanupStarted.await() }
+            cleanupJob.cancel()
+            allowCleanupResume.complete(Unit)
+            withTimeout(5_000L) { cleanupJob.join() }
+
+            assertTrue(cleanupJob.isCancelled)
+            assertEquals("Cancellation must NOT be reported as a cleanup failure", 2, reportedFailures.size)
+            ioDispatcher.onBeforeDispatch = null
+            cancelFile.delete()
+            BackupCacheTempRegistry.unregister(cancelFile)
+        } finally {
+            ioDispatcher.onBeforeDispatch = null
+            vmRef?.cleanupFailureListener = null
+            throwOnCleanup.set(false)
+            collectJob?.cancelAndJoin()
+            BackupCacheTempRegistry.clearForTests()
+            CleanupTestSafDocumentsProvider.reset()
+            store.clear()
+            Dispatchers.resetMain()
             importsDir.deleteRecursively()
         }
     }

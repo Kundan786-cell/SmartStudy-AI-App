@@ -2,6 +2,7 @@ package com.example.data.export
 
 import android.content.ContentResolver
 import android.content.Context
+import android.database.Cursor
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -14,7 +15,10 @@ import com.example.data.db.DatabaseCoordinatorRegistry
 import com.example.data.db.ImportPhase
 import com.example.data.db.SnapshotReadResult
 import com.squareup.moshi.JsonAdapter
+import com.squareup.moshi.JsonDataException
+import com.squareup.moshi.JsonEncodingException
 import com.squareup.moshi.JsonReader
+import com.squareup.moshi.JsonWriter
 import com.squareup.moshi.Moshi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -23,13 +27,18 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import okio.Buffer
 import okio.BufferedSink
+import okio.Sink
+import okio.Timeout
+import okio.blackholeSink
 import okio.buffer
 import okio.sink
 import okio.source
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
+import java.security.MessageDigest
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -61,6 +70,8 @@ enum class StudyExportFailureReason {
     DESTINATION_ALREADY_EXISTS,
     DESTINATION_UNVERIFIED,
     SERIALIZATION_OR_VALIDATION_ERROR,
+    BACKUP_TOO_LARGE,
+    TOO_MANY_RECORDS,
     STORAGE_WRITE_ERROR,
     DATABASE_READ_ERROR,
     IMPORT_IN_PROGRESS
@@ -93,8 +104,37 @@ private sealed class BuildExportOutcome {
     data class ImportInProgress(val phase: ImportPhase) : BuildExportOutcome()
 }
 
+private data class StreamedStageMetadata(
+    val stagingFile: File,
+    val formatVersion: Int,
+    val roomSchemaVersion: Int,
+    val exportedAt: String,
+    val exportedAtEpochMillis: Long,
+    val recordCounts: ExportRecordCounts,
+    val exportedGeneration: Long
+)
+
+private sealed class StageExportOutcome {
+    data class Ready(val metadata: StreamedStageMetadata) : StageExportOutcome()
+    data class ImportInProgress(val phase: ImportPhase) : StageExportOutcome()
+}
+
 private class ExportSuppressedByImportException(val phase: ImportPhase) :
     IllegalStateException("Export suppressed while backup import is ${phase.name}.")
+
+private class ExportDatabaseReadException(message: String, cause: Throwable? = null) :
+    RuntimeException(message, cause)
+
+private class ExportSerializationException(message: String, cause: Throwable? = null) :
+    RuntimeException(message, cause)
+
+private class ExportStorageWriteException(message: String, cause: Throwable? = null) :
+    IOException(message, cause)
+
+private class ExportLimitExceededException(
+    val reason: StudyExportFailureReason,
+    override val message: String
+) : RuntimeException(message)
 
 private sealed class DestinationTarget {
     data class NewLocalFile(val file: File) : DestinationTarget()
@@ -114,20 +154,123 @@ private data class SafProbeOutcome(
 )
 
 /**
- * Exports all seven Room tables into a versioned JSON file.
+ * Overflow-safe [Sink] wrapper that tracks exact UTF-8 bytes forwarded to [delegate] and aborts
+ * before any write can exceed [maxBytes].
+ */
+private class BoundedCountingSink(
+    private val delegate: Sink,
+    private val maxBytes: Long
+) : Sink {
+    var bytesWritten: Long = 0L
+        private set
+
+    override fun write(source: Buffer, byteCount: Long) {
+        if (byteCount < 0L) {
+            throw IllegalArgumentException("byteCount must be non-negative: $byteCount")
+        }
+        if (byteCount == 0L) return
+        val remaining = maxBytes - bytesWritten
+        if (byteCount > remaining) {
+            throw ExportLimitExceededException(
+                reason = StudyExportFailureReason.BACKUP_TOO_LARGE,
+                message = "Backup JSON exceeds maximum allowed size of $maxBytes bytes (25 MiB)."
+            )
+        }
+        delegate.write(source, byteCount)
+        bytesWritten += byteCount
+    }
+
+    override fun flush() = delegate.flush()
+
+    override fun timeout(): Timeout = delegate.timeout()
+
+    override fun close() = delegate.close()
+}
+
+/**
+ * O(1)-memory incremental SHA-256 digest over individual exported/validated records.
+ * Frames every record with `[0x01][tableKeyByteLen][tableKeyUtf8][recordJsonByteLen][recordJsonUtf8]`
+ * using identical canonical Moshi adapters (without retaining any record list or document in memory).
+ */
+private class RecordStreamDigest {
+    private val digest: MessageDigest = MessageDigest.getInstance("SHA-256")
+    private val scratchBuffer = Buffer()
+    private val copyChunk = ByteArray(8 * 1024)
+    private val headerBytes = ByteArray(1 + 4 + 8)
+
+    fun <T> update(tableKey: String, adapter: JsonAdapter<T>, record: T) {
+        scratchBuffer.clear()
+        adapter.toJson(scratchBuffer, record)
+        val tableBytes = tableKey.toByteArray(Charsets.UTF_8)
+        val payloadLen = scratchBuffer.size
+
+        // Unambiguous length-prefixed record framing
+        headerBytes[0] = 0x01
+        putIntBigEndian(headerBytes, 1, tableBytes.size)
+        putLongBigEndian(headerBytes, 5, payloadLen)
+
+        digest.update(headerBytes, 0, 5)
+        digest.update(tableBytes)
+        digest.update(headerBytes, 5, 8)
+
+        while (!scratchBuffer.exhausted()) {
+            val read = scratchBuffer.read(copyChunk, 0, copyChunk.size)
+            if (read > 0) {
+                digest.update(copyChunk, 0, read)
+            }
+        }
+        scratchBuffer.clear()
+    }
+
+    fun finishHex(): String {
+        val raw = digest.digest()
+        val hexChars = CharArray(raw.size * 2)
+        val alphabet = "0123456789abcdef"
+        for (i in raw.indices) {
+            val v = raw[i].toInt() and 0xFF
+            hexChars[i * 2] = alphabet[v ushr 4]
+            hexChars[i * 2 + 1] = alphabet[v and 0x0F]
+        }
+        return String(hexChars)
+    }
+
+    private fun putIntBigEndian(target: ByteArray, offset: Int, value: Int) {
+        target[offset] = ((value ushr 24) and 0xFF).toByte()
+        target[offset + 1] = ((value ushr 16) and 0xFF).toByte()
+        target[offset + 2] = ((value ushr 8) and 0xFF).toByte()
+        target[offset + 3] = (value and 0xFF).toByte()
+    }
+
+    private fun putLongBigEndian(target: ByteArray, offset: Int, value: Long) {
+        target[offset] = ((value ushr 56) and 0xFFL).toByte()
+        target[offset + 1] = ((value ushr 48) and 0xFFL).toByte()
+        target[offset + 2] = ((value ushr 40) and 0xFFL).toByte()
+        target[offset + 3] = ((value ushr 32) and 0xFFL).toByte()
+        target[offset + 4] = ((value ushr 24) and 0xFFL).toByte()
+        target[offset + 5] = ((value ushr 16) and 0xFFL).toByte()
+        target[offset + 6] = ((value ushr 8) and 0xFFL).toByte()
+        target[offset + 7] = (value and 0xFFL).toByte()
+    }
+}
+
+/**
+ * Exports all seven Room tables into a versioned JSON file using bounded-memory cursor streaming.
  *
- * SAF / ContentResolver guarantees and limitations:
+ * Architecture & guarantees:
+ * - Both [exportToUri] and [exportToStream] stream rows directly from SQLite cursors into a staged
+ *   JSON temp file inside a single [DatabaseMutationCoordinator.withNormalReadLock] + Room read
+ *   transaction, without materializing all seven table lists in heap.
+ * - Enforces [StudyDataImporter.MAX_TOTAL_RECORDS] (20,000) before streaming rows and
+ *   [StudyDataImporter.MAX_BACKUP_BYTES] (25 MiB = 26,214,400 UTF-8 bytes) via [BoundedCountingSink].
+ * - Releases the Room transaction and coordinator mutex immediately after streaming table cursors,
+ *   prior to [postSerializeHook], O(1)-memory streaming self-validation, and destination copy.
  * - For `file://` destinations, atomic `File.createNewFile()` (`O_CREAT | O_EXCL` semantics) rejects
  *   any pre-existing file (including 0-byte files) without modifying or deleting it, and deletes
  *   only newly created files if export fails before completion.
- * - For `content://` destinations created via `ACTION_CREATE_DOCUMENT`, the provider creates a
- *   0-byte placeholder document before returning the `Uri`. Android's `ContentResolver` API does
- *   not offer cross-process file locking or atomic write-and-rename on arbitrary providers:
- *   non-overwrite checks are therefore best-effort against providers that expose size or read
- *   access, and unreadable/unknown provider states are rejected rather than assumed empty.
- * - On export failure against a verified SAF placeholder, `DocumentsContract.deleteDocument` is
- *   attempted when the provider supports deletion (`FLAG_SUPPORTS_DELETE`), and any cleanup failure
- *   or lack of provider support is reported explicitly alongside the original export error.
+ * - For `content://` destinations created via `ACTION_CREATE_DOCUMENT`, non-overwrite checks are
+ *   best-effort against providers exposing size or read access; unreadable/unknown states are
+ *   rejected rather than assumed empty, and verified placeholders are deleted via
+ *   `DocumentsContract.deleteDocument` on failure or cancellation when `FLAG_SUPPORTS_DELETE` holds.
  */
 class StudyDataExporter internal constructor(
     private val database: AppDatabase,
@@ -137,7 +280,9 @@ class StudyDataExporter internal constructor(
     private val moshi: Moshi = Moshi.Builder().build(),
     private val clockMillis: () -> Long = { System.currentTimeMillis() },
     private val postSerializeHook: ((BufferedSink) -> Unit)? = null,
-    private val outputStreamWrapper: ((OutputStream) -> OutputStream)? = null
+    private val outputStreamWrapper: ((OutputStream) -> OutputStream)? = null,
+    private val cursorRowHook: ((tableName: String, rowIndex: Int) -> Unit)? = null,
+    private val postStageWriteHook: ((stagingFile: File) -> Unit)? = null
 ) {
 
     constructor(database: AppDatabase, cacheDir: File?) : this(
@@ -157,33 +302,54 @@ class StudyDataExporter internal constructor(
     private val documentAdapter: JsonAdapter<StudyDataExportDocument> by lazy {
         moshi.adapter(StudyDataExportDocument::class.java)
             .serializeNulls()
-            .indent("  ")
     }
     private val recordCountsAdapter: JsonAdapter<ExportRecordCounts> by lazy {
-        moshi.adapter(ExportRecordCounts::class.java).serializeNulls()
+        moshi.adapter(ExportRecordCounts::class.java)
+            .serializeNulls()
+            .failOnUnknown()
     }
     private val userProfileAdapter: JsonAdapter<ExportUserProfile> by lazy {
-        moshi.adapter(ExportUserProfile::class.java).serializeNulls()
+        moshi.adapter(ExportUserProfile::class.java)
+            .serializeNulls()
+            .failOnUnknown()
     }
     private val subjectAdapter: JsonAdapter<ExportSubject> by lazy {
-        moshi.adapter(ExportSubject::class.java).serializeNulls()
+        moshi.adapter(ExportSubject::class.java)
+            .serializeNulls()
+            .failOnUnknown()
     }
     private val chapterAdapter: JsonAdapter<ExportChapter> by lazy {
-        moshi.adapter(ExportChapter::class.java).serializeNulls()
+        moshi.adapter(ExportChapter::class.java)
+            .serializeNulls()
+            .failOnUnknown()
     }
     private val taskAdapter: JsonAdapter<ExportTask> by lazy {
-        moshi.adapter(ExportTask::class.java).serializeNulls()
+        moshi.adapter(ExportTask::class.java)
+            .serializeNulls()
+            .failOnUnknown()
     }
     private val backlogAdapter: JsonAdapter<ExportBacklog> by lazy {
-        moshi.adapter(ExportBacklog::class.java).serializeNulls()
+        moshi.adapter(ExportBacklog::class.java)
+            .serializeNulls()
+            .failOnUnknown()
     }
     private val studyLogAdapter: JsonAdapter<ExportStudyLog> by lazy {
-        moshi.adapter(ExportStudyLog::class.java).serializeNulls()
+        moshi.adapter(ExportStudyLog::class.java)
+            .serializeNulls()
+            .failOnUnknown()
     }
     private val chatMessageAdapter: JsonAdapter<ExportChatMessage> by lazy {
-        moshi.adapter(ExportChatMessage::class.java).serializeNulls()
+        moshi.adapter(ExportChatMessage::class.java)
+            .serializeNulls()
+            .failOnUnknown()
     }
 
+    /**
+     * Materializing compatibility API retained for callers needing an in-memory
+     * [StudyDataExportDocument]. Not used by production streaming export ([exportToUri] or
+     * [exportToStream]). Enforces [StudyDataImporter.MAX_TOTAL_RECORDS] and
+     * [StudyDataImporter.MAX_BACKUP_BYTES] to prevent unbounded heap/JSON growth.
+     */
     suspend fun buildExportDocument(): StudyDataExportDocument {
         return when (val outcome = buildExportDocumentInternal()) {
             is BuildExportOutcome.Ready -> outcome.document
@@ -210,16 +376,28 @@ class StudyDataExporter internal constructor(
             studyLogs = tables.studyLogs.size,
             chatMessages = tables.chatMessages.size
         )
+        if (counts.totalRecords > StudyDataImporter.MAX_TOTAL_RECORDS) {
+            throw ExportLimitExceededException(
+                reason = StudyExportFailureReason.TOO_MANY_RECORDS,
+                message = "Database contains ${counts.totalRecords} records, exceeding the maximum backup limit of ${StudyDataImporter.MAX_TOTAL_RECORDS}."
+            )
+        }
+        val document = StudyDataExportDocument(
+            formatVersion = StudyDataExportDocument.CURRENT_FORMAT_VERSION,
+            formatId = StudyDataExportDocument.FORMAT_ID,
+            exportedAt = exportedAtIso,
+            exportedAtEpochMillis = nowMillis,
+            roomSchemaVersion = snapshot.roomSchemaVersion,
+            recordCounts = counts,
+            data = tables
+        )
+        val countingBlackhole = BoundedCountingSink(blackholeSink(), StudyDataImporter.MAX_BACKUP_BYTES)
+        countingBlackhole.buffer().use { sink ->
+            documentAdapter.toJson(sink, document)
+            sink.flush()
+        }
         BuildExportOutcome.Ready(
-            document = StudyDataExportDocument(
-                formatVersion = StudyDataExportDocument.CURRENT_FORMAT_VERSION,
-                formatId = StudyDataExportDocument.FORMAT_ID,
-                exportedAt = exportedAtIso,
-                exportedAtEpochMillis = nowMillis,
-                roomSchemaVersion = snapshot.roomSchemaVersion,
-                recordCounts = counts,
-                data = tables
-            ),
+            document = document,
             exportedGeneration = snapshot.generation
         )
     }
@@ -303,55 +481,40 @@ class StudyDataExporter internal constructor(
             }
         }
 
-        val buildOutcome = try {
+        val stageOutcome = try {
             currentCoroutineContext().ensureActive()
-            buildExportDocumentInternal()
+            streamAndValidateStagedExport()
         } catch (ce: CancellationException) {
             withContext(NonCancellable) {
                 cleanupSafIfPlaceholder(contentResolver, destinationUri, target)
             }
             throw ce
         } catch (t: Throwable) {
+            rethrowIfFatalJvmError(t)
             val (cleanupStatus, cleanupNote) = cleanupSafIfPlaceholder(contentResolver, destinationUri, target)
+            val (reason, baseMessage) = mapStagingFailure(t)
             return@withContext buildFailureWithCleanup(
-                reason = StudyExportFailureReason.DATABASE_READ_ERROR,
-                baseMessage = "Unable to read local study database for export: ${t.message ?: "unknown error"}.",
+                reason = reason,
+                baseMessage = baseMessage,
                 cleanupStatus = cleanupStatus,
                 cleanupNote = cleanupNote
             )
         }
 
-        val (document, exportedGeneration) = when (buildOutcome) {
-            is BuildExportOutcome.Ready -> buildOutcome.document to buildOutcome.exportedGeneration
-            is BuildExportOutcome.ImportInProgress -> {
+        val metadata = when (stageOutcome) {
+            is StageExportOutcome.Ready -> stageOutcome.metadata
+            is StageExportOutcome.ImportInProgress -> {
                 val (cleanupStatus, cleanupNote) = cleanupSafIfPlaceholder(contentResolver, destinationUri, target)
                 return@withContext buildFailureWithCleanup(
                     reason = StudyExportFailureReason.IMPORT_IN_PROGRESS,
-                    baseMessage = "Export cannot start while a backup import is in progress (${buildOutcome.phase.name}).",
+                    baseMessage = "Export cannot start while a backup import is in progress (${stageOutcome.phase.name}).",
                     cleanupStatus = cleanupStatus,
                     cleanupNote = cleanupNote
                 )
             }
         }
 
-        val stagingFile = try {
-            currentCoroutineContext().ensureActive()
-            createAndValidateStagedJsonFile(document)
-        } catch (ce: CancellationException) {
-            withContext(NonCancellable) {
-                cleanupSafIfPlaceholder(contentResolver, destinationUri, target)
-            }
-            throw ce
-        } catch (t: Throwable) {
-            val (cleanupStatus, cleanupNote) = cleanupSafIfPlaceholder(contentResolver, destinationUri, target)
-            return@withContext buildFailureWithCleanup(
-                reason = StudyExportFailureReason.SERIALIZATION_OR_VALIDATION_ERROR,
-                baseMessage = "Export validation failed before writing: ${t.message ?: "invalid JSON structure"}.",
-                cleanupStatus = cleanupStatus,
-                cleanupNote = cleanupNote
-            )
-        }
-
+        val stagingFile = metadata.stagingFile
         var createdLocalFile = false
         try {
             currentCoroutineContext().ensureActive()
@@ -366,6 +529,7 @@ class StudyDataExporter internal constructor(
                     } catch (ce: CancellationException) {
                         throw ce
                     } catch (t: Throwable) {
+                        rethrowIfFatalJvmError(t)
                         return@withContext StudyExportResult.Failure(
                             reason = StudyExportFailureReason.STORAGE_WRITE_ERROR,
                             message = "Unable to create destination file: ${t.message ?: "I/O error"}."
@@ -406,6 +570,7 @@ class StudyDataExporter internal constructor(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
+                rethrowIfFatalJvmError(t)
                 val (cleanupStatus, cleanupNote) = cleanupIncompleteDestination(
                     contentResolver,
                     destinationUri,
@@ -426,12 +591,12 @@ class StudyDataExporter internal constructor(
             }
             StudyExportResult.Success(
                 fileName = resolvedName,
-                formatVersion = document.formatVersion,
-                roomSchemaVersion = document.roomSchemaVersion,
-                exportedAt = document.exportedAt,
+                formatVersion = metadata.formatVersion,
+                roomSchemaVersion = metadata.roomSchemaVersion,
+                exportedAt = metadata.exportedAt,
                 byteCount = bytesWritten,
-                recordCounts = document.recordCounts,
-                exportedGeneration = exportedGeneration
+                recordCounts = metadata.recordCounts,
+                exportedGeneration = metadata.exportedGeneration
             )
         } catch (ce: CancellationException) {
             withContext(NonCancellable) {
@@ -448,40 +613,31 @@ class StudyDataExporter internal constructor(
     internal suspend fun exportToStream(
         outputStreamProvider: () -> OutputStream?
     ): StudyExportResult = withContext(ioDispatcher) {
-        val buildOutcome = try {
+        val stageOutcome = try {
             currentCoroutineContext().ensureActive()
-            buildExportDocumentInternal()
+            streamAndValidateStagedExport()
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
+            rethrowIfFatalJvmError(t)
+            val (reason, message) = mapStagingFailure(t)
             return@withContext StudyExportResult.Failure(
-                reason = StudyExportFailureReason.DATABASE_READ_ERROR,
-                message = "Unable to read local study database for export: ${t.message ?: "unknown error"}."
+                reason = reason,
+                message = message
             )
         }
 
-        val (document, exportedGeneration) = when (buildOutcome) {
-            is BuildExportOutcome.Ready -> buildOutcome.document to buildOutcome.exportedGeneration
-            is BuildExportOutcome.ImportInProgress -> {
+        val metadata = when (stageOutcome) {
+            is StageExportOutcome.Ready -> stageOutcome.metadata
+            is StageExportOutcome.ImportInProgress -> {
                 return@withContext StudyExportResult.Failure(
                     reason = StudyExportFailureReason.IMPORT_IN_PROGRESS,
-                    message = "Export cannot start while a backup import is in progress (${buildOutcome.phase.name})."
+                    message = "Export cannot start while a backup import is in progress (${stageOutcome.phase.name})."
                 )
             }
         }
 
-        val stagingFile = try {
-            currentCoroutineContext().ensureActive()
-            createAndValidateStagedJsonFile(document)
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            return@withContext StudyExportResult.Failure(
-                reason = StudyExportFailureReason.SERIALIZATION_OR_VALIDATION_ERROR,
-                message = "Export validation failed before writing: ${t.message ?: "invalid JSON structure"}."
-            )
-        }
-
+        val stagingFile = metadata.stagingFile
         try {
             currentCoroutineContext().ensureActive()
             val out = outputStreamProvider()
@@ -494,16 +650,17 @@ class StudyDataExporter internal constructor(
             }
             StudyExportResult.Success(
                 fileName = null,
-                formatVersion = document.formatVersion,
-                roomSchemaVersion = document.roomSchemaVersion,
-                exportedAt = document.exportedAt,
+                formatVersion = metadata.formatVersion,
+                roomSchemaVersion = metadata.roomSchemaVersion,
+                exportedAt = metadata.exportedAt,
                 byteCount = bytesWritten,
-                recordCounts = document.recordCounts,
-                exportedGeneration = exportedGeneration
+                recordCounts = metadata.recordCounts,
+                exportedGeneration = metadata.exportedGeneration
             )
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
+            rethrowIfFatalJvmError(t)
             StudyExportResult.Failure(
                 reason = StudyExportFailureReason.STORAGE_WRITE_ERROR,
                 message = "Failed to write export stream: ${t.message ?: "I/O error"}."
@@ -515,41 +672,520 @@ class StudyDataExporter internal constructor(
         }
     }
 
-    private fun createAndValidateStagedJsonFile(document: StudyDataExportDocument): File {
+    private fun mapStagingFailure(t: Throwable): Pair<StudyExportFailureReason, String> {
+        return when (t) {
+            is ExportLimitExceededException -> t.reason to t.message
+            is ExportDatabaseReadException ->
+                StudyExportFailureReason.DATABASE_READ_ERROR to
+                    "Unable to read local study database for export: ${t.message ?: "unknown error"}."
+            is ExportStorageWriteException ->
+                StudyExportFailureReason.STORAGE_WRITE_ERROR to
+                    "Failed to write staged export file: ${t.message ?: "I/O error"}."
+            is ExportSerializationException ->
+                StudyExportFailureReason.SERIALIZATION_OR_VALIDATION_ERROR to
+                    "Export validation failed before writing: ${t.message ?: "invalid JSON structure"}."
+            is IOException ->
+                StudyExportFailureReason.STORAGE_WRITE_ERROR to
+                    "Failed to write staged export file: ${t.message ?: "I/O error"}."
+            else ->
+                StudyExportFailureReason.SERIALIZATION_OR_VALIDATION_ERROR to
+                    "Export validation failed before writing: ${t.message ?: "invalid JSON structure"}."
+        }
+    }
+
+    /**
+     * Streams a consistent 7-table Room snapshot directly through SQLite cursors into a private
+     * staged cache file while holding [DatabaseMutationCoordinator.withNormalReadLock] and a
+     * single Room transaction, then immediately releases both before invoking [postSerializeHook],
+     * running O(1)-memory streaming validation, or opening any destination stream.
+     */
+    private suspend fun streamAndValidateStagedExport(): StageExportOutcome {
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(database)
+        val initialPhase = coordinator.importPhase.value
+        if (initialPhase != ImportPhase.IDLE) {
+            return StageExportOutcome.ImportInProgress(initialPhase)
+        }
+
+        val (stagingFile, registeredPath) = allocateStagingFile()
+        var bufferedSink: BufferedSink? = null
+        var closedSinkNormally = false
+
+        try {
+            var schemaVersion = 0
+            var nowMillis = 0L
+            var exportedAtIso = ""
+            var expectedCounts: ExportRecordCounts? = null
+            var expectedDigestHex = ""
+            var exportedGeneration = 0L
+
+            val rawSink = try {
+                stagingFile.sink()
+            } catch (t: Throwable) {
+                rethrowIfFatalJvmError(t)
+                throw ExportStorageWriteException("Unable to open staged export file for writing: ${t.message}", t)
+            }
+            val countingSink = BoundedCountingSink(rawSink, StudyDataImporter.MAX_BACKUP_BYTES)
+            val sink = countingSink.buffer()
+            bufferedSink = sink
+
+            val lockResult = coordinator.withNormalReadLock(database) { lockedGeneration ->
+                exportedGeneration = lockedGeneration
+                database.withTransaction {
+                    val db = try {
+                        database.openHelper.writableDatabase
+                    } catch (t: Throwable) {
+                        rethrowIfFatalJvmError(t)
+                        throw ExportDatabaseReadException("Failed to open Room database for export.", t)
+                    }
+
+                    schemaVersion = db.version
+                    val counts = try {
+                        querySnapshotRecordCounts(db)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        rethrowIfFatalJvmError(t)
+                        throw ExportDatabaseReadException("Failed to count database records: ${t.message}", t)
+                    }
+
+                    if (counts.totalRecords > StudyDataImporter.MAX_TOTAL_RECORDS) {
+                        throw ExportLimitExceededException(
+                            reason = StudyExportFailureReason.TOO_MANY_RECORDS,
+                            message = "Database contains ${counts.totalRecords} records, exceeding the maximum backup limit of ${StudyDataImporter.MAX_TOTAL_RECORDS}."
+                        )
+                    }
+                    expectedCounts = counts
+
+                    nowMillis = clockMillis()
+                    exportedAtIso = Instant.ofEpochMilli(nowMillis).toString()
+
+                    val recordDigest = RecordStreamDigest()
+                    val writer = JsonWriter.of(sink).apply {
+                        serializeNulls = true
+                        isLenient = false
+                    }
+
+                    writeStreamedBackupDocument(
+                        db = db,
+                        writer = writer,
+                        schemaVersion = schemaVersion,
+                        exportedAtIso = exportedAtIso,
+                        exportedAtEpochMillis = nowMillis,
+                        expectedCounts = counts,
+                        recordDigest = recordDigest
+                    )
+                    expectedDigestHex = recordDigest.finishHex()
+
+                    try {
+                        writer.flush()
+                        sink.flush()
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (limit: ExportLimitExceededException) {
+                        throw limit
+                    } catch (ioe: IOException) {
+                        throw ExportStorageWriteException("Failed flushing staged JSON: ${ioe.message}", ioe)
+                    }
+                }
+            }
+
+            if (lockResult is SnapshotReadResult.SuppressedImportInProgress) {
+                runCatching { sink.buffer.clear() }
+                runCatching { sink.close() }
+                closedSinkNormally = true
+                deleteStagedExportFile(stagingFile, registeredPath)
+                return StageExportOutcome.ImportInProgress(lockResult.phase)
+            }
+
+            // Coordinator lock and SQLite transaction are now released.
+            currentCoroutineContext().ensureActive()
+
+            try {
+                postSerializeHook?.invoke(sink)
+                sink.flush()
+                sink.close()
+                closedSinkNormally = true
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (limit: ExportLimitExceededException) {
+                throw limit
+            } catch (ioe: IOException) {
+                throw ExportStorageWriteException("Failed finalizing staged JSON file: ${ioe.message}", ioe)
+            } catch (t: Throwable) {
+                rethrowIfFatalJvmError(t)
+                throw ExportSerializationException("Post-serialization processing failed: ${t.message}", t)
+            }
+
+            currentCoroutineContext().ensureActive()
+            postStageWriteHook?.invoke(stagingFile)
+
+            val counts = expectedCounts
+                ?: throw ExportSerializationException("Missing record counts after export stream.")
+
+            validateStagedJsonFileStreaming(
+                stagingFile = stagingFile,
+                expectedExportedAt = exportedAtIso,
+                expectedEpochMillis = nowMillis,
+                expectedRoomSchemaVersion = schemaVersion,
+                expectedCounts = counts,
+                expectedDigestHex = expectedDigestHex
+            )
+
+            return StageExportOutcome.Ready(
+                StreamedStageMetadata(
+                    stagingFile = stagingFile,
+                    formatVersion = StudyDataExportDocument.CURRENT_FORMAT_VERSION,
+                    roomSchemaVersion = schemaVersion,
+                    exportedAt = exportedAtIso,
+                    exportedAtEpochMillis = nowMillis,
+                    recordCounts = counts,
+                    exportedGeneration = exportedGeneration
+                )
+            )
+        } catch (t: Throwable) {
+            if (!closedSinkNormally) {
+                runCatching { bufferedSink?.buffer?.clear() }
+                runCatching { bufferedSink?.close() }
+            }
+            withContext(NonCancellable) {
+                deleteStagedExportFile(stagingFile, registeredPath)
+            }
+            throw t
+        }
+    }
+
+    private fun allocateStagingFile(): Pair<File, String?> {
         val dir = StudyDataImporter.resolveTrustedDirectoryNoFollow(
             cacheDir?.takeIf { it.exists() || it.mkdirs() }
         )
-        var registeredPath: String? = null
-        val stagingFile = if (dir != null) {
+        return if (dir != null) {
             val candidate = File(dir, "$EXPORT_TEMP_PREFIX${UUID.randomUUID()}$EXPORT_TEMP_SUFFIX")
-            registeredPath = BackupCacheTempRegistry.registerBeforeCreate(candidate)
+            val registeredPath = BackupCacheTempRegistry.registerBeforeCreate(candidate)
             try {
                 if (!candidate.createNewFile()) {
-                    throw IOException("Unable to allocate unique staged export file.")
+                    throw ExportStorageWriteException("Unable to allocate unique staged export file.")
                 }
-                candidate
+                candidate to registeredPath
             } catch (t: Throwable) {
                 BackupCacheTempRegistry.unregister(candidate, registeredPath)
-                throw t
+                if (t is ExportStorageWriteException) throw t
+                rethrowIfFatalJvmError(t)
+                throw ExportStorageWriteException("Unable to create staged export file: ${t.message}", t)
             }
         } else {
-            File.createTempFile(EXPORT_TEMP_PREFIX, EXPORT_TEMP_SUFFIX).also { created ->
-                registeredPath = BackupCacheTempRegistry.registerBeforeCreate(created)
+            try {
+                val created = File.createTempFile(EXPORT_TEMP_PREFIX, EXPORT_TEMP_SUFFIX)
+                val registeredPath = BackupCacheTempRegistry.registerBeforeCreate(created)
+                created to registeredPath
+            } catch (t: Throwable) {
+                rethrowIfFatalJvmError(t)
+                throw ExportStorageWriteException("Unable to create temp export file: ${t.message}", t)
+            }
+        }
+    }
+
+    private fun querySnapshotRecordCounts(db: SupportSQLiteDatabase): ExportRecordCounts {
+        fun countTable(tableName: String): Int {
+            db.query("SELECT COUNT(*) FROM $tableName").use { c ->
+                val count = if (c.moveToFirst()) c.getLong(0) else 0L
+                if (count > Int.MAX_VALUE.toLong()) {
+                    throw ExportLimitExceededException(
+                        reason = StudyExportFailureReason.TOO_MANY_RECORDS,
+                        message = "Table '$tableName' row count exceeds supported range."
+                    )
+                }
+                return count.toInt()
             }
         }
 
-        try {
-            stagingFile.sink().buffer().use { sink ->
-                documentAdapter.toJson(sink, document)
-                postSerializeHook?.invoke(sink)
-                sink.flush()
-            }
+        return ExportRecordCounts(
+            userProfiles = countTable("user_profile"),
+            subjects = countTable("subjects"),
+            chapters = countTable("chapters"),
+            tasks = countTable("tasks"),
+            backlogs = countTable("backlogs"),
+            studyLogs = countTable("study_logs"),
+            chatMessages = countTable("chat_messages")
+        )
+    }
 
-            validateStagedJsonFileStreaming(stagingFile, document)
-            return stagingFile
+    private suspend fun writeStreamedBackupDocument(
+        db: SupportSQLiteDatabase,
+        writer: JsonWriter,
+        schemaVersion: Int,
+        exportedAtIso: String,
+        exportedAtEpochMillis: Long,
+        expectedCounts: ExportRecordCounts,
+        recordDigest: RecordStreamDigest
+    ) {
+        val coroutineCtx = currentCoroutineContext()
+        coroutineCtx.ensureActive()
+
+        try {
+            writer.beginObject()
+            writer.name("formatVersion").value(StudyDataExportDocument.CURRENT_FORMAT_VERSION.toLong())
+            writer.name("formatId").value(StudyDataExportDocument.FORMAT_ID)
+            writer.name("exportedAt").value(exportedAtIso)
+            writer.name("exportedAtEpochMillis").value(exportedAtEpochMillis)
+            writer.name("roomSchemaVersion").value(schemaVersion.toLong())
+            writer.name("recordCounts")
+            recordCountsAdapter.toJson(writer, expectedCounts)
+            writer.name("data")
+            writer.beginObject()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (limit: ExportLimitExceededException) {
+            throw limit
+        } catch (ioe: IOException) {
+            throw ExportStorageWriteException("Failed writing JSON backup header: ${ioe.message}", ioe)
         } catch (t: Throwable) {
-            deleteStagedExportFile(stagingFile, registeredPath)
-            throw t
+            rethrowIfFatalJvmError(t)
+            throw ExportSerializationException("Failed writing JSON backup header: ${t.message}", t)
+        }
+
+        var streamedTotal = 0
+
+        fun onRowEmitted(tableKey: String, expectedTotalForTable: Int, currentTableCount: Int) {
+            if (currentTableCount > expectedTotalForTable) {
+                throw ExportSerializationException(
+                    "Table '$tableKey' emitted more rows ($currentTableCount) than snapshot count ($expectedTotalForTable)."
+                )
+            }
+            streamedTotal++
+            if (streamedTotal > StudyDataImporter.MAX_TOTAL_RECORDS) {
+                throw ExportLimitExceededException(
+                    reason = StudyExportFailureReason.TOO_MANY_RECORDS,
+                    message = "Streamed records ($streamedTotal) exceeded maximum limit of ${StudyDataImporter.MAX_TOTAL_RECORDS}."
+                )
+            }
+        }
+
+        streamedTotal += streamTableCursor(
+            db = db,
+            tableKey = "userProfiles",
+            sql = USER_PROFILES_SQL,
+            expectedCount = expectedCounts.userProfiles,
+            writer = writer,
+            adapter = userProfileAdapter,
+            recordDigest = recordDigest,
+            readRow = ::readCurrentUserProfileRow,
+            onRowCountCheck = { count -> onRowEmitted("userProfiles", expectedCounts.userProfiles, count) }
+        )
+
+        streamedTotal += streamTableCursor(
+            db = db,
+            tableKey = "subjects",
+            sql = SUBJECTS_SQL,
+            expectedCount = expectedCounts.subjects,
+            writer = writer,
+            adapter = subjectAdapter,
+            recordDigest = recordDigest,
+            readRow = ::readCurrentSubjectRow,
+            onRowCountCheck = { count -> onRowEmitted("subjects", expectedCounts.subjects, count) }
+        )
+
+        streamedTotal += streamTableCursor(
+            db = db,
+            tableKey = "chapters",
+            sql = CHAPTERS_SQL,
+            expectedCount = expectedCounts.chapters,
+            writer = writer,
+            adapter = chapterAdapter,
+            recordDigest = recordDigest,
+            readRow = ::readCurrentChapterRow,
+            onRowCountCheck = { count -> onRowEmitted("chapters", expectedCounts.chapters, count) }
+        )
+
+        streamedTotal += streamTableCursor(
+            db = db,
+            tableKey = "tasks",
+            sql = TASKS_SQL,
+            expectedCount = expectedCounts.tasks,
+            writer = writer,
+            adapter = taskAdapter,
+            recordDigest = recordDigest,
+            readRow = ::readCurrentTaskRow,
+            onRowCountCheck = { count -> onRowEmitted("tasks", expectedCounts.tasks, count) }
+        )
+
+        streamedTotal += streamTableCursor(
+            db = db,
+            tableKey = "backlogs",
+            sql = BACKLOGS_SQL,
+            expectedCount = expectedCounts.backlogs,
+            writer = writer,
+            adapter = backlogAdapter,
+            recordDigest = recordDigest,
+            readRow = ::readCurrentBacklogRow,
+            onRowCountCheck = { count -> onRowEmitted("backlogs", expectedCounts.backlogs, count) }
+        )
+
+        streamedTotal += streamTableCursor(
+            db = db,
+            tableKey = "studyLogs",
+            sql = STUDY_LOGS_SQL,
+            expectedCount = expectedCounts.studyLogs,
+            writer = writer,
+            adapter = studyLogAdapter,
+            recordDigest = recordDigest,
+            readRow = ::readCurrentStudyLogRow,
+            onRowCountCheck = { count -> onRowEmitted("studyLogs", expectedCounts.studyLogs, count) }
+        )
+
+        streamedTotal += streamTableCursor(
+            db = db,
+            tableKey = "chatMessages",
+            sql = CHAT_MESSAGES_SQL,
+            expectedCount = expectedCounts.chatMessages,
+            writer = writer,
+            adapter = chatMessageAdapter,
+            recordDigest = recordDigest,
+            readRow = ::readCurrentChatMessageRow,
+            onRowCountCheck = { count -> onRowEmitted("chatMessages", expectedCounts.chatMessages, count) }
+        )
+
+        if (streamedTotal != expectedCounts.totalRecords) {
+            throw ExportSerializationException(
+                "Total streamed records ($streamedTotal) differs from snapshot count (${expectedCounts.totalRecords})."
+            )
+        }
+
+        try {
+            writer.endObject() // data
+            writer.endObject() // root
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (limit: ExportLimitExceededException) {
+            throw limit
+        } catch (ioe: IOException) {
+            throw ExportStorageWriteException("Failed closing JSON backup object: ${ioe.message}", ioe)
+        } catch (t: Throwable) {
+            rethrowIfFatalJvmError(t)
+            throw ExportSerializationException("Failed closing JSON backup object: ${t.message}", t)
+        }
+    }
+
+    private suspend inline fun <T> streamTableCursor(
+        db: SupportSQLiteDatabase,
+        tableKey: String,
+        sql: String,
+        expectedCount: Int,
+        writer: JsonWriter,
+        adapter: JsonAdapter<T>,
+        recordDigest: RecordStreamDigest,
+        crossinline readRow: (Cursor) -> T,
+        crossinline onRowCountCheck: (currentTableCount: Int) -> Unit
+    ): Int {
+        val coroutineCtx = currentCoroutineContext()
+        coroutineCtx.ensureActive()
+
+        try {
+            writer.name(tableKey)
+            writer.beginArray()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (limit: ExportLimitExceededException) {
+            throw limit
+        } catch (ioe: IOException) {
+            throw ExportStorageWriteException("Failed starting JSON array '$tableKey': ${ioe.message}", ioe)
+        } catch (t: Throwable) {
+            rethrowIfFatalJvmError(t)
+            throw ExportSerializationException("Failed starting JSON array '$tableKey': ${t.message}", t)
+        }
+
+        var rowCount = 0
+        val cursor = try {
+            db.query(sql)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            rethrowIfFatalJvmError(t)
+            throw ExportDatabaseReadException("Failed querying table '$tableKey': ${t.message}", t)
+        }
+
+        cursor.use { c ->
+            while (true) {
+                coroutineCtx.ensureActive()
+                val hasNext = try {
+                    c.moveToNext()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    rethrowIfFatalJvmError(t)
+                    throw ExportDatabaseReadException("Failed advancing cursor for '$tableKey': ${t.message}", t)
+                }
+                if (!hasNext) break
+
+                cursorRowHook?.invoke(tableKey, rowCount)
+                coroutineCtx.ensureActive()
+
+                val item = try {
+                    readRow(c)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    rethrowIfFatalJvmError(t)
+                    throw ExportDatabaseReadException("Failed reading row #$rowCount in '$tableKey': ${t.message}", t)
+                }
+
+                rowCount++
+                onRowCountCheck(rowCount)
+
+                try {
+                    validateFiniteFloats(tableKey, item)
+                    adapter.toJson(writer, item)
+                    recordDigest.update(tableKey, adapter, item)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (limit: ExportLimitExceededException) {
+                    throw limit
+                } catch (ioe: IOException) {
+                    throw ExportStorageWriteException("Failed writing record #$rowCount of '$tableKey': ${ioe.message}", ioe)
+                } catch (t: Throwable) {
+                    rethrowIfFatalJvmError(t)
+                    throw ExportSerializationException("Failed serializing record #$rowCount of '$tableKey': ${t.message}", t)
+                }
+            }
+        }
+
+        if (rowCount != expectedCount) {
+            throw ExportSerializationException(
+                "Streamed count ($rowCount) for '$tableKey' differs from snapshot count ($expectedCount)."
+            )
+        }
+
+        try {
+            writer.endArray()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (limit: ExportLimitExceededException) {
+            throw limit
+        } catch (ioe: IOException) {
+            throw ExportStorageWriteException("Failed ending JSON array '$tableKey': ${ioe.message}", ioe)
+        } catch (t: Throwable) {
+            rethrowIfFatalJvmError(t)
+            throw ExportSerializationException("Failed ending JSON array '$tableKey': ${t.message}", t)
+        }
+
+        return rowCount
+    }
+
+    private fun validateFiniteFloats(tableKey: String, item: Any?) {
+        when (item) {
+            is ExportUserProfile -> {
+                if (!item.dailyTargetHours.isFinite()) {
+                    throw ExportSerializationException(
+                        "Non-finite dailyTargetHours (${item.dailyTargetHours}) in '$tableKey'."
+                    )
+                }
+            }
+            is ExportBacklog -> {
+                if (!item.estimatedHoursToClear.isFinite() || !item.recoveredHours.isFinite()) {
+                    throw ExportSerializationException(
+                        "Non-finite backlog hours in '$tableKey' (id=${item.id})."
+                    )
+                }
+            }
         }
     }
 
@@ -562,176 +1198,254 @@ class StudyDataExporter internal constructor(
     }
 
     /**
-     * Validates the staged JSON file using streaming [JsonReader] element-by-element so no duplicate
-     * full-size parsed copy of all tables needs to be retained in heap alongside [expectedDocument].
+     * Validates the staged JSON file using streaming [JsonReader] element-by-element in O(1) memory,
+     * independently checking top-level metadata, key structure, strict per-record deserialization,
+     * non-finite floats, trailing tokens, byte limit, record counts, and [RecordStreamDigest] parity.
      */
-    private fun validateStagedJsonFileStreaming(
+    private suspend fun validateStagedJsonFileStreaming(
         stagingFile: File,
-        expectedDocument: StudyDataExportDocument
+        expectedExportedAt: String,
+        expectedEpochMillis: Long,
+        expectedRoomSchemaVersion: Int,
+        expectedCounts: ExportRecordCounts,
+        expectedDigestHex: String
     ) {
-        require(stagingFile.length() > 0L) { "Generated JSON file is empty." }
+        val fileLength = stagingFile.length()
+        if (fileLength <= 0L) {
+            throw ExportSerializationException("Generated JSON file is empty.")
+        }
+        if (fileLength > StudyDataImporter.MAX_BACKUP_BYTES) {
+            throw ExportLimitExceededException(
+                reason = StudyExportFailureReason.BACKUP_TOO_LARGE,
+                message = "Generated JSON file size ($fileLength bytes) exceeds 25 MiB limit."
+            )
+        }
 
+        val actualDigest = RecordStreamDigest()
         val seenTopLevelKeys = mutableSetOf<String>()
-        stagingFile.source().buffer().use { source ->
-            JsonReader.of(source).use { reader ->
-                reader.beginObject()
-                while (reader.hasNext()) {
-                    val key = reader.nextName()
-                    require(seenTopLevelKeys.add(key)) { "Duplicate top-level JSON key: $key" }
-                    when (key) {
-                        "formatVersion" -> {
-                            val v = reader.nextInt()
-                            require(v == StudyDataExportDocument.CURRENT_FORMAT_VERSION) {
-                                "Format version mismatch: $v"
+
+        try {
+            stagingFile.source().buffer().use { source ->
+                JsonReader.of(source).use { reader ->
+                    reader.isLenient = false
+                    if (reader.peek() != JsonReader.Token.BEGIN_OBJECT) {
+                        throw ExportSerializationException("Staged export root must be a JSON object.")
+                    }
+                    reader.beginObject()
+                    while (reader.hasNext()) {
+                        currentCoroutineContext().ensureActive()
+                        val key = reader.nextName()
+                        if (!seenTopLevelKeys.add(key)) {
+                            throw ExportSerializationException("Duplicate top-level JSON key: $key")
+                        }
+                        when (key) {
+                            "formatVersion" -> {
+                                val v = reader.nextInt()
+                                if (v != StudyDataExportDocument.CURRENT_FORMAT_VERSION) {
+                                    throw ExportSerializationException("Format version mismatch: $v")
+                                }
                             }
-                        }
 
-                        "formatId" -> {
-                            val id = reader.nextString()
-                            require(id == StudyDataExportDocument.FORMAT_ID) {
-                                "Format ID mismatch: $id"
+                            "formatId" -> {
+                                val id = reader.nextString()
+                                if (id != StudyDataExportDocument.FORMAT_ID) {
+                                    throw ExportSerializationException("Format ID mismatch: $id")
+                                }
                             }
-                        }
 
-                        "exportedAt" -> {
-                            val ts = reader.nextString()
-                            require(ts == expectedDocument.exportedAt && ts.isNotBlank()) {
-                                "Export timestamp mismatch."
+                            "exportedAt" -> {
+                                val ts = reader.nextString()
+                                if (ts != expectedExportedAt || ts.isBlank()) {
+                                    throw ExportSerializationException("Export timestamp mismatch.")
+                                }
                             }
-                        }
 
-                        "exportedAtEpochMillis" -> {
-                            val epoch = reader.nextLong()
-                            require(epoch == expectedDocument.exportedAtEpochMillis) {
-                                "Export epoch timestamp mismatch."
+                            "exportedAtEpochMillis" -> {
+                                val epoch = reader.nextLong()
+                                if (epoch != expectedEpochMillis) {
+                                    throw ExportSerializationException("Export epoch timestamp mismatch.")
+                                }
                             }
-                        }
 
-                        "roomSchemaVersion" -> {
-                            val schemaVer = reader.nextInt()
-                            require(schemaVer == expectedDocument.roomSchemaVersion && schemaVer >= 1) {
-                                "Room schema version mismatch: $schemaVer"
+                            "roomSchemaVersion" -> {
+                                val schemaVer = reader.nextInt()
+                                if (schemaVer != expectedRoomSchemaVersion || schemaVer < 1) {
+                                    throw ExportSerializationException("Room schema version mismatch: $schemaVer")
+                                }
                             }
-                        }
 
-                        "recordCounts" -> {
-                            val counts = recordCountsAdapter.fromJson(reader)
-                                ?: throw IllegalStateException("Parsed recordCounts was null.")
-                            require(counts == expectedDocument.recordCounts) {
-                                "Record counts mismatch."
+                            "recordCounts" -> {
+                                val counts = recordCountsAdapter.fromJson(reader)
+                                    ?: throw ExportSerializationException("Parsed recordCounts was null.")
+                                if (counts != expectedCounts) {
+                                    throw ExportSerializationException("Record counts mismatch.")
+                                }
                             }
-                        }
 
-                        "data" -> {
-                            validateDataObjectStreaming(reader, expectedDocument.data)
-                        }
+                            "data" -> {
+                                validateDataObjectStreaming(
+                                    reader = reader,
+                                    expectedCounts = expectedCounts,
+                                    actualDigest = actualDigest
+                                )
+                            }
 
-                        else -> {
-                            throw IllegalArgumentException("Unexpected top-level JSON key: $key")
+                            else -> {
+                                throw ExportSerializationException("Unexpected top-level JSON key: $key")
+                            }
                         }
                     }
-                }
-                reader.endObject()
-                check(reader.peek() == JsonReader.Token.END_DOCUMENT) {
-                    "Trailing data after JSON root object."
+                    reader.endObject()
+                    if (reader.peek() != JsonReader.Token.END_DOCUMENT) {
+                        throw ExportSerializationException("Trailing data after JSON root object.")
+                    }
                 }
             }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (limit: ExportLimitExceededException) {
+            throw limit
+        } catch (ser: ExportSerializationException) {
+            throw ser
+        } catch (e: JsonEncodingException) {
+            throw ExportSerializationException("Malformed JSON in staged export: ${e.message ?: "encoding error"}", e)
+        } catch (e: JsonDataException) {
+            throw ExportSerializationException("Invalid JSON data in staged export: ${e.message ?: "data error"}", e)
+        } catch (ioe: IOException) {
+            throw ExportStorageWriteException("I/O error validating staged export: ${ioe.message ?: "I/O error"}", ioe)
+        } catch (t: Throwable) {
+            rethrowIfFatalJvmError(t)
+            throw ExportSerializationException("Staged export validation failed: ${t.message ?: "unknown error"}", t)
         }
-        require(seenTopLevelKeys == StudyDataExportDocument.ALLOWED_TOP_LEVEL_KEYS) {
-            "Missing required top-level JSON keys: ${StudyDataExportDocument.ALLOWED_TOP_LEVEL_KEYS - seenTopLevelKeys}"
+
+        if (seenTopLevelKeys != StudyDataExportDocument.ALLOWED_TOP_LEVEL_KEYS) {
+            throw ExportSerializationException(
+                "Missing required top-level JSON keys: ${StudyDataExportDocument.ALLOWED_TOP_LEVEL_KEYS - seenTopLevelKeys}"
+            )
+        }
+
+        val actualDigestHex = actualDigest.finishHex()
+        if (actualDigestHex != expectedDigestHex) {
+            throw ExportSerializationException(
+                "Staged export record digest mismatch: written records do not match validated records."
+            )
         }
     }
 
-    private fun validateDataObjectStreaming(
+    private suspend fun validateDataObjectStreaming(
         reader: JsonReader,
-        expectedData: ExportTablesData
+        expectedCounts: ExportRecordCounts,
+        actualDigest: RecordStreamDigest
     ) {
         val seenDataKeys = mutableSetOf<String>()
+        if (reader.peek() != JsonReader.Token.BEGIN_OBJECT) {
+            throw ExportSerializationException("Expected JSON object for 'data'.")
+        }
         reader.beginObject()
         while (reader.hasNext()) {
+            currentCoroutineContext().ensureActive()
             val tableKey = reader.nextName()
-            require(seenDataKeys.add(tableKey)) { "Duplicate data table key: $tableKey" }
+            if (!seenDataKeys.add(tableKey)) {
+                throw ExportSerializationException("Duplicate data table key: $tableKey")
+            }
             when (tableKey) {
-                "userProfiles" -> validateTableArray(
-                    reader,
-                    expectedData.userProfiles,
-                    userProfileAdapter,
-                    "userProfiles"
+                "userProfiles" -> validateTableArrayStreaming(
+                    reader = reader,
+                    expectedCount = expectedCounts.userProfiles,
+                    adapter = userProfileAdapter,
+                    tableKey = "userProfiles",
+                    actualDigest = actualDigest
                 )
 
-                "subjects" -> validateTableArray(
-                    reader,
-                    expectedData.subjects,
-                    subjectAdapter,
-                    "subjects"
+                "subjects" -> validateTableArrayStreaming(
+                    reader = reader,
+                    expectedCount = expectedCounts.subjects,
+                    adapter = subjectAdapter,
+                    tableKey = "subjects",
+                    actualDigest = actualDigest
                 )
 
-                "chapters" -> validateTableArray(
-                    reader,
-                    expectedData.chapters,
-                    chapterAdapter,
-                    "chapters"
+                "chapters" -> validateTableArrayStreaming(
+                    reader = reader,
+                    expectedCount = expectedCounts.chapters,
+                    adapter = chapterAdapter,
+                    tableKey = "chapters",
+                    actualDigest = actualDigest
                 )
 
-                "tasks" -> validateTableArray(
-                    reader,
-                    expectedData.tasks,
-                    taskAdapter,
-                    "tasks"
+                "tasks" -> validateTableArrayStreaming(
+                    reader = reader,
+                    expectedCount = expectedCounts.tasks,
+                    adapter = taskAdapter,
+                    tableKey = "tasks",
+                    actualDigest = actualDigest
                 )
 
-                "backlogs" -> validateTableArray(
-                    reader,
-                    expectedData.backlogs,
-                    backlogAdapter,
-                    "backlogs"
+                "backlogs" -> validateTableArrayStreaming(
+                    reader = reader,
+                    expectedCount = expectedCounts.backlogs,
+                    adapter = backlogAdapter,
+                    tableKey = "backlogs",
+                    actualDigest = actualDigest
                 )
 
-                "studyLogs" -> validateTableArray(
-                    reader,
-                    expectedData.studyLogs,
-                    studyLogAdapter,
-                    "studyLogs"
+                "studyLogs" -> validateTableArrayStreaming(
+                    reader = reader,
+                    expectedCount = expectedCounts.studyLogs,
+                    adapter = studyLogAdapter,
+                    tableKey = "studyLogs",
+                    actualDigest = actualDigest
                 )
 
-                "chatMessages" -> validateTableArray(
-                    reader,
-                    expectedData.chatMessages,
-                    chatMessageAdapter,
-                    "chatMessages"
+                "chatMessages" -> validateTableArrayStreaming(
+                    reader = reader,
+                    expectedCount = expectedCounts.chatMessages,
+                    adapter = chatMessageAdapter,
+                    tableKey = "chatMessages",
+                    actualDigest = actualDigest
                 )
 
-                else -> throw IllegalArgumentException("Unexpected data table key: $tableKey")
+                else -> throw ExportSerializationException("Unexpected data table key: $tableKey")
             }
         }
         reader.endObject()
-        require(seenDataKeys == StudyDataExportDocument.ALLOWED_DATA_KEYS) {
-            "Missing data table keys: ${StudyDataExportDocument.ALLOWED_DATA_KEYS - seenDataKeys}"
+        if (seenDataKeys != StudyDataExportDocument.ALLOWED_DATA_KEYS) {
+            throw ExportSerializationException(
+                "Missing data table keys: ${StudyDataExportDocument.ALLOWED_DATA_KEYS - seenDataKeys}"
+            )
         }
     }
 
-    private fun <T> validateTableArray(
+    private suspend fun <T> validateTableArrayStreaming(
         reader: JsonReader,
-        expected: List<T>,
+        expectedCount: Int,
         adapter: JsonAdapter<T>,
-        tableName: String
+        tableKey: String,
+        actualDigest: RecordStreamDigest
     ) {
+        if (reader.peek() != JsonReader.Token.BEGIN_ARRAY) {
+            throw ExportSerializationException("Expected JSON array for '$tableKey'.")
+        }
         reader.beginArray()
         var index = 0
         while (reader.hasNext()) {
+            currentCoroutineContext().ensureActive()
             val parsedItem = adapter.fromJson(reader)
-                ?: throw IllegalStateException("Null entry in $tableName at index $index.")
-            require(index < expected.size) {
-                "Serialized $tableName count exceeds expected ${expected.size}."
+                ?: throw ExportSerializationException("Null entry in $tableKey at index $index.")
+            validateFiniteFloats(tableKey, parsedItem)
+            if (index >= expectedCount) {
+                throw ExportSerializationException(
+                    "Serialized $tableKey count exceeds expected $expectedCount."
+                )
             }
-            require(parsedItem == expected[index]) {
-                "Serialized $tableName entry mismatch at index $index."
-            }
+            actualDigest.update(tableKey, adapter, parsedItem)
             index++
         }
         reader.endArray()
-        require(index == expected.size) {
-            "Serialized $tableName count ($index) differs from expected (${expected.size})."
+        if (index != expectedCount) {
+            throw ExportSerializationException(
+                "Serialized $tableKey count ($index) differs from expected ($expectedCount)."
+            )
         }
     }
 
@@ -772,6 +1486,7 @@ class StudyDataExporter internal constructor(
                 }
             }
         } catch (t: Throwable) {
+            rethrowIfFatalJvmError(t)
             queryError = t.message ?: t::class.java.simpleName
         }
 
@@ -794,6 +1509,7 @@ class StudyDataExporter internal constructor(
                 }
             }
         } catch (t: Throwable) {
+            rethrowIfFatalJvmError(t)
             streamError = t.message ?: t::class.java.simpleName
         }
 
@@ -842,6 +1558,7 @@ class StudyDataExporter internal constructor(
                     "Provider declined cleanup of incomplete destination document (deleteDocument returned false)."
             }
         } catch (t: Throwable) {
+            rethrowIfFatalJvmError(t)
             CleanupStatus.CLEANUP_FAILED to
                 "Cleanup of incomplete destination document failed: ${t.message ?: t::class.java.simpleName}."
         }
@@ -934,6 +1651,13 @@ class StudyDataExporter internal constructor(
             val lockResult = coordinator.withNormalReadLock(database) { lockedGeneration ->
                 database.withTransaction {
                     val db = database.openHelper.writableDatabase
+                    val counts = querySnapshotRecordCounts(db)
+                    if (counts.totalRecords > StudyDataImporter.MAX_TOTAL_RECORDS) {
+                        throw ExportLimitExceededException(
+                            reason = StudyExportFailureReason.TOO_MANY_RECORDS,
+                            message = "Database contains ${counts.totalRecords} records, exceeding the maximum backup limit of ${StudyDataImporter.MAX_TOTAL_RECORDS}."
+                        )
+                    }
                     val schemaVersion = db.version
                     val profiles = readUserProfiles(db)
                     val subjects = readSubjects(db)
@@ -966,35 +1690,9 @@ class StudyDataExporter internal constructor(
 
     private fun readUserProfiles(db: SupportSQLiteDatabase): List<ExportUserProfile> {
         val list = mutableListOf<ExportUserProfile>()
-        db.query(
-            """
-            SELECT id, displayName, grade, stream, targetExams, targetYear,
-                   schoolOrCoaching, dailyTargetHours, productiveTimeSlots,
-                   breakPreferenceMinutes, streakCurrent, streakLongest,
-                   lastActiveDate, onboardingCompleted
-            FROM user_profile
-            ORDER BY id ASC
-            """.trimIndent()
-        ).use { c ->
+        db.query(USER_PROFILES_SQL).use { c ->
             while (c.moveToNext()) {
-                list.add(
-                    ExportUserProfile(
-                        id = c.getLong(0),
-                        displayName = c.getString(1),
-                        grade = c.getString(2),
-                        stream = c.getString(3),
-                        targetExams = c.getString(4),
-                        targetYear = c.getInt(5),
-                        schoolOrCoaching = c.getString(6),
-                        dailyTargetHours = c.getFloat(7),
-                        productiveTimeSlots = c.getString(8),
-                        breakPreferenceMinutes = c.getInt(9),
-                        streakCurrent = c.getInt(10),
-                        streakLongest = c.getInt(11),
-                        lastActiveDate = c.getString(12),
-                        onboardingCompleted = c.getInt(13) != 0
-                    )
-                )
+                list.add(readCurrentUserProfileRow(c))
             }
         }
         return list
@@ -1002,25 +1700,9 @@ class StudyDataExporter internal constructor(
 
     private fun readSubjects(db: SupportSQLiteDatabase): List<ExportSubject> {
         val list = mutableListOf<ExportSubject>()
-        db.query(
-            """
-            SELECT id, name, colorHex, iconName, totalChapters, completedChapters, priorityScore
-            FROM subjects
-            ORDER BY id ASC
-            """.trimIndent()
-        ).use { c ->
+        db.query(SUBJECTS_SQL).use { c ->
             while (c.moveToNext()) {
-                list.add(
-                    ExportSubject(
-                        id = c.getString(0),
-                        name = c.getString(1),
-                        colorHex = c.getString(2),
-                        iconName = c.getString(3),
-                        totalChapters = c.getInt(4),
-                        completedChapters = c.getInt(5),
-                        priorityScore = c.getInt(6)
-                    )
-                )
+                list.add(readCurrentSubjectRow(c))
             }
         }
         return list
@@ -1028,27 +1710,9 @@ class StudyDataExporter internal constructor(
 
     private fun readChapters(db: SupportSQLiteDatabase): List<ExportChapter> {
         val list = mutableListOf<ExportChapter>()
-        db.query(
-            """
-            SELECT id, subjectId, name, classLevel, weightageInTargetExam, status,
-                   confidenceLevel, keyFormulaSummary
-            FROM chapters
-            ORDER BY id ASC
-            """.trimIndent()
-        ).use { c ->
+        db.query(CHAPTERS_SQL).use { c ->
             while (c.moveToNext()) {
-                list.add(
-                    ExportChapter(
-                        id = c.getString(0),
-                        subjectId = c.getString(1),
-                        name = c.getString(2),
-                        classLevel = c.getString(3),
-                        weightageInTargetExam = c.getString(4),
-                        status = c.getString(5),
-                        confidenceLevel = c.getInt(6),
-                        keyFormulaSummary = c.getString(7)
-                    )
-                )
+                list.add(readCurrentChapterRow(c))
             }
         }
         return list
@@ -1056,36 +1720,9 @@ class StudyDataExporter internal constructor(
 
     private fun readTasks(db: SupportSQLiteDatabase): List<ExportTask> {
         val list = mutableListOf<ExportTask>()
-        db.query(
-            """
-            SELECT id, subjectId, chapterId, title, description, taskType, priority,
-                   status, scheduledDate, scheduledStartTime, estimatedMinutes,
-                   actualMinutesSpent, isBacklog, backlogReferenceId, createdAt, completedAt
-            FROM tasks
-            ORDER BY id ASC
-            """.trimIndent()
-        ).use { c ->
+        db.query(TASKS_SQL).use { c ->
             while (c.moveToNext()) {
-                list.add(
-                    ExportTask(
-                        id = c.getLong(0),
-                        subjectId = c.getString(1),
-                        chapterId = if (c.isNull(2)) null else c.getString(2),
-                        title = c.getString(3),
-                        description = c.getString(4),
-                        taskType = c.getString(5),
-                        priority = c.getString(6),
-                        status = c.getString(7),
-                        scheduledDate = c.getString(8),
-                        scheduledStartTime = if (c.isNull(9)) null else c.getString(9),
-                        estimatedMinutes = c.getInt(10),
-                        actualMinutesSpent = c.getInt(11),
-                        isBacklog = c.getInt(12) != 0,
-                        backlogReferenceId = if (c.isNull(13)) null else c.getString(13),
-                        createdAt = c.getLong(14),
-                        completedAt = if (c.isNull(15)) null else c.getLong(15)
-                    )
-                )
+                list.add(readCurrentTaskRow(c))
             }
         }
         return list
@@ -1093,32 +1730,9 @@ class StudyDataExporter internal constructor(
 
     private fun readBacklogs(db: SupportSQLiteDatabase): List<ExportBacklog> {
         val list = mutableListOf<ExportBacklog>()
-        db.query(
-            """
-            SELECT id, subjectId, chapterName, topicTitle, urgency, difficulty,
-                   estimatedHoursToClear, recoveredHours, status, scheduledRecoveryDate,
-                   createdReason, createdAt
-            FROM backlogs
-            ORDER BY id ASC
-            """.trimIndent()
-        ).use { c ->
+        db.query(BACKLOGS_SQL).use { c ->
             while (c.moveToNext()) {
-                list.add(
-                    ExportBacklog(
-                        id = c.getString(0),
-                        subjectId = c.getString(1),
-                        chapterName = c.getString(2),
-                        topicTitle = c.getString(3),
-                        urgency = c.getString(4),
-                        difficulty = c.getString(5),
-                        estimatedHoursToClear = c.getFloat(6),
-                        recoveredHours = c.getFloat(7),
-                        status = c.getString(8),
-                        scheduledRecoveryDate = if (c.isNull(9)) null else c.getString(9),
-                        createdReason = c.getString(10),
-                        createdAt = c.getLong(11)
-                    )
-                )
+                list.add(readCurrentBacklogRow(c))
             }
         }
         return list
@@ -1126,24 +1740,9 @@ class StudyDataExporter internal constructor(
 
     private fun readStudyLogs(db: SupportSQLiteDatabase): List<ExportStudyLog> {
         val list = mutableListOf<ExportStudyLog>()
-        db.query(
-            """
-            SELECT id, taskId, subjectId, sessionMinutes, sessionDate, timestamp
-            FROM study_logs
-            ORDER BY id ASC
-            """.trimIndent()
-        ).use { c ->
+        db.query(STUDY_LOGS_SQL).use { c ->
             while (c.moveToNext()) {
-                list.add(
-                    ExportStudyLog(
-                        id = c.getLong(0),
-                        taskId = if (c.isNull(1)) null else c.getLong(1),
-                        subjectId = c.getString(2),
-                        sessionMinutes = c.getInt(3),
-                        sessionDate = c.getString(4),
-                        timestamp = c.getLong(5)
-                    )
-                )
+                list.add(readCurrentStudyLogRow(c))
             }
         }
         return list
@@ -1151,25 +1750,106 @@ class StudyDataExporter internal constructor(
 
     private fun readChatMessages(db: SupportSQLiteDatabase): List<ExportChatMessage> {
         val list = mutableListOf<ExportChatMessage>()
-        db.query(
-            """
-            SELECT id, role, content, timestamp
-            FROM chat_messages
-            ORDER BY id ASC
-            """.trimIndent()
-        ).use { c ->
+        db.query(CHAT_MESSAGES_SQL).use { c ->
             while (c.moveToNext()) {
-                list.add(
-                    ExportChatMessage(
-                        id = c.getLong(0),
-                        role = c.getString(1),
-                        content = c.getString(2),
-                        timestamp = c.getLong(3)
-                    )
-                )
+                list.add(readCurrentChatMessageRow(c))
             }
         }
         return list
+    }
+
+    private fun readCurrentUserProfileRow(c: Cursor): ExportUserProfile = ExportUserProfile(
+        id = c.getLong(0),
+        displayName = c.getString(1),
+        grade = c.getString(2),
+        stream = c.getString(3),
+        targetExams = c.getString(4),
+        targetYear = c.getInt(5),
+        schoolOrCoaching = c.getString(6),
+        dailyTargetHours = c.getFloat(7),
+        productiveTimeSlots = c.getString(8),
+        breakPreferenceMinutes = c.getInt(9),
+        streakCurrent = c.getInt(10),
+        streakLongest = c.getInt(11),
+        lastActiveDate = c.getString(12),
+        onboardingCompleted = c.getInt(13) != 0
+    )
+
+    private fun readCurrentSubjectRow(c: Cursor): ExportSubject = ExportSubject(
+        id = c.getString(0),
+        name = c.getString(1),
+        colorHex = c.getString(2),
+        iconName = c.getString(3),
+        totalChapters = c.getInt(4),
+        completedChapters = c.getInt(5),
+        priorityScore = c.getInt(6)
+    )
+
+    private fun readCurrentChapterRow(c: Cursor): ExportChapter = ExportChapter(
+        id = c.getString(0),
+        subjectId = c.getString(1),
+        name = c.getString(2),
+        classLevel = c.getString(3),
+        weightageInTargetExam = c.getString(4),
+        status = c.getString(5),
+        confidenceLevel = c.getInt(6),
+        keyFormulaSummary = c.getString(7)
+    )
+
+    private fun readCurrentTaskRow(c: Cursor): ExportTask = ExportTask(
+        id = c.getLong(0),
+        subjectId = c.getString(1),
+        chapterId = if (c.isNull(2)) null else c.getString(2),
+        title = c.getString(3),
+        description = c.getString(4),
+        taskType = c.getString(5),
+        priority = c.getString(6),
+        status = c.getString(7),
+        scheduledDate = c.getString(8),
+        scheduledStartTime = if (c.isNull(9)) null else c.getString(9),
+        estimatedMinutes = c.getInt(10),
+        actualMinutesSpent = c.getInt(11),
+        isBacklog = c.getInt(12) != 0,
+        backlogReferenceId = if (c.isNull(13)) null else c.getString(13),
+        createdAt = c.getLong(14),
+        completedAt = if (c.isNull(15)) null else c.getLong(15)
+    )
+
+    private fun readCurrentBacklogRow(c: Cursor): ExportBacklog = ExportBacklog(
+        id = c.getString(0),
+        subjectId = c.getString(1),
+        chapterName = c.getString(2),
+        topicTitle = c.getString(3),
+        urgency = c.getString(4),
+        difficulty = c.getString(5),
+        estimatedHoursToClear = c.getFloat(6),
+        recoveredHours = c.getFloat(7),
+        status = c.getString(8),
+        scheduledRecoveryDate = if (c.isNull(9)) null else c.getString(9),
+        createdReason = c.getString(10),
+        createdAt = c.getLong(11)
+    )
+
+    private fun readCurrentStudyLogRow(c: Cursor): ExportStudyLog = ExportStudyLog(
+        id = c.getLong(0),
+        taskId = if (c.isNull(1)) null else c.getLong(1),
+        subjectId = c.getString(2),
+        sessionMinutes = c.getInt(3),
+        sessionDate = c.getString(4),
+        timestamp = c.getLong(5)
+    )
+
+    private fun readCurrentChatMessageRow(c: Cursor): ExportChatMessage = ExportChatMessage(
+        id = c.getLong(0),
+        role = c.getString(1),
+        content = c.getString(2),
+        timestamp = c.getLong(3)
+    )
+
+    private fun rethrowIfFatalJvmError(t: Throwable) {
+        if (t is VirtualMachineError || t is ThreadDeath || t is LinkageError) {
+            throw t
+        }
     }
 
     companion object {
@@ -1177,6 +1857,56 @@ class StudyDataExporter internal constructor(
         private const val EXPORT_TEMP_SUFFIX = ".json"
         private const val DEFAULT_COPY_BUFFER_SIZE = 8 * 1024
         private val FILE_TIMESTAMP_FORMATTER = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")
+
+        private val USER_PROFILES_SQL = """
+            SELECT id, displayName, grade, stream, targetExams, targetYear,
+                   schoolOrCoaching, dailyTargetHours, productiveTimeSlots,
+                   breakPreferenceMinutes, streakCurrent, streakLongest,
+                   lastActiveDate, onboardingCompleted
+            FROM user_profile
+            ORDER BY id ASC
+        """.trimIndent()
+
+        private val SUBJECTS_SQL = """
+            SELECT id, name, colorHex, iconName, totalChapters, completedChapters, priorityScore
+            FROM subjects
+            ORDER BY id ASC
+        """.trimIndent()
+
+        private val CHAPTERS_SQL = """
+            SELECT id, subjectId, name, classLevel, weightageInTargetExam, status,
+                   confidenceLevel, keyFormulaSummary
+            FROM chapters
+            ORDER BY id ASC
+        """.trimIndent()
+
+        private val TASKS_SQL = """
+            SELECT id, subjectId, chapterId, title, description, taskType, priority,
+                   status, scheduledDate, scheduledStartTime, estimatedMinutes,
+                   actualMinutesSpent, isBacklog, backlogReferenceId, createdAt, completedAt
+            FROM tasks
+            ORDER BY id ASC
+        """.trimIndent()
+
+        private val BACKLOGS_SQL = """
+            SELECT id, subjectId, chapterName, topicTitle, urgency, difficulty,
+                   estimatedHoursToClear, recoveredHours, status, scheduledRecoveryDate,
+                   createdReason, createdAt
+            FROM backlogs
+            ORDER BY id ASC
+        """.trimIndent()
+
+        private val STUDY_LOGS_SQL = """
+            SELECT id, taskId, subjectId, sessionMinutes, sessionDate, timestamp
+            FROM study_logs
+            ORDER BY id ASC
+        """.trimIndent()
+
+        private val CHAT_MESSAGES_SQL = """
+            SELECT id, role, content, timestamp
+            FROM chat_messages
+            ORDER BY id ASC
+        """.trimIndent()
 
         fun buildDefaultExportFileName(
             nowEpochMillis: Long = System.currentTimeMillis(),
