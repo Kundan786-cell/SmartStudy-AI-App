@@ -13,6 +13,7 @@ import com.example.data.db.MutationResult
 import com.example.data.db.SnapshotReadResult
 import com.example.data.export.ExportRecordCounts
 import com.example.data.export.StudyDataExporter
+import com.example.data.export.StudyDataImporter
 import com.example.data.export.StudyExportFailureReason
 import com.example.data.export.StudyExportResult
 import com.example.data.export.StudyImportExecuteResult
@@ -35,6 +36,7 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -42,6 +44,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
+import androidx.annotation.VisibleForTesting
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -50,6 +55,7 @@ import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.temporal.ChronoUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 data class TaskDialogState(
@@ -107,13 +113,19 @@ sealed class StudyImportUiState {
     ) : StudyImportUiState()
 }
 
+data class MutationRejectionNotice(
+    val eventId: Long,
+    val rejection: MutationResult.Rejected
+)
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class StudyViewModel internal constructor(
     application: Application,
     private val repository: StudyRepository,
     autoInitialize: Boolean = true,
     private val dataExporter: StudyDataExporter? = null,
-    private val themePreferencesRepository: ThemePreferencesRepository = ThemePreferencesRepository(application)
+    private val themePreferencesRepository: ThemePreferencesRepository = ThemePreferencesRepository(application),
+    private val cleanupDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : AndroidViewModel(application) {
 
     constructor(application: Application) : this(
@@ -121,7 +133,8 @@ class StudyViewModel internal constructor(
         repository = StudyRepository(AppDatabase.getDatabase(application)),
         autoInitialize = true,
         dataExporter = null,
-        themePreferencesRepository = ThemePreferencesRepository(application)
+        themePreferencesRepository = ThemePreferencesRepository(application),
+        cleanupDispatcher = Dispatchers.IO
     )
 
     val themeMode: StateFlow<ThemeMode> = themePreferencesRepository.themeModeFlow
@@ -318,9 +331,14 @@ class StudyViewModel internal constructor(
     private val _lastMutationRejection = MutableStateFlow<MutationResult.Rejected?>(null)
     val lastMutationRejection: StateFlow<MutationResult.Rejected?> = _lastMutationRejection.asStateFlow()
 
+    private val rejectionNoticeSeq = AtomicLong(0L)
+    private val _mutationRejectionNotice = MutableStateFlow<MutationRejectionNotice?>(null)
+    val mutationRejectionNotice: StateFlow<MutationRejectionNotice?> = _mutationRejectionNotice.asStateFlow()
+
     private val pomodoroImportLock = Any()
     private val chatStateLock = Any()
     private val importAdmissionActive = AtomicBoolean(false)
+    private val orphanCleanupScheduled = AtomicBoolean(false)
     private val cleanupScope = CoroutineScope(SupervisorJob())
     private var _generatedRecoveryPlanGeneration: Long? = null
     private var activePomodoroGeneration: Long? = null
@@ -341,6 +359,10 @@ class StudyViewModel internal constructor(
     internal var startupJob: Job? = null
         private set
 
+    @VisibleForTesting
+    internal var startupOrphanCleanupJob: Job? = null
+        private set
+
     init {
         if (autoInitialize) {
             ensureStartupInitialized()
@@ -348,6 +370,7 @@ class StudyViewModel internal constructor(
     }
 
     internal fun ensureStartupInitialized() {
+        scheduleStartupOrphanCleanup()
         if (startupJob != null) return
         startupJob = viewModelScope.launch {
             val initialOutcome = runStartupPass()
@@ -356,6 +379,29 @@ class StudyViewModel internal constructor(
                 repository.awaitImportIdle()
                 val recoveryOutcome = runStartupPass()
                 recordMutationOutcome(recoveryOutcome)
+            }
+        }
+    }
+
+    private fun scheduleStartupOrphanCleanup() {
+        if (isCleared.get() || !orphanCleanupScheduled.compareAndSet(false, true)) return
+        val appCacheDir = getApplication<Application>().cacheDir
+        val heldPreviewPath = runCatching {
+            extractSessionPreview(_importUiState.value)?.preview?.stagedFile?.canonicalPath
+        }.getOrNull()
+        val extraProtected = if (heldPreviewPath != null) setOf(heldPreviewPath) else emptySet()
+        startupOrphanCleanupJob = cleanupScope.launch(cleanupDispatcher) {
+            runCatching {
+                StudyDataImporter(
+                    cacheDir = appCacheDir,
+                    ioDispatcher = cleanupDispatcher
+                ).cleanupOrphanedStagedFiles(extraProtected)
+            }
+            runCatching {
+                StudyDataExporter.cleanupOrphanedExportFiles(
+                    cacheDir = appCacheDir,
+                    extraProtectedCanonicalPaths = extraProtected
+                )
             }
         }
     }
@@ -381,20 +427,22 @@ class StudyViewModel internal constructor(
     ): VersionedStudySnapshot? {
         val currentPhase = repository.importPhase.value
         if (currentPhase != ImportPhase.IDLE) {
-            _lastMutationRejection.value = MutationResult.Rejected.ImportInProgress(currentPhase)
+            publishMutationRejection(MutationResult.Rejected.ImportInProgress(currentPhase))
             return null
         }
         return when (val state = versionedSnapshotState.value) {
             is VersionedSnapshotState.SuppressedImportInProgress -> {
-                _lastMutationRejection.value = MutationResult.Rejected.ImportInProgress(state.phase)
+                publishMutationRejection(MutationResult.Rejected.ImportInProgress(state.phase))
                 null
             }
             is VersionedSnapshotState.Loading -> null
             is VersionedSnapshotState.Ready -> {
                 if (state.snapshot.generation != expectedGeneration) {
-                    _lastMutationRejection.value = MutationResult.Rejected.StaleGeneration(
-                        expected = expectedGeneration,
-                        actual = state.snapshot.generation
+                    publishMutationRejection(
+                        MutationResult.Rejected.StaleGeneration(
+                            expected = expectedGeneration,
+                            actual = state.snapshot.generation
+                        )
                     )
                     null
                 } else {
@@ -404,10 +452,24 @@ class StudyViewModel internal constructor(
         }
     }
 
+    private fun publishMutationRejection(rejected: MutationResult.Rejected) {
+        _lastMutationRejection.value = rejected
+        _mutationRejectionNotice.value = MutationRejectionNotice(
+            eventId = rejectionNoticeSeq.incrementAndGet(),
+            rejection = rejected
+        )
+    }
+
+    fun acknowledgeMutationRejectionNotice(eventId: Long) {
+        _mutationRejectionNotice.update { current ->
+            if (current?.eventId == eventId) null else current
+        }
+    }
+
     private fun recordMutationOutcome(result: MutationResult<*>) {
         when (result) {
             is MutationResult.Success -> _lastMutationRejection.value = null
-            is MutationResult.Rejected -> _lastMutationRejection.value = result
+            is MutationResult.Rejected -> publishMutationRejection(result)
         }
     }
 
@@ -492,7 +554,7 @@ class StudyViewModel internal constructor(
         _taskDialogState.value = null
         if (capturedGeneration == null) {
             (versionedSnapshotState.value as? VersionedSnapshotState.SuppressedImportInProgress)?.let { suppressed ->
-                _lastMutationRejection.value = MutationResult.Rejected.ImportInProgress(suppressed.phase)
+                publishMutationRejection(MutationResult.Rejected.ImportInProgress(suppressed.phase))
             }
             return
         }
@@ -726,14 +788,16 @@ class StudyViewModel internal constructor(
                         } else {
                             _generatedRecoveryPlan.value = null
                             _generatedRecoveryPlanGeneration = null
-                            _lastMutationRejection.value = MutationResult.Rejected.StaleGeneration(
-                                expected = snapshotGeneration,
-                                actual = planResult.generation
+                            publishMutationRejection(
+                                MutationResult.Rejected.StaleGeneration(
+                                    expected = snapshotGeneration,
+                                    actual = planResult.generation
+                                )
                             )
                         }
                     }
                     is SnapshotReadResult.SuppressedImportInProgress -> {
-                        _lastMutationRejection.value = MutationResult.Rejected.ImportInProgress(planResult.phase)
+                        publishMutationRejection(MutationResult.Rejected.ImportInProgress(planResult.phase))
                     }
                 }
             } finally {
@@ -778,7 +842,7 @@ class StudyViewModel internal constructor(
                         }
                     }
                     is MutationResult.Rejected -> {
-                        _lastMutationRejection.value = mutationResult
+                        publishMutationRejection(mutationResult)
                     }
                 }
             } finally {
@@ -935,9 +999,11 @@ class StudyViewModel internal constructor(
                 _failedChatPrompt.value = null
                 failedChatPromptGeneration = null
                 _aiMentorError.value = null
-                _lastMutationRejection.value = MutationResult.Rejected.StaleGeneration(
-                    expected = currentFailedGen,
-                    actual = readySnapshot.generation
+                publishMutationRejection(
+                    MutationResult.Rejected.StaleGeneration(
+                        expected = currentFailedGen,
+                        actual = readySnapshot.generation
+                    )
                 )
                 return
             }
@@ -1058,7 +1124,11 @@ class StudyViewModel internal constructor(
     private fun isImportAdmissionOrPhaseActiveLocked(): Boolean {
         val currentImport = _importUiState.value
         return importAdmissionActive.get() ||
+            stagingJob?.isActive == true ||
             importJob?.isActive == true ||
+            currentImport is StudyImportUiState.SelectingFile ||
+            currentImport is StudyImportUiState.StagingAndValidating ||
+            currentImport is StudyImportUiState.PreviewReady ||
             currentImport is StudyImportUiState.Importing ||
             repository.importPhase.value != ImportPhase.IDLE
     }
@@ -1075,8 +1145,10 @@ class StudyViewModel internal constructor(
     ) {
         synchronized(pomodoroImportLock) {
             if (isCleared.get() || isImportAdmissionOrPhaseActiveLocked()) {
-                _lastMutationRejection.value = MutationResult.Rejected.ImportInProgress(
-                    resolveActiveImportPhaseForRejection()
+                publishMutationRejection(
+                    MutationResult.Rejected.ImportInProgress(
+                        resolveActiveImportPhaseForRejection()
+                    )
                 )
                 return
             }
@@ -1136,8 +1208,10 @@ class StudyViewModel internal constructor(
                 pomodoroJob?.cancel()
             } else {
                 if (isCleared.get() || isImportAdmissionOrPhaseActiveLocked()) {
-                    _lastMutationRejection.value = MutationResult.Rejected.ImportInProgress(
-                        resolveActiveImportPhaseForRejection()
+                    publishMutationRejection(
+                        MutationResult.Rejected.ImportInProgress(
+                            resolveActiveImportPhaseForRejection()
+                        )
                     )
                     return
                 }
@@ -1187,10 +1261,10 @@ class StudyViewModel internal constructor(
             if (capturedGeneration == null) {
                 val activeImportPhase = repository.importPhase.value
                 if (activeImportPhase != ImportPhase.IDLE) {
-                    _lastMutationRejection.value = MutationResult.Rejected.ImportInProgress(activeImportPhase)
+                    publishMutationRejection(MutationResult.Rejected.ImportInProgress(activeImportPhase))
                 } else {
                     (versionedSnapshotState.value as? VersionedSnapshotState.SuppressedImportInProgress)?.let { suppressed ->
-                        _lastMutationRejection.value = MutationResult.Rejected.ImportInProgress(suppressed.phase)
+                        publishMutationRejection(MutationResult.Rejected.ImportInProgress(suppressed.phase))
                     }
                 }
                 return
@@ -1277,6 +1351,7 @@ class StudyViewModel internal constructor(
         _backlogCommitResult.value = null
         _exportResult.value = null
         _lastMutationRejection.value = null
+        _mutationRejectionNotice.value = null
         val today = LocalDate.now().toString()
         _todayDate.value = today
         _selectedDate.value = today

@@ -21,8 +21,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.assertWidthIsAtLeast
@@ -30,12 +32,14 @@ import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.isHeading
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -64,11 +68,14 @@ import com.example.ui.components.ImportPreviewDialog
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.MyApplicationTheme
 import com.example.viewmodel.StudyImportUiState
+import com.example.viewmodel.StudyViewModel
 import com.squareup.moshi.Moshi
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -614,6 +621,431 @@ class StudyDataImportUiAndSafLifecycleTest {
         runBlocking(Dispatchers.IO) { appDb.clearAllTables() }
     }
 
+    @Test
+    fun mainActivitySafOpenDocument_previewCancelCleansStagedFileAndMalformedJsonShowsErrorLeavingDbUnchanged() {
+        val validUri = UiTestSafDocumentsProvider.putDocument(
+            docId = "preview_cancel_valid",
+            displayName = "valid_backup.json",
+            content = buildValidBackupJson(profileName = "Should Not Apply").toByteArray(Charsets.UTF_8)
+        )
+        val malformedUri = UiTestSafDocumentsProvider.putDocument(
+            docId = "malformed_saf_doc",
+            displayName = "corrupt_backup.json",
+            content = """{"broken": true, "unclosed": """.toByteArray(Charsets.UTF_8)
+        )
+
+        val appDb = AppDatabase.getDatabase(context)
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(appDb)
+        val startingGeneration = coordinator.dbGeneration.value
+        runBlocking(Dispatchers.IO) {
+            appDb.clearAllTables()
+            appDb.userProfileDao().insertOrUpdate(
+                UserProfileEntity(
+                    id = 1L,
+                    displayName = "Untouched Baseline User",
+                    onboardingCompleted = true
+                )
+            )
+            appDb.subjectDao().insertAll(
+                listOf(SubjectEntity("chem", "Chemistry", "#06B6D4", "flask", 1, 0, 5))
+            )
+            appDb.taskDao().insertTasks(
+                listOf(
+                    TaskEntity(
+                        id = 1L,
+                        subjectId = "chem",
+                        title = "Keep Chem Task",
+                        scheduledDate = LocalDate.now().toString()
+                    )
+                )
+            )
+        }
+
+        val scenario = ActivityScenario.launch(MainActivity::class.java)
+        try {
+            composeRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                runCatching {
+                    composeRule.onNodeWithTag("topbar_settings_button").assertExists()
+                    true
+                }.getOrDefault(false)
+            }
+
+            composeRule.onNodeWithTag("topbar_settings_button").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("settings_screen").performScrollToNode(hasTestTag("import_json_button"))
+            composeRule.onNodeWithTag("import_json_button").performClick()
+            composeRule.waitForIdle()
+
+            lateinit var launchIntent: Intent
+            scenario.onActivity { activity ->
+                launchIntent = Shadows.shadowOf(activity).peekNextStartedActivityForResult()!!.intent
+                assertEquals(Intent.ACTION_OPEN_DOCUMENT, launchIntent.action)
+                Shadows.shadowOf(activity).receiveResult(launchIntent, Activity.RESULT_OK, Intent().setData(validUri))
+            }
+
+            composeRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeRule.onAllNodesWithTag("import_preview_dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+            lateinit var vmImportsDir: File
+            var vmStagedFile: File? = null
+            scenario.onActivity { activity ->
+                val vm = ViewModelProvider(activity)[StudyViewModel::class.java]
+                val preview = (vm.importUiState.value as? StudyImportUiState.PreviewReady)?.sessionPreview?.preview
+                vmStagedFile = preview?.stagedFile
+                vmImportsDir = File(
+                    vm.getApplication<Application>().cacheDir,
+                    StudyDataImporter.IMPORTS_CACHE_DIR_NAME
+                )
+            }
+            val stagedBeforeCancel = vmStagedFile
+            assertNotNull("Expected PreviewReady stagedFile on StudyViewModel", stagedBeforeCancel)
+            assertTrue(
+                "Staged preview file (${stagedBeforeCancel!!.absolutePath}) should exist inside ${vmImportsDir.absolutePath} before cancel",
+                stagedBeforeCancel.exists() &&
+                    vmImportsDir.listFiles().orEmpty().any { it.name == stagedBeforeCancel.name }
+            )
+
+            // Cancel preview -> deletes staged file cleanly and leaves DB untouched
+            composeRule.onNodeWithTag("import_preview_cancel_button")
+                .performScrollTo()
+                .performClick()
+            composeRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeRule.onAllNodesWithTag("import_preview_dialog").fetchSemanticsNodes().isEmpty() &&
+                    !stagedBeforeCancel.exists() &&
+                    vmImportsDir.listFiles().orEmpty().none { it.name.startsWith("staged_") }
+            }
+            assertEquals(startingGeneration, coordinator.dbGeneration.value)
+
+            // Select malformed JSON via SAF -> displays import_error_card and cleans staged temp file
+            composeRule.onNodeWithTag("settings_screen").performScrollToNode(hasTestTag("import_json_button"))
+            composeRule.onNodeWithTag("import_json_button").performClick()
+            composeRule.waitForIdle()
+            scenario.onActivity { activity ->
+                val secondLaunch = Shadows.shadowOf(activity).peekNextStartedActivityForResult()!!.intent
+                Shadows.shadowOf(activity).receiveResult(secondLaunch, Activity.RESULT_OK, Intent().setData(malformedUri))
+            }
+
+            composeRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeRule.onAllNodesWithTag("import_error_card").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithTag("settings_screen").performScrollToNode(hasTestTag("import_error_card"))
+            composeRule.onNodeWithTag("import_error_card").assertIsDisplayed()
+            composeRule.onNodeWithTag("import_error_dismiss_button")
+                .performScrollTo()
+                .performClick()
+            composeRule.waitForIdle()
+            composeRule.onAllNodesWithTag("import_error_card").assertCountEquals(0)
+            assertTrue(vmImportsDir.listFiles().orEmpty().none { it.name.startsWith("staged_") })
+            assertEquals(startingGeneration, coordinator.dbGeneration.value)
+            val preservedProfile = runBlocking(Dispatchers.IO) { appDb.userProfileDao().getProfile() }
+            assertEquals("Untouched Baseline User", preservedProfile?.displayName)
+        } finally {
+            scenario.close()
+            runBlocking(Dispatchers.IO) { appDb.clearAllTables() }
+        }
+    }
+
+    @Test
+    fun mainActivitySafOpenDocument_midStagingCancelCleansImportsCacheAndLeavesDbUnchanged() {
+        val enteredStagingRead = CompletableDeferred<Unit>()
+        val releaseStagingRead = CompletableDeferred<Unit>()
+        val latchedUri = UiTestSafDocumentsProvider.putLatchedDocument(
+            docId = "latched_mid_cancel",
+            displayName = "slow_backup.json",
+            content = buildValidBackupJson(profileName = "Cancelled Staging Profile").toByteArray(Charsets.UTF_8),
+            onBeforeCompleteRead = {
+                enteredStagingRead.complete(Unit)
+                runBlocking { releaseStagingRead.await() }
+            }
+        )
+
+        val appDb = AppDatabase.getDatabase(context)
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(appDb)
+        val startingGeneration = coordinator.dbGeneration.value
+        runBlocking(Dispatchers.IO) {
+            appDb.clearAllTables()
+            appDb.userProfileDao().insertOrUpdate(
+                UserProfileEntity(
+                    id = 1L,
+                    displayName = "Baseline Before Staging Cancel",
+                    onboardingCompleted = true
+                )
+            )
+        }
+
+        val scenario = ActivityScenario.launch(MainActivity::class.java)
+        try {
+            composeRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                runCatching {
+                    composeRule.onNodeWithTag("topbar_settings_button").assertExists()
+                    true
+                }.getOrDefault(false)
+            }
+
+            composeRule.onNodeWithTag("topbar_settings_button").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("settings_screen").performScrollToNode(hasTestTag("import_json_button"))
+            composeRule.onNodeWithTag("import_json_button").performClick()
+            composeRule.waitForIdle()
+
+            scenario.onActivity { activity ->
+                val launch = Shadows.shadowOf(activity).peekNextStartedActivityForResult()!!.intent
+                Shadows.shadowOf(activity).receiveResult(launch, Activity.RESULT_OK, Intent().setData(latchedUri))
+            }
+
+            lateinit var vmImportsDir: File
+            scenario.onActivity { activity ->
+                val vm = ViewModelProvider(activity)[StudyViewModel::class.java]
+                vmImportsDir = File(
+                    vm.getApplication<Application>().cacheDir,
+                    StudyDataImporter.IMPORTS_CACHE_DIR_NAME
+                )
+            }
+            composeRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                enteredStagingRead.isCompleted &&
+                    vmImportsDir.listFiles().orEmpty().any { it.name.startsWith("staged_") }
+            }
+            composeRule.onNodeWithTag("settings_screen").performScrollToNode(hasTestTag("import_cancel_button"))
+            composeRule.onNodeWithTag("import_cancel_button").performScrollTo().performClick()
+            releaseStagingRead.complete(Unit)
+
+            composeRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeRule.onAllNodesWithTag("import_cancel_button").fetchSemanticsNodes().isEmpty() &&
+                    vmImportsDir.listFiles().orEmpty().none { it.name.startsWith("staged_") }
+            }
+
+            composeRule.onAllNodesWithTag("import_preview_dialog").assertCountEquals(0)
+            assertEquals(startingGeneration, coordinator.dbGeneration.value)
+            val profile = runBlocking(Dispatchers.IO) { appDb.userProfileDao().getProfile() }
+            assertEquals("Baseline Before Staging Cancel", profile?.displayName)
+        } finally {
+            releaseStagingRead.complete(Unit)
+            scenario.close()
+            runBlocking(Dispatchers.IO) { appDb.clearAllTables() }
+        }
+    }
+
+    @Test
+    fun mainActivitySafOpenDocument_activePomodoroBlocksThenDismissAndRetrySucceedsAtomically() {
+        val safUri = UiTestSafDocumentsProvider.putDocument(
+            docId = "pomo_retry_backup",
+            displayName = "pomo_retry.json",
+            content = buildValidBackupJson(profileName = "Kabir Atomic Recovery").toByteArray(Charsets.UTF_8)
+        )
+
+        val appDb = AppDatabase.getDatabase(context)
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(appDb)
+        val startingGeneration = coordinator.dbGeneration.value
+        runBlocking(Dispatchers.IO) {
+            appDb.clearAllTables()
+            appDb.userProfileDao().insertOrUpdate(
+                UserProfileEntity(
+                    id = 1L,
+                    displayName = "Original Before Pomo Import",
+                    onboardingCompleted = true
+                )
+            )
+            appDb.subjectDao().insertAll(
+                listOf(SubjectEntity("chem", "Chemistry", "#06B6D4", "flask", 1, 0, 5))
+            )
+            appDb.taskDao().insertTasks(
+                listOf(
+                    TaskEntity(
+                        id = 1L,
+                        subjectId = "chem",
+                        title = "Active Pomo Task",
+                        scheduledDate = LocalDate.now().toString()
+                    )
+                )
+            )
+        }
+
+        val scenario = ActivityScenario.launch(MainActivity::class.java)
+        try {
+            composeRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRuleHasTag("dashboard_screen")
+            }
+
+            // Start Pomodoro on Dashboard, pause & minimize so pill remains active
+            composeRule.onNodeWithTag("dashboard_screen")
+                .performScrollToNode(hasTestTag("start_pomodoro_next_up_button"))
+            composeRule.onNodeWithTag("start_pomodoro_next_up_button").performClick()
+            composeRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRuleHasTag("pomodoro_dialog")
+            }
+            composeRule.onNodeWithTag("pomodoro_play_pause_button").performClick()
+            composeRule.onNodeWithTag("close_pomodoro_button").performClick()
+            composeRule.waitForIdle()
+
+            // Navigate to Settings -> launch SAF OpenDocument -> deliver backup -> PreviewReady
+            composeRule.onNodeWithTag("topbar_settings_button").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("settings_screen").performScrollToNode(hasTestTag("import_json_button"))
+            composeRule.onNodeWithTag("import_json_button").performClick()
+            composeRule.waitForIdle()
+
+            scenario.onActivity { activity ->
+                val launch = Shadows.shadowOf(activity).peekNextStartedActivityForResult()!!.intent
+                Shadows.shadowOf(activity).receiveResult(launch, Activity.RESULT_OK, Intent().setData(safUri))
+            }
+
+            composeRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRuleHasTag("import_preview_dialog")
+            }
+            composeRule.onNodeWithTag("import_preview_pomodoro_warning")
+                .performScrollTo()
+                .assertIsDisplayed()
+            composeRule.onNodeWithTag("pomodoro_active_pill").assertIsDisplayed().assertIsNotEnabled()
+
+            // Confirm -> blocked with retryable ACTIVE_POMODORO_SESSION Error card; DB unchanged
+            composeRule.onNodeWithTag("import_preview_confirm_button")
+                .performScrollTo()
+                .performClick()
+            composeRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRuleHasTag("import_error_card")
+            }
+            assertEquals(startingGeneration, coordinator.dbGeneration.value)
+            composeRule.onNodeWithTag("settings_screen").performScrollToNode(hasTestTag("import_error_card"))
+            composeRule.onNodeWithTag("import_error_card").assertIsDisplayed()
+            composeRule.onNodeWithTag("import_error_status_code").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithText("POMO", substring = true).performScrollTo().assertIsDisplayed()
+
+            // Dismiss Pomodoro via TopAppBar pill -> tap Retry Import -> succeeds atomically (+1 generation)
+            composeRule.onNodeWithTag("pomodoro_active_pill").assertIsEnabled().performClick()
+            composeRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRuleHasTag("pomodoro_dialog")
+            }
+            composeRule.onNodeWithTag("pomodoro_dismiss_session_button")
+                .performScrollTo()
+                .performClick()
+            composeRule.waitForIdle()
+
+            composeRule.onNodeWithTag("settings_screen").performScrollToNode(hasTestTag("import_error_retry_button"))
+            composeRule.onNodeWithTag("import_error_retry_button")
+                .performScrollTo()
+                .performClick()
+            composeRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRuleHasTag("import_success_banner")
+            }
+
+            assertEquals(startingGeneration + 1L, coordinator.dbGeneration.value)
+            composeRule.onNodeWithTag("settings_screen").performScrollToNode(hasTestTag("settings_name_input"))
+            composeRule.onNodeWithTag("settings_name_input").assertTextContains("Kabir Atomic Recovery")
+            lateinit var vmImportsDir: File
+            scenario.onActivity { activity ->
+                val vm = ViewModelProvider(activity)[StudyViewModel::class.java]
+                vmImportsDir = File(
+                    vm.getApplication<Application>().cacheDir,
+                    StudyDataImporter.IMPORTS_CACHE_DIR_NAME
+                )
+            }
+            assertTrue(vmImportsDir.listFiles().orEmpty().none { it.name.startsWith("staged_") })
+        } finally {
+            scenario.close()
+            runBlocking(Dispatchers.IO) { appDb.clearAllTables() }
+        }
+    }
+
+    @Test
+    fun mainActivitySafCreateDocument_pickerCancelAndWriteFailureCleanUpPlaceholder() {
+        val failExportDocId = "create_doc_write_fail"
+        val failExportUri = UiTestSafDocumentsProvider.putEmptyWritableDocument(
+            docId = failExportDocId,
+            displayName = "failed_export.json",
+            supportsDelete = true,
+            failOnWrite = true
+        )
+
+        val appDb = AppDatabase.getDatabase(context)
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(appDb)
+        val startingGeneration = coordinator.dbGeneration.value
+        runBlocking(Dispatchers.IO) {
+            appDb.clearAllTables()
+            appDb.userProfileDao().insertOrUpdate(
+                UserProfileEntity(
+                    id = 1L,
+                    displayName = "Export SAF Lifecycle User",
+                    onboardingCompleted = true
+                )
+            )
+        }
+
+        val scenario = ActivityScenario.launch(MainActivity::class.java)
+        try {
+            composeRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRuleHasTag("topbar_settings_button")
+            }
+
+            composeRule.onNodeWithTag("topbar_settings_button").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("settings_screen").performScrollToNode(hasTestTag("export_json_button"))
+            composeRule.onNodeWithTag("export_json_button").performClick()
+            composeRule.waitForIdle()
+
+            // Part 1: SAF CreateDocument picker cancelled -> displays Export Cancelled banner & dismisses cleanly
+            scenario.onActivity { activity ->
+                val launch = Shadows.shadowOf(activity).peekNextStartedActivityForResult()!!
+                assertEquals(Intent.ACTION_CREATE_DOCUMENT, launch.intent.action)
+                Shadows.shadowOf(activity).receiveResult(launch.intent, Activity.RESULT_CANCELED, null)
+            }
+            composeRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeRule.onAllNodesWithText("Export Cancelled").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText("Export Cancelled").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("dismiss_export_feedback_button")
+                .performScrollTo()
+                .performClick()
+            composeRule.waitForIdle()
+            composeRule.onAllNodesWithText("Export Cancelled").assertCountEquals(0)
+
+            // Part 2: SAF CreateDocument delivers writable placeholder that fails mid-write -> banner + deletes placeholder
+            composeRule.onNodeWithTag("settings_screen").performScrollToNode(hasTestTag("export_json_button"))
+            composeRule.onNodeWithTag("export_json_button").performClick()
+            composeRule.waitForIdle()
+            scenario.onActivity { activity ->
+                val secondLaunch = Shadows.shadowOf(activity).peekNextStartedActivityForResult()!!.intent
+                assertEquals(Intent.ACTION_CREATE_DOCUMENT, secondLaunch.action)
+                Shadows.shadowOf(activity).receiveResult(
+                    secondLaunch,
+                    Activity.RESULT_OK,
+                    Intent().setData(failExportUri)
+                )
+            }
+
+            composeRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRuleHasTag("export_feedback_banner")
+            }
+            composeRule.onNodeWithTag("settings_screen").performScrollToNode(hasTestTag("export_feedback_banner"))
+            composeRule.onNodeWithTag("export_feedback_banner").assertIsDisplayed()
+            composeRule.onNodeWithTag("export_error_message").performScrollTo().assertIsDisplayed()
+            assertEquals(1, UiTestSafDocumentsProvider.deleteCalls.get())
+            assertFalse("Incomplete SAF placeholder must be deleted on write failure", UiTestSafDocumentsProvider.hasDocument(failExportDocId))
+            assertEquals(startingGeneration, coordinator.dbGeneration.value)
+        } finally {
+            scenario.close()
+            runBlocking(Dispatchers.IO) { appDb.clearAllTables() }
+        }
+    }
+
+    private fun composeTestRuleHasTag(tag: String): Boolean =
+        composeRule.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
+
     companion object {
         const val TEST_SAF_AUTHORITY = "com.example.test.phase2c.ui.saf.documents"
     }
@@ -622,7 +1054,10 @@ class StudyDataImportUiAndSafLifecycleTest {
         data class DocEntry(
             val docId: String,
             val displayName: String,
-            val file: File
+            val file: File,
+            val supportsDelete: Boolean = false,
+            val failOnWrite: Boolean = false,
+            val onBeforeCompleteRead: (() -> Unit)? = null
         )
 
         override fun onCreate(): Boolean = true
@@ -636,7 +1071,8 @@ class StudyDataImportUiAndSafLifecycleTest {
                 DocumentsContract.Document.COLUMN_DOCUMENT_ID,
                 OpenableColumns.DISPLAY_NAME,
                 OpenableColumns.SIZE,
-                DocumentsContract.Document.COLUMN_MIME_TYPE
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_FLAGS
             )
             val cursor = MatrixCursor(cols)
             val row = cols.map<String, Any?> { col ->
@@ -645,6 +1081,11 @@ class StudyDataImportUiAndSafLifecycleTest {
                     OpenableColumns.DISPLAY_NAME -> entry.displayName
                     OpenableColumns.SIZE -> entry.file.length()
                     DocumentsContract.Document.COLUMN_MIME_TYPE -> "application/json"
+                    DocumentsContract.Document.COLUMN_FLAGS -> if (entry.supportsDelete) {
+                        DocumentsContract.Document.FLAG_SUPPORTS_DELETE
+                    } else {
+                        0
+                    }
                     else -> null
                 }
             }.toTypedArray()
@@ -664,34 +1105,86 @@ class StudyDataImportUiAndSafLifecycleTest {
             signal: CancellationSignal?
         ): ParcelFileDescriptor {
             val entry = entries[documentId] ?: throw FileNotFoundException("Missing doc $documentId")
+            if (mode.contains("w")) {
+                if (entry.failOnWrite) {
+                    return ParcelFileDescriptor.open(entry.file, ParcelFileDescriptor.MODE_READ_ONLY)
+                }
+                return ParcelFileDescriptor.open(
+                    entry.file,
+                    ParcelFileDescriptor.MODE_WRITE_ONLY or ParcelFileDescriptor.MODE_TRUNCATE
+                )
+            }
             readCounts.computeIfAbsent(documentId) { AtomicInteger(0) }.incrementAndGet()
+            entry.onBeforeCompleteRead?.invoke()
             return ParcelFileDescriptor.open(entry.file, ParcelFileDescriptor.MODE_READ_ONLY)
+        }
+
+        override fun deleteDocument(documentId: String) {
+            deleteCalls.incrementAndGet()
+            val entry = entries.remove(documentId) ?: throw FileNotFoundException("Missing doc $documentId")
+            entry.file.delete()
         }
 
         companion object {
             private val entries = ConcurrentHashMap<String, DocEntry>()
             private val readCounts = ConcurrentHashMap<String, AtomicInteger>()
-            private val rootDir: File by lazy {
-                File(
-                    ApplicationProvider.getApplicationContext<Context>().cacheDir,
-                    "phase2c_ui_saf_provider"
-                ).apply { mkdirs() }
-            }
+            val deleteCalls = AtomicInteger(0)
+            private fun rootDir(): File = File(
+                ApplicationProvider.getApplicationContext<Context>().cacheDir,
+                "phase2c_ui_saf_provider"
+            ).apply { mkdirs() }
 
             fun reset() {
                 entries.values.forEach { it.file.delete() }
                 entries.clear()
                 readCounts.clear()
+                deleteCalls.set(0)
             }
 
             fun putDocument(docId: String, displayName: String, content: ByteArray): Uri {
-                val file = File(rootDir, "$docId.json").apply {
+                val file = File(rootDir(), "$docId.json").apply {
                     parentFile?.mkdirs()
                     writeBytes(content)
                 }
                 entries[docId] = DocEntry(docId, displayName, file)
                 return DocumentsContract.buildDocumentUri(TEST_SAF_AUTHORITY, docId)
             }
+
+            fun putLatchedDocument(
+                docId: String,
+                displayName: String,
+                content: ByteArray,
+                onBeforeCompleteRead: () -> Unit
+            ): Uri {
+                val file = File(rootDir(), "$docId.json").apply {
+                    parentFile?.mkdirs()
+                    writeBytes(content)
+                }
+                entries[docId] = DocEntry(docId, displayName, file, onBeforeCompleteRead = onBeforeCompleteRead)
+                return DocumentsContract.buildDocumentUri(TEST_SAF_AUTHORITY, docId)
+            }
+
+            fun putEmptyWritableDocument(
+                docId: String,
+                displayName: String,
+                supportsDelete: Boolean = true,
+                failOnWrite: Boolean = false
+            ): Uri {
+                val file = File(rootDir(), "$docId.json").apply {
+                    parentFile?.mkdirs()
+                    writeBytes(ByteArray(0))
+                }
+                entries[docId] = DocEntry(
+                    docId = docId,
+                    displayName = displayName,
+                    file = file,
+                    supportsDelete = supportsDelete,
+                    failOnWrite = failOnWrite
+                )
+                return DocumentsContract.buildDocumentUri(TEST_SAF_AUTHORITY, docId)
+            }
+
+            fun hasDocument(docId: String): Boolean = entries.containsKey(docId)
 
             fun readOpenCallsFor(docId: String): Int = readCounts[docId]?.get() ?: 0
         }

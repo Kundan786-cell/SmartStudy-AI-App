@@ -208,4 +208,9 @@
     <string name="ai_mentor_send_blocked_failed">Retry or discard your unsent prompt before sending a new message.</string>
     <string name="ai_mentor_send_blocked_import">Waiting for backup restore to finish before sending.</string>
     <string name="ai_mentor_send_blocked_loading">Please wait while the current AI operation finishes.</string>
+
+    <!-- Mutation Rejection Snackbar Feedback -->
+    <string name="snackbar_action_dismiss">Dismiss</string>
+    <string name="mutation_rejected_import_in_progress">Action paused: a backup restore is currently in progress. Wait for it to finish or cancel the import.</string>
+    <string name="mutation_rejected_stale_generation">Your study data changed (snapshot #%1$d was replaced). The screen has refreshed—please try again.</string>
 </resources>

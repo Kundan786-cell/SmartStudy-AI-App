@@ -9,6 +9,7 @@ import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
@@ -67,9 +68,41 @@ import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import android.content.Intent
+import android.content.pm.ProviderInfo
+import android.content.pm.ResolveInfo
+import android.database.Cursor
+import android.database.MatrixCursor
+import android.net.Uri
+import android.os.CancellationSignal
+import android.os.ParcelFileDescriptor
+import android.provider.DocumentsContract
+import android.provider.DocumentsProvider
+import android.provider.OpenableColumns
+import android.system.Os
+import com.example.data.export.ExportBacklog
+import com.example.data.export.ExportChapter
+import com.example.data.export.ExportChatMessage
+import com.example.data.export.ExportRecordCounts
+import com.example.data.export.ExportStudyLog
+import com.example.data.export.ExportSubject
+import com.example.data.export.ExportTablesData
+import com.example.data.export.ExportTask
+import com.example.data.export.ExportUserProfile
+import com.example.data.export.StudyDataExportDocument
+import com.example.data.export.StudyDataExporter
+import com.example.data.export.StudyDataImporter
+import com.example.data.export.StudyExportResult
+import com.example.data.export.StudyImportStageResult
+import com.squareup.moshi.Moshi
+import org.robolectric.Robolectric
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import java.io.File
+import java.io.FileNotFoundException
+import java.io.FilterOutputStream
 import java.time.LocalDate
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.CoroutineContext
@@ -1073,6 +1106,13 @@ class StartupRecoveryViewModelTest {
             )
         }
         composeTestRule.onAllNodesWithTag("pomodoro_dialog").assertCountEquals(0)
+        composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            composeTestRule.onAllNodesWithTag("mutation_rejection_snackbar_host")
+                .fetchSemanticsNodes().isNotEmpty()
+        }
+        composeTestRule.onNodeWithText("Dismiss").performClick()
+        composeTestRule.waitForIdle()
 
         // Cancel import -> returns to IDLE -> clicking Start Pomodoro succeeds and opens dialog
         runBlocking {
@@ -1214,6 +1254,409 @@ class StartupRecoveryViewModelTest {
         } finally {
             store.clear()
             Dispatchers.resetMain()
+        }
+    }
+
+    // 15. Startup cleanup deletes orphaned import/export temp files without touching unrelated cache files, symlinks, or repository.ioDispatcher.
+    @Test
+    fun startupOrphanCleanup_removesOrphanedTempFilesWithoutTouchingUnrelatedCacheSymlinksOrStartupDispatches(): Unit = runBlocking {
+        val db = createDatabase()
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val store = ViewModelStore()
+
+        val importsDir = File(context.cacheDir, StudyDataImporter.IMPORTS_CACHE_DIR_NAME).apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        context.cacheDir.listFiles()
+            ?.filter { it.name.startsWith("smartstudy_export_") || it.name.startsWith("unrelated_") || it.name.startsWith("symlink_outside_") }
+            ?.forEach { it.deleteRecursively() }
+
+        val deadStage1 = File(importsDir, "staged_dead_orphan_1.json").apply { writeText("{\"orphan\":1}") }
+        val deadStage2 = File(importsDir, "staged_dead_orphan_2.json").apply { writeText("{\"orphan\":2}") }
+        val deadExport = File(context.cacheDir, "smartstudy_export_dead_orphan_1.json").apply { writeText("{\"export\":1}") }
+        val unrelatedRootFile = File(context.cacheDir, "unrelated_cache.txt").apply { writeText("keep-root") }
+        val unrelatedImportChild = File(importsDir, "unrelated_note.txt").apply { writeText("keep-imports-child") }
+
+        val outsideDir = File(context.cacheDir, "symlink_outside_target_${System.nanoTime()}").apply { mkdirs() }
+        val outsideSecret = File(outsideDir, "secret.json").apply { writeText("{\"secret\":true}") }
+        val symlinkInImports = File(importsDir, "staged_symlink_escape.json")
+        val symlinkInCache = File(context.cacheDir, "smartstudy_export_symlink_escape.json")
+        val importSymlinkCreated = runCatching {
+            java.nio.file.Files.createSymbolicLink(symlinkInImports.toPath(), outsideSecret.toPath())
+            true
+        }.getOrDefault(false)
+        val exportSymlinkCreated = runCatching {
+            java.nio.file.Files.createSymbolicLink(symlinkInCache.toPath(), outsideSecret.toPath())
+            true
+        }.getOrDefault(false)
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = true)
+            val startupJob = checkNotNull(vm.startupJob)
+            val cleanupJob = checkNotNull(vm.startupOrphanCleanupJob)
+
+            pumpStartupUntilIdleOrDone(startupJob, mainDispatcher, ioDispatcher)
+            withTimeout(5_000L) { cleanupJob.join() }
+
+            assertFalse("Orphan staged import 1 should be deleted", deadStage1.exists())
+            assertFalse("Orphan staged import 2 should be deleted", deadStage2.exists())
+            assertFalse("Orphan staged export should be deleted", deadExport.exists())
+
+            assertTrue("Unrelated root cache file must remain intact", unrelatedRootFile.exists())
+            assertTrue("Unrelated child inside imports dir must remain intact", unrelatedImportChild.exists())
+            assertTrue("External target outside cache must remain untouched", outsideSecret.exists())
+            if (importSymlinkCreated) {
+                assertTrue("Symlink inside imports must not be followed/deleted", java.nio.file.Files.isSymbolicLink(symlinkInImports.toPath()))
+            }
+            if (exportSymlinkCreated) {
+                assertTrue("Symlink inside cache must not be followed/deleted", java.nio.file.Files.isSymbolicLink(symlinkInCache.toPath()))
+            }
+
+            // Cleanup runs on its own cleanupDispatcher and never perturbs repository.ioDispatcher
+            assertEquals(6, ioDispatcher.totalDispatches)
+        } finally {
+            store.clear()
+            Dispatchers.resetMain()
+            symlinkInImports.delete()
+            symlinkInCache.delete()
+            unrelatedRootFile.delete()
+            importsDir.deleteRecursively()
+            outsideDir.deleteRecursively()
+        }
+    }
+
+    // 16. Startup cleanup protects active in-process staging, export temp files, and preserved previews while removing dead orphans.
+    @Test
+    fun startupOrphanCleanup_protectsActiveInProcessTempFilesAndPreservedPreviewsWhileRemovingDeadOrphans(): Unit = runBlocking {
+        val db = createDatabase()
+        seedUnreconciledDataset(db, tag = "OrphanGuard")
+        val repository = StudyRepository(db, Dispatchers.IO)
+
+        val importsDir = File(context.cacheDir, StudyDataImporter.IMPORTS_CACHE_DIR_NAME).apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        context.cacheDir.listFiles()
+            ?.filter { it.name.startsWith("smartstudy_export_") }
+            ?.forEach { it.delete() }
+
+        CleanupTestSafDocumentsProvider.reset()
+        val providerInfo = ProviderInfo().apply {
+            authority = CLEANUP_TEST_SAF_AUTHORITY
+            packageName = context.packageName
+            name = CleanupTestSafDocumentsProvider::class.java.name
+            exported = true
+            grantUriPermissions = true
+            readPermission = android.Manifest.permission.MANAGE_DOCUMENTS
+            writePermission = android.Manifest.permission.MANAGE_DOCUMENTS
+        }
+        Robolectric.buildContentProvider(CleanupTestSafDocumentsProvider::class.java).create(providerInfo)
+        Shadows.shadowOf(context.packageManager).addResolveInfoForIntent(
+            Intent(DocumentsContract.PROVIDER_INTERFACE),
+            ResolveInfo().apply { this.providerInfo = providerInfo }
+        )
+
+        val validJsonBytes = buildMinimalBackupJson("Orphan Guard").toByteArray(Charsets.UTF_8)
+        val previewReadyUri = CleanupTestSafDocumentsProvider.putImmediateDocument(
+            docId = "preview_ready_doc",
+            displayName = "preview_ready.json",
+            content = validJsonBytes
+        )
+        val enteredStagingRead = CompletableDeferred<Unit>()
+        val releaseStagingRead = CompletableDeferred<Unit>()
+        val activeStagingUri = CleanupTestSafDocumentsProvider.putLatchedDocument(
+            docId = "latched_staging_doc",
+            displayName = "latched_staging.json",
+            content = validJsonBytes,
+            onBeforeComplete = {
+                enteredStagingRead.complete(Unit)
+                runBlocking { releaseStagingRead.await() }
+            }
+        )
+
+        val enteredExportWrite = CompletableDeferred<Unit>()
+        val releaseExportWrite = CompletableDeferred<Unit>()
+        val exportOutDir = File(context.cacheDir, "export_dest_${System.nanoTime()}").apply { mkdirs() }
+        val exportDestFile = File(exportOutDir, "backup_dest.json")
+        val exporter = StudyDataExporter(
+            database = db,
+            cacheDir = context.cacheDir,
+            appContext = context,
+            ioDispatcher = Dispatchers.IO,
+            outputStreamWrapper = { delegate ->
+                object : FilterOutputStream(delegate) {
+                    private var blockedOnce = false
+                    override fun write(b: ByteArray, off: Int, len: Int) {
+                        if (!blockedOnce) {
+                            blockedOnce = true
+                            enteredExportWrite.complete(Unit)
+                            runBlocking { releaseExportWrite.await() }
+                        }
+                        out.write(b, off, len)
+                    }
+                }
+            }
+        )
+
+        val importer = StudyDataImporter(cacheDir = context.cacheDir, ioDispatcher = Dispatchers.IO)
+        val mainDispatcher = UnconfinedTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val store = ViewModelStore()
+
+        var previewResult: StudyImportStageResult.PreviewReady? = null
+        var activeStageResult: StudyImportStageResult? = null
+        try {
+            // 1. Complete staging #1 so a live PreviewReady staged file sits in <cacheDir>/imports
+            previewResult = importer.stageAndValidate(
+                contentResolver = context.contentResolver,
+                sourceUri = previewReadyUri
+            ) as StudyImportStageResult.PreviewReady
+            val previewFile = previewResult.preview.stagedFile
+            assertTrue(previewFile.exists())
+
+            // 2. Start active staging #2 and wait until stream copy is mid-flight with registered staged_*.json
+            val activeStagingDeferred = launch(Dispatchers.IO) {
+                activeStageResult = importer.stageAndValidate(
+                    contentResolver = context.contentResolver,
+                    sourceUri = activeStagingUri
+                )
+            }
+            withTimeout(5_000L) { enteredStagingRead.await() }
+            val activeStagingFiles = importsDir.listFiles()
+                ?.filter { it.name.startsWith("staged_") && it.canonicalPath != previewFile.canonicalPath }
+                .orEmpty()
+            assertEquals("Expected 1 active in-flight staged file", 1, activeStagingFiles.size)
+            val activeStagingFile = activeStagingFiles.single()
+
+            // 3. Start active export and wait until staged export temp file is created and registered
+            val exportJob = launch(Dispatchers.IO) {
+                val res = exporter.exportToUri(context.contentResolver, Uri.fromFile(exportDestFile))
+                assertTrue("Expected export success, got $res", res is StudyExportResult.Success)
+            }
+            withTimeout(5_000L) { enteredExportWrite.await() }
+            val activeExportFiles = context.cacheDir.listFiles()
+                ?.filter { it.name.startsWith("smartstudy_export_") && it.name.endsWith(".json") }
+                .orEmpty()
+            assertEquals("Expected 1 active in-flight export temp file", 1, activeExportFiles.size)
+            val activeExportFile = activeExportFiles.single()
+
+            // 4. Seed dead orphans from an assumed prior crashed process
+            val deadImportOrphan = File(importsDir, "staged_dead_process_orphan.json").apply { writeText("dead-import") }
+            val deadExportOrphan = File(context.cacheDir, "smartstudy_export_dead_process_orphan.json").apply { writeText("dead-export") }
+
+            // 5. Launch StudyViewModel startup orphan cleanup -> must delete ONLY the dead orphans
+            val vm = createViewModel(store, repository, autoInitialize = true)
+            withTimeout(5_000L) { checkNotNull(vm.startupOrphanCleanupJob).join() }
+            withTimeout(5_000L) { checkNotNull(vm.startupJob).join() }
+
+            assertFalse("Dead import orphan must be cleaned", deadImportOrphan.exists())
+            assertFalse("Dead export orphan must be cleaned", deadExportOrphan.exists())
+            assertTrue("Live PreviewReady staged file must remain protected", previewFile.exists())
+            assertTrue("Active mid-staging temp file must remain protected", activeStagingFile.exists())
+            assertTrue("Active mid-export temp file must remain protected", activeExportFile.exists())
+
+            // 6. Release active streams and confirm normal completion cleans up their own temps
+            releaseStagingRead.complete(Unit)
+            releaseExportWrite.complete(Unit)
+            withTimeout(5_000L) { activeStagingDeferred.join() }
+            withTimeout(5_000L) { exportJob.join() }
+
+            assertFalse("Finished export should delete its staged temp file", activeExportFile.exists())
+            val staged2 = activeStageResult as StudyImportStageResult.PreviewReady
+            importer.cleanupStagedFile(previewResult.preview.stagedFile)
+            importer.cleanupStagedFile(staged2.preview.stagedFile)
+            assertFalse(previewFile.exists())
+            assertFalse(staged2.preview.stagedFile.exists())
+
+            // 7. Extra protected canonical path protects preserved retryable preview while cleaning remaining orphans
+            val preservedFile = File(importsDir, "staged_preserved_retry.json").apply { writeText("preserved") }
+            val secondDeadOrphan = File(importsDir, "staged_dead_second.json").apply { writeText("dead-2") }
+            val removed = importer.cleanupOrphanedStagedFiles(setOf(preservedFile.canonicalPath))
+            assertEquals(1, removed)
+            assertTrue("Preserved preview path must survive sweep", preservedFile.exists())
+            assertFalse("Unprotected dead orphan must be removed", secondDeadOrphan.exists())
+            preservedFile.delete()
+        } finally {
+            releaseStagingRead.complete(Unit)
+            releaseExportWrite.complete(Unit)
+            previewResult?.let { runCatching { importer.cleanupStagedFile(it.preview.stagedFile) } }
+            (activeStageResult as? StudyImportStageResult.PreviewReady)?.let {
+                runCatching { importer.cleanupStagedFile(it.preview.stagedFile) }
+            }
+            CleanupTestSafDocumentsProvider.reset()
+            store.clear()
+            Dispatchers.resetMain()
+            exportOutDir.deleteRecursively()
+            importsDir.deleteRecursively()
+        }
+    }
+
+    private fun buildMinimalBackupJson(displayName: String): String {
+        val today = LocalDate.now().toString()
+        val doc = StudyDataExportDocument(
+            formatVersion = 1,
+            formatId = StudyDataExportDocument.FORMAT_ID,
+            exportedAt = "2026-12-01T10:00:00Z",
+            exportedAtEpochMillis = 1_796_119_200_000L,
+            roomSchemaVersion = 2,
+            recordCounts = ExportRecordCounts(1, 1, 1, 1, 1, 1, 1),
+            data = ExportTablesData(
+                userProfiles = listOf(
+                    ExportUserProfile(
+                        id = 1L,
+                        displayName = displayName,
+                        grade = "12",
+                        stream = "PCM",
+                        targetExams = "JEE_MAIN",
+                        targetYear = 2027,
+                        schoolOrCoaching = "Allen",
+                        dailyTargetHours = 8.0f,
+                        productiveTimeSlots = "MORNING",
+                        breakPreferenceMinutes = 15,
+                        streakCurrent = 3,
+                        streakLongest = 5,
+                        lastActiveDate = today,
+                        onboardingCompleted = true
+                    )
+                ),
+                subjects = listOf(ExportSubject("physics", "Physics", "#3B82F6", "bolt", 1, 0, 5)),
+                chapters = listOf(ExportChapter("ch1", "physics", "Electrostatics", "12", "HIGH", "NOT_STARTED", 3, "")),
+                tasks = listOf(
+                    ExportTask(
+                        id = 1L,
+                        subjectId = "physics",
+                        chapterId = "ch1",
+                        title = "Gauss Law PYQs",
+                        description = "",
+                        taskType = "PROBLEM_SOLVING",
+                        priority = "HIGH",
+                        status = "PENDING",
+                        scheduledDate = today,
+                        scheduledStartTime = "10:00",
+                        estimatedMinutes = 45,
+                        actualMinutesSpent = 0,
+                        isBacklog = false,
+                        backlogReferenceId = null,
+                        createdAt = 1_000L,
+                        completedAt = null
+                    )
+                ),
+                backlogs = listOf(
+                    ExportBacklog("bl1", "physics", "Electrostatics", "Capacitors", "HIGH", "MODERATE", 2.0f, 0f, "UNRESOLVED", null, "MISSED_DEADLINE", 2_000L)
+                ),
+                studyLogs = listOf(ExportStudyLog(1L, 1L, "physics", 30, today, 3_000L)),
+                chatMessages = listOf(ExportChatMessage(1L, "user", "Explain dipole", 4_000L))
+            )
+        )
+        return Moshi.Builder().build().adapter(StudyDataExportDocument::class.java).serializeNulls().toJson(doc)
+    }
+
+    companion object {
+        private const val CLEANUP_TEST_SAF_AUTHORITY = "com.example.test.phase2c.cleanup.saf.documents"
+    }
+
+    class CleanupTestSafDocumentsProvider : DocumentsProvider() {
+        data class Entry(
+            val docId: String,
+            val displayName: String,
+            val file: File,
+            val contentLength: Long,
+            val onBeforeComplete: (() -> Unit)? = null
+        )
+
+        override fun onCreate(): Boolean = true
+
+        override fun queryRoots(projection: Array<out String>?): Cursor =
+            MatrixCursor(projection ?: arrayOf(DocumentsContract.Root.COLUMN_ROOT_ID))
+
+        override fun queryDocument(documentId: String, projection: Array<out String>?): Cursor {
+            val entry = entries[documentId] ?: throw FileNotFoundException("Missing doc $documentId")
+            val cols = projection ?: arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                OpenableColumns.DISPLAY_NAME,
+                OpenableColumns.SIZE,
+                DocumentsContract.Document.COLUMN_MIME_TYPE
+            )
+            val cursor = MatrixCursor(cols)
+            val row = cols.map<String, Any?> { col ->
+                when (col) {
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID -> entry.docId
+                    OpenableColumns.DISPLAY_NAME -> entry.displayName
+                    OpenableColumns.SIZE -> entry.contentLength
+                    DocumentsContract.Document.COLUMN_MIME_TYPE -> "application/json"
+                    else -> null
+                }
+            }.toTypedArray()
+            cursor.addRow(row)
+            return cursor
+        }
+
+        override fun queryChildDocuments(
+            parentDocumentId: String?,
+            projection: Array<out String>?,
+            sortOrder: String?
+        ): Cursor = MatrixCursor(projection ?: arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID))
+
+        override fun openDocument(
+            documentId: String,
+            mode: String,
+            signal: CancellationSignal?
+        ): ParcelFileDescriptor {
+            val entry = entries[documentId] ?: throw FileNotFoundException("Missing doc $documentId")
+            entry.onBeforeComplete?.invoke()
+            return ParcelFileDescriptor.open(entry.file, ParcelFileDescriptor.MODE_READ_ONLY)
+        }
+
+        companion object {
+            private val entries = ConcurrentHashMap<String, Entry>()
+            private fun rootDir(): File = File(
+                ApplicationProvider.getApplicationContext<Context>().cacheDir,
+                "phase2c_cleanup_saf_provider"
+            ).apply { mkdirs() }
+
+            fun reset() {
+                entries.values.forEach { it.file.delete() }
+                entries.clear()
+            }
+
+            fun putImmediateDocument(docId: String, displayName: String, content: ByteArray): Uri {
+                val file = File(rootDir(), "$docId.json").apply {
+                    parentFile?.mkdirs()
+                    writeBytes(content)
+                }
+                entries[docId] = Entry(
+                    docId = docId,
+                    displayName = displayName,
+                    file = file,
+                    contentLength = content.size.toLong(),
+                    onBeforeComplete = null
+                )
+                return DocumentsContract.buildDocumentUri(CLEANUP_TEST_SAF_AUTHORITY, docId)
+            }
+
+            fun putLatchedDocument(
+                docId: String,
+                displayName: String,
+                content: ByteArray,
+                onBeforeComplete: () -> Unit
+            ): Uri {
+                val file = File(rootDir(), "$docId.json").apply {
+                    parentFile?.mkdirs()
+                    writeBytes(content)
+                }
+                entries[docId] = Entry(
+                    docId = docId,
+                    displayName = displayName,
+                    file = file,
+                    contentLength = content.size.toLong(),
+                    onBeforeComplete = onBeforeComplete
+                )
+                return DocumentsContract.buildDocumentUri(CLEANUP_TEST_SAF_AUTHORITY, docId)
+            }
         }
     }
 }

@@ -33,6 +33,7 @@ import java.io.OutputStream
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.UUID
 
 sealed class StudyExportResult {
     data class Success(
@@ -439,7 +440,7 @@ class StudyDataExporter internal constructor(
             throw ce
         } finally {
             withContext(NonCancellable) {
-                stagingFile.delete()
+                deleteStagedExportFile(stagingFile)
             }
         }
     }
@@ -509,17 +510,32 @@ class StudyDataExporter internal constructor(
             )
         } finally {
             withContext(NonCancellable) {
-                stagingFile.delete()
+                deleteStagedExportFile(stagingFile)
             }
         }
     }
 
     private fun createAndValidateStagedJsonFile(document: StudyDataExportDocument): File {
-        val dir = cacheDir?.takeIf { it.exists() || it.mkdirs() }
+        val dir = StudyDataImporter.resolveTrustedDirectoryNoFollow(
+            cacheDir?.takeIf { it.exists() || it.mkdirs() }
+        )
+        var registeredPath: String? = null
         val stagingFile = if (dir != null) {
-            File.createTempFile("smartstudy_export_", ".json", dir)
+            val candidate = File(dir, "$EXPORT_TEMP_PREFIX${UUID.randomUUID()}$EXPORT_TEMP_SUFFIX")
+            registeredPath = BackupCacheTempRegistry.registerBeforeCreate(candidate)
+            try {
+                if (!candidate.createNewFile()) {
+                    throw IOException("Unable to allocate unique staged export file.")
+                }
+                candidate
+            } catch (t: Throwable) {
+                BackupCacheTempRegistry.unregister(candidate, registeredPath)
+                throw t
+            }
         } else {
-            File.createTempFile("smartstudy_export_", ".json")
+            File.createTempFile(EXPORT_TEMP_PREFIX, EXPORT_TEMP_SUFFIX).also { created ->
+                registeredPath = BackupCacheTempRegistry.registerBeforeCreate(created)
+            }
         }
 
         try {
@@ -532,8 +548,16 @@ class StudyDataExporter internal constructor(
             validateStagedJsonFileStreaming(stagingFile, document)
             return stagingFile
         } catch (t: Throwable) {
-            stagingFile.delete()
+            deleteStagedExportFile(stagingFile, registeredPath)
             throw t
+        }
+    }
+
+    private fun deleteStagedExportFile(file: File?, registeredPath: String? = null) {
+        if (file == null) return
+        val deletedOrGone = runCatching { file.delete() || !file.exists() }.getOrDefault(false)
+        if (deletedOrGone) {
+            BackupCacheTempRegistry.unregister(file, registeredPath)
         }
     }
 
@@ -1149,6 +1173,8 @@ class StudyDataExporter internal constructor(
     }
 
     companion object {
+        private const val EXPORT_TEMP_PREFIX = "smartstudy_export_"
+        private const val EXPORT_TEMP_SUFFIX = ".json"
         private const val DEFAULT_COPY_BUFFER_SIZE = 8 * 1024
         private val FILE_TIMESTAMP_FORMATTER = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")
 
@@ -1160,6 +1186,37 @@ class StudyDataExporter internal constructor(
                 .atZone(zoneId)
                 .format(FILE_TIMESTAMP_FORMATTER)
             return "smartstudy-backup-$formatted.json"
+        }
+
+        /**
+         * Removes orphaned `smartstudy_export_*.json` temp files directly inside [cacheDir] that are
+         * not protected by any active in-process export session.
+         */
+        fun cleanupOrphanedExportFiles(
+            cacheDir: File?,
+            extraProtectedCanonicalPaths: Set<String> = emptySet()
+        ): Int {
+            val trustedRoot = StudyDataImporter.resolveTrustedDirectoryNoFollow(cacheDir) ?: return 0
+            val children = trustedRoot.listFiles() ?: return 0
+            var deletedCount = 0
+            for (child in children) {
+                val name = child.name
+                if (!name.startsWith(EXPORT_TEMP_PREFIX) || !name.endsWith(EXPORT_TEMP_SUFFIX)) {
+                    continue
+                }
+                if (!StudyDataImporter.isSafeContainedRegularFileNoFollow(child, trustedRoot)) {
+                    continue
+                }
+                if (BackupCacheTempRegistry.isProtected(child, extraProtectedCanonicalPaths)) {
+                    continue
+                }
+                val deleted = runCatching { child.delete() }.getOrDefault(false)
+                if (deleted) {
+                    deletedCount++
+                    BackupCacheTempRegistry.unregister(child)
+                }
+            }
+            return deletedCount
         }
     }
 }

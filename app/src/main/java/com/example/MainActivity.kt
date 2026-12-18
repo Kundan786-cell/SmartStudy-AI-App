@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.MenuBook
+import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
@@ -25,6 +27,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -35,6 +38,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.data.db.MutationResult
 import com.example.data.model.TaskEntity
 import com.example.data.repository.BacklogRecoveryManager
 import com.example.ui.components.ImportPreviewDialog
@@ -129,6 +133,14 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
     val isExportPickerPending by viewModel.isExportPickerPending.collectAsStateWithLifecycle()
     val exportResult by viewModel.exportResult.collectAsStateWithLifecycle()
     val importUiState by viewModel.importUiState.collectAsStateWithLifecycle()
+    val mutationRejectionNotice by viewModel.mutationRejectionNotice.collectAsStateWithLifecycle()
+    val isImportModalOrTransitionActive = isImportOwningModalUi(
+        importUiState = importUiState,
+        isImportInProgress = uiState.isImportInProgress
+    )
+
+    val snackbarHostState = remember { SnackbarHostState() }
+    val appContext = LocalContext.current
 
     val createDocumentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
@@ -151,7 +163,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
     }
 
     var currentScreen by rememberSaveable { mutableStateOf(ScreenTab.DASHBOARD) }
-    var showPomodoroDialog by remember { mutableStateOf(false) }
+    var showPomodoroDialog by rememberSaveable { mutableStateOf(false) }
 
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -184,9 +196,29 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
         viewModel.refreshTodayDate()
     }
 
-    // If active pomodoro was launched, automatically show dialog
+    // Surface coordinator mutation rejections once per event ID without dropping unacknowledged notices on recreation.
+    LaunchedEffect(mutationRejectionNotice?.eventId) {
+        val notice = mutationRejectionNotice ?: return@LaunchedEffect
+        val message = formatMutationRejectionMessage(appContext, notice.rejection)
+        snackbarHostState.currentSnackbarData?.dismiss()
+        snackbarHostState.showSnackbar(
+            message = message,
+            actionLabel = appContext.getString(R.string.snackbar_action_dismiss),
+            duration = SnackbarDuration.Short
+        )
+        viewModel.acknowledgeMutationRejectionNotice(notice.eventId)
+    }
+
+    // Suppress Pomodoro dialog cleanly whenever Import owns modal or transition UI (without cancelling paused timer state).
+    LaunchedEffect(isImportModalOrTransitionActive) {
+        if (isImportModalOrTransitionActive) {
+            showPomodoroDialog = false
+        }
+    }
+
+    // If active pomodoro was launched while import UI is not active, automatically show dialog.
     LaunchedEffect(activePomodoroTask) {
-        if (activePomodoroTask != null) {
+        if (activePomodoroTask != null && !isImportModalOrTransitionActive) {
             showPomodoroDialog = true
         }
     }
@@ -211,24 +243,34 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
 
     // Onboarding Gate: Show Onboarding until completed
     if (!profile.onboardingCompleted) {
-        OnboardingScreen(
-            initialProfile = profile,
-            onComplete = { name, grade, stream, exams, year, hours, coaching ->
-                dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
-                    viewModel.saveOnboarding(
-                        displayName = name,
-                        grade = grade,
-                        stream = stream,
-                        targetExams = exams,
-                        targetYear = year,
-                        dailyHours = hours,
-                        coaching = coaching,
-                        expectedGeneration = gen
-                    )
-                    currentScreen = ScreenTab.DASHBOARD
+        Box(modifier = Modifier.fillMaxSize()) {
+            OnboardingScreen(
+                initialProfile = profile,
+                onComplete = { name, grade, stream, exams, year, hours, coaching ->
+                    dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                        viewModel.saveOnboarding(
+                            displayName = name,
+                            grade = grade,
+                            stream = stream,
+                            targetExams = exams,
+                            targetYear = year,
+                            dailyHours = hours,
+                            coaching = coaching,
+                            expectedGeneration = gen
+                        )
+                        currentScreen = ScreenTab.DASHBOARD
+                    }
                 }
-            }
-        )
+            )
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .imePadding()
+                    .testTag("mutation_rejection_snackbar_host")
+            )
+        }
         return
     }
 
@@ -245,6 +287,12 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
         modifier = Modifier
             .fillMaxSize()
             .testTag("main_app_scaffold"),
+        snackbarHost = {
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier.testTag("mutation_rejection_snackbar_host")
+            )
+        },
         topBar = {
             TopAppBar(
                 title = {
@@ -283,8 +331,6 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                     if (hasInProgressPomodoroSession) {
                         val minutes = pomodoroRemainingSeconds / 60
                         val seconds = pomodoroRemainingSeconds % 60
-                        val isImportExecuting =
-                            importUiState is StudyImportUiState.Importing || uiState.isImportInProgress
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = (if (isPomodoroRunning) StatusSuccess else IndigoPrimary).copy(alpha = 0.2f),
@@ -293,7 +339,11 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                                 if (isPomodoroRunning) StatusSuccess else IndigoPrimary
                             ),
                             modifier = Modifier
-                                .clickable(enabled = !isImportExecuting) { showPomodoroDialog = true }
+                                .clickable(enabled = !isImportModalOrTransitionActive) {
+                                    if (!isImportModalOrTransitionActive) {
+                                        showPomodoroDialog = true
+                                    }
+                                }
                                 .padding(end = 4.dp)
                                 .testTag("pomodoro_active_pill")
                         ) {
@@ -324,7 +374,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                         modifier = Modifier.testTag("topbar_subjects_button")
                     ) {
                         Icon(
-                            imageVector = if (currentScreen == ScreenTab.SUBJECTS) Icons.Filled.MenuBook else Icons.Outlined.MenuBook,
+                            imageVector = if (currentScreen == ScreenTab.SUBJECTS) Icons.AutoMirrored.Filled.MenuBook else Icons.AutoMirrored.Outlined.MenuBook,
                             contentDescription = "Subjects",
                             tint = if (currentScreen == ScreenTab.SUBJECTS) IndigoPrimary else MaterialTheme.colorScheme.onSurface
                         )
@@ -470,7 +520,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                     onStartPomodoro = { task ->
                         dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
                             viewModel.startPomodoroForTask(task, expectedGeneration = gen)
-                            if (viewModel.hasActivePomodoroSession.value) {
+                            if (viewModel.hasActivePomodoroSession.value && !isImportModalOrTransitionActive) {
                                 showPomodoroDialog = true
                             }
                         }
@@ -498,7 +548,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                     onStartPomodoro = { task ->
                         dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
                             viewModel.startPomodoroForTask(task, expectedGeneration = gen)
-                            if (viewModel.hasActivePomodoroSession.value) {
+                            if (viewModel.hasActivePomodoroSession.value && !isImportModalOrTransitionActive) {
                                 showPomodoroDialog = true
                             }
                         }
@@ -541,7 +591,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                     onStartPomodoro = { task ->
                         dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
                             viewModel.startPomodoroForTask(task, expectedGeneration = gen)
-                            if (viewModel.hasActivePomodoroSession.value) {
+                            if (viewModel.hasActivePomodoroSession.value && !isImportModalOrTransitionActive) {
                                 showPomodoroDialog = true
                             }
                         }
@@ -725,8 +775,8 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
         )
     }
 
-    // Pomodoro Session Dialog
-    if (showPomodoroDialog) {
+    // Pomodoro Session Dialog (suppressed while Import owns modal or transition UI)
+    if (showPomodoroDialog && !isImportModalOrTransitionActive) {
         PomodoroDialog(
             task = activePomodoroTask,
             activeSubjectId = activePomodoroSubjectId,
@@ -751,7 +801,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
 
     // Backup Import Preview Confirmation Dialog (isolated from TaskEditorDialog & PomodoroDialog)
     val previewReadyState = importUiState as? StudyImportUiState.PreviewReady
-    if (previewReadyState != null && taskDialogState == null && !showPomodoroDialog) {
+    if (previewReadyState != null && taskDialogState == null && !uiState.isImportInProgress) {
         ImportPreviewDialog(
             sessionPreview = previewReadyState.sessionPreview,
             isPomodoroActive = hasInProgressPomodoroSession,
@@ -763,6 +813,25 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
             onCancel = { viewModel.cancelPreview() }
         )
     }
+}
+
+internal fun isImportOwningModalUi(
+    importUiState: StudyImportUiState,
+    isImportInProgress: Boolean
+): Boolean = importUiState is StudyImportUiState.SelectingFile ||
+    importUiState is StudyImportUiState.StagingAndValidating ||
+    importUiState is StudyImportUiState.PreviewReady ||
+    importUiState is StudyImportUiState.Importing ||
+    isImportInProgress
+
+internal fun formatMutationRejectionMessage(
+    context: android.content.Context,
+    rejection: MutationResult.Rejected
+): String = when (rejection) {
+    is MutationResult.Rejected.ImportInProgress ->
+        context.getString(R.string.mutation_rejected_import_in_progress)
+    is MutationResult.Rejected.StaleGeneration ->
+        context.getString(R.string.mutation_rejected_stale_generation, rejection.expected)
 }
 
 internal inline fun dispatchWithDisplayedGeneration(

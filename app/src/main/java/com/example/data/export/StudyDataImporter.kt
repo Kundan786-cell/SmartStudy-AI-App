@@ -43,7 +43,9 @@ import java.nio.channels.FileChannel
 import java.security.MessageDigest
 import java.time.LocalDate
 import java.time.OffsetDateTime
+import androidx.annotation.VisibleForTesting
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -109,13 +111,16 @@ class StudyDataImporter internal constructor(
             }
         }
 
+        val candidateStagedFile = File(importsDir, "staged_${UUID.randomUUID()}.json")
+        val registeredCanonicalPath = BackupCacheTempRegistry.registerBeforeCreate(candidateStagedFile)
         val stagedFile = try {
-            File(importsDir, "staged_${UUID.randomUUID()}.json").also {
+            candidateStagedFile.also {
                 if (!it.createNewFile()) {
                     throw IOException("Unable to allocate unique staging file.")
                 }
             }
         } catch (e: IOException) {
+            BackupCacheTempRegistry.unregister(candidateStagedFile, registeredCanonicalPath)
             return@withContext StudyImportStageResult.Failure(
                 reason = StudyImportFailureReason.SAF_READ_OR_PERMISSION_ERROR,
                 message = "Could not create private staging file: ${e.message ?: "I/O error"}",
@@ -292,6 +297,40 @@ class StudyDataImporter internal constructor(
 
     fun cleanupStagedFile(file: File?) {
         deleteQuietly(file)
+    }
+
+    /**
+     * Removes orphaned `staged_*.json` files in `<cacheDir>/imports/` that do not belong to any
+     * active staging, preview, retryable error, or execution session in the current process.
+     */
+    fun cleanupOrphanedStagedFiles(extraProtectedCanonicalPaths: Set<String> = emptySet()): Int {
+        val trustedImportsDir = resolveTrustedImportsDir(createIfMissing = false) ?: return 0
+        val children = trustedImportsDir.listFiles() ?: return 0
+        var deletedCount = 0
+        for (child in children) {
+            val name = child.name
+            if (!name.startsWith(STAGED_FILE_PREFIX) || !name.endsWith(STAGED_FILE_SUFFIX)) {
+                continue
+            }
+            val probe = probeEntryNoFollow(child)
+            if (probe !is EntryProbe.Present || probe.isSymlink || !probe.isRegularFile) {
+                continue
+            }
+            if (isSymlinkViaCanonicalResolution(child) ||
+                !isContainedNonSymlinkChild(child, trustedImportsDir)
+            ) {
+                continue
+            }
+            if (BackupCacheTempRegistry.isProtected(child, extraProtectedCanonicalPaths)) {
+                continue
+            }
+            val deleted = runCatching { child.delete() }.getOrDefault(false)
+            if (deleted) {
+                deletedCount++
+                BackupCacheTempRegistry.unregister(child)
+            }
+        }
+        return deletedCount
     }
 
     /**
@@ -2900,9 +2939,18 @@ class StudyDataImporter internal constructor(
 
     private fun deleteQuietly(file: File?) {
         if (file == null || file.path.isEmpty()) return
-        val trustedImportsDir = resolveTrustedImportsDir(createIfMissing = false) ?: return
+        val trustedImportsDir = resolveTrustedImportsDir(createIfMissing = false)
+        if (trustedImportsDir == null) {
+            if (!file.exists()) {
+                BackupCacheTempRegistry.unregister(file)
+            }
+            return
+        }
         val probe = probeEntryNoFollow(file)
         if (probe !is EntryProbe.Present || probe.isSymlink || !probe.isRegularFile) {
+            if (probe is EntryProbe.Missing) {
+                BackupCacheTempRegistry.unregister(file)
+            }
             return
         }
         if (isSymlinkViaCanonicalResolution(file) ||
@@ -2910,7 +2958,10 @@ class StudyDataImporter internal constructor(
         ) {
             return
         }
-        runCatching { file.delete() }
+        val deletedOrGone = runCatching { file.delete() || !file.exists() }.getOrDefault(false)
+        if (deletedOrGone) {
+            BackupCacheTempRegistry.unregister(file)
+        }
     }
 
     private fun openContainedRegularFileNoFollow(
@@ -3299,6 +3350,8 @@ class StudyDataImporter internal constructor(
 
     companion object {
         const val IMPORTS_CACHE_DIR_NAME = "imports"
+        private const val STAGED_FILE_PREFIX = "staged_"
+        private const val STAGED_FILE_SUFFIX = ".json"
         const val IMPORT_BATCH_SIZE: Int = 250
         const val MAX_BACKUP_BYTES: Long = 25L * 1024L * 1024L // 25 MiB
         const val MAX_TOTAL_RECORDS: Int = 20_000
@@ -3419,5 +3472,105 @@ class StudyDataImporter internal constructor(
             }
             return String(hexChars)
         }
+
+        internal fun resolveTrustedDirectoryNoFollow(dir: File?): File? {
+            if (dir == null || dir.path.isEmpty() || !dir.exists()) return null
+            if (isSymlinkPathNoFollow(dir)) return null
+            val probe = probeEntryNoFollowStatic(dir)
+            if (probe !is EntryProbe.Present || probe.isSymlink || !probe.isDirectory) return null
+            return runCatching { dir.canonicalFile }.getOrNull()?.takeIf { it.isDirectory }
+        }
+
+        internal fun isSafeContainedRegularFileNoFollow(file: File, trustedCanonicalDir: File): Boolean {
+            if (file.path.isEmpty()) return false
+            if (isSymlinkPathNoFollow(file)) return false
+            val probe = probeEntryNoFollowStatic(file)
+            if (probe !is EntryProbe.Present || probe.isSymlink || !probe.isRegularFile) return false
+            val canonicalParent = runCatching { trustedCanonicalDir.canonicalPath }.getOrNull() ?: return false
+            val canonicalTarget = runCatching { file.canonicalPath }.getOrNull() ?: return false
+            val prefix = if (canonicalParent.endsWith(File.separator)) canonicalParent else canonicalParent + File.separator
+            if (!canonicalTarget.startsWith(prefix) || canonicalTarget.length <= prefix.length) return false
+            val directParent = runCatching { file.parentFile?.canonicalPath }.getOrNull() ?: return false
+            return directParent == canonicalParent
+        }
+
+        private fun isSymlinkPathNoFollow(file: File): Boolean {
+            if (file.path.isEmpty()) return true
+            return try {
+                val abs = file.absoluteFile
+                val name = abs.name
+                if (name == "." || name == "..") return true
+                val parent = abs.parentFile
+                val normalized = if (parent != null) File(parent.canonicalFile, name) else abs
+                normalized.canonicalPath != normalized.absolutePath
+            } catch (_: IOException) {
+                true
+            }
+        }
+
+        private fun probeEntryNoFollowStatic(file: File): EntryProbe {
+            if (file.path.isEmpty()) return EntryProbe.Missing
+            if (isSymlinkPathNoFollow(file)) {
+                return EntryProbe.Present(isSymlink = true, isRegularFile = false, isDirectory = false)
+            }
+            try {
+                @Suppress("USELESS_ELVIS")
+                val stat: StructStat? = Os.lstat(file.path)
+                if (stat != null && (stat.st_mode and OsConstants.S_IFMT) != 0) {
+                    val isSymlink = OsConstants.S_ISLNK(stat.st_mode)
+                    return EntryProbe.Present(
+                        isSymlink = isSymlink,
+                        isRegularFile = !isSymlink && OsConstants.S_ISREG(stat.st_mode),
+                        isDirectory = !isSymlink && OsConstants.S_ISDIR(stat.st_mode)
+                    )
+                }
+            } catch (e: ErrnoException) {
+                return if (e.errno == OsConstants.ENOENT || e.errno == OsConstants.ENOTDIR) {
+                    EntryProbe.Missing
+                } else {
+                    EntryProbe.Present(isSymlink = true, isRegularFile = false, isDirectory = false)
+                }
+            } catch (_: UnsupportedOperationException) {
+            } catch (_: LinkageError) {
+            }
+            if (!file.exists()) return EntryProbe.Missing
+            return EntryProbe.Present(
+                isSymlink = false,
+                isRegularFile = file.isFile,
+                isDirectory = file.isDirectory
+            )
+        }
+    }
+}
+
+internal object BackupCacheTempRegistry {
+    private val activeCanonicalPaths = ConcurrentHashMap.newKeySet<String>()
+
+    fun registerBeforeCreate(file: File): String? {
+        val canonical = runCatching { file.canonicalPath }.getOrNull() ?: return null
+        activeCanonicalPaths.add(canonical)
+        return canonical
+    }
+
+    fun unregister(file: File?, registeredCanonicalPath: String? = null) {
+        if (registeredCanonicalPath != null) {
+            activeCanonicalPaths.remove(registeredCanonicalPath)
+        }
+        if (file != null) {
+            runCatching { file.canonicalPath }.getOrNull()?.let { activeCanonicalPaths.remove(it) }
+        }
+    }
+
+    fun isProtected(file: File, extraProtectedPaths: Set<String> = emptySet()): Boolean {
+        val canonical = runCatching { file.canonicalPath }.getOrNull() ?: return true
+        return canonical in activeCanonicalPaths || canonical in extraProtectedPaths
+    }
+
+    @VisibleForTesting
+    internal fun snapshotForTests(): Set<String> = activeCanonicalPaths.toSet()
+
+    @VisibleForTesting
+    internal fun clearForTests() {
+        activeCanonicalPaths.clear()
     }
 }

@@ -20,6 +20,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -92,9 +93,37 @@ import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import android.content.Intent
+import android.content.pm.ProviderInfo
+import android.content.pm.ResolveInfo
+import android.database.Cursor
+import android.database.MatrixCursor
+import android.net.Uri
+import android.os.CancellationSignal
+import android.os.ParcelFileDescriptor
+import android.provider.DocumentsContract
+import android.provider.DocumentsProvider
+import android.provider.OpenableColumns
+import com.example.data.export.ExportBacklog
+import com.example.data.export.ExportChapter
+import com.example.data.export.ExportChatMessage
+import com.example.data.export.ExportRecordCounts
+import com.example.data.export.ExportStudyLog
+import com.example.data.export.ExportSubject
+import com.example.data.export.ExportTablesData
+import com.example.data.export.ExportTask
+import com.example.data.export.ExportUserProfile
+import com.example.data.export.StudyDataExportDocument
+import com.example.data.export.StudyDataImporter
+import com.example.viewmodel.StudyImportUiState
+import com.squareup.moshi.Moshi
+import org.robolectric.Robolectric
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import java.io.File
+import java.io.FileNotFoundException
 import java.time.LocalDate
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.CoroutineContext
@@ -2291,6 +2320,495 @@ class MainActivityAtomicSnapshotTest {
             releaseAttempt1.complete(Result.failure(AiMentorUnavailableException()))
             releaseRetry.complete(Result.failure(AiMentorUnavailableException()))
             store.clear()
+        }
+    }
+
+    @Test
+    fun mainActivity_mutationRejectionSnackbarDisplaysDismissesAndHandlesRotationWithoutReplay(): Unit = runBlocking {
+        val db = createDatabase()
+        val today = LocalDate.now().toString()
+        val aliceTaskId = seedDataset(db, tag = "SnackAlice", today = today, loggedMinutes = 0)
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        val repository = StudyRepository(db)
+        val (vm, store) = createViewModel(repository)
+        val restorationTester = StateRestorationTester(composeTestRule)
+        var pendingSession: ImportSession? = null
+
+        try {
+            restorationTester.setContent {
+                MyApplicationTheme {
+                    SmartStudyApp(viewModel = vm)
+                }
+            }
+
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("dashboard_screen")
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("dashboard_screen")
+                .performScrollToNode(hasTestTag("task_checkbox_$aliceTaskId"))
+
+            val staleToggleAction = composeTestRule.onNodeWithTag("task_checkbox_$aliceTaskId")
+                .fetchSemanticsNode()
+                .config[SemanticsActions.OnClick]
+                .action!!
+
+            // Pause autoAdvance to trigger StaleGeneration cleanly and hold the Snackbar open across recreation
+            composeTestRule.mainClock.autoAdvance = false
+            replaceDatasetDuringImport(db, coordinator, tag = "SnackBob", today = today)
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.mainClock.advanceTimeBy(16L)
+                val state = vm.versionedSnapshotState.value
+                state is VersionedSnapshotState.Ready && state.snapshot.generation == 1L
+            }
+
+            composeTestRule.runOnUiThread {
+                staleToggleAction.invoke()
+            }
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            composeTestRule.mainClock.advanceTimeBy(200L)
+
+            val firstNotice = checkNotNull(vm.mutationRejectionNotice.value)
+            assertEquals(
+                MutationResult.Rejected.StaleGeneration(expected = 0L, actual = 1L),
+                firstNotice.rejection
+            )
+            assertEquals(firstNotice.rejection, vm.lastMutationRejection.value)
+
+            val expectedStaleText = context.getString(R.string.mutation_rejected_stale_generation, 0L)
+            composeTestRule.onNodeWithTag("mutation_rejection_snackbar_host").assertIsDisplayed()
+            composeTestRule.onNodeWithText(expectedStaleText).assertIsDisplayed()
+            composeTestRule.onNodeWithText("Dismiss").assertIsDisplayed()
+
+            // Simulate rotation / recreation BEFORE user dismisses -> LaunchedEffect cancelled without ack, so Snackbar survives
+            restorationTester.emulateSavedInstanceStateRestore()
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            composeTestRule.mainClock.advanceTimeBy(200L)
+
+            assertEquals(firstNotice.eventId, vm.mutationRejectionNotice.value?.eventId)
+            composeTestRule.onNodeWithText(expectedStaleText).assertIsDisplayed()
+
+            // Clicking Dismiss finishes showSnackbar -> acknowledges eventId while preserving lastMutationRejection
+            composeTestRule.onNodeWithText("Dismiss").performClick()
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            composeTestRule.mainClock.advanceTimeBy(300L)
+
+            assertNull(vm.mutationRejectionNotice.value)
+            assertEquals(
+                MutationResult.Rejected.StaleGeneration(expected = 0L, actual = 1L),
+                vm.lastMutationRejection.value
+            )
+            composeTestRule.onAllNodesWithText(expectedStaleText).assertCountEquals(0)
+
+            // Recreating after acknowledgement must NOT replay the old StaleGeneration Snackbar
+            restorationTester.emulateSavedInstanceStateRestore()
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            composeTestRule.mainClock.advanceTimeBy(200L)
+            composeTestRule.onAllNodesWithText(expectedStaleText).assertCountEquals(0)
+
+            // Now acquire an active import and trigger ImportInProgress twice to verify auto-dismiss + distinct eventId replay
+            composeTestRule.mainClock.autoAdvance = true
+            pendingSession = (coordinator.beginImport() as ImportBeginResult.Acquired).session
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.uiSnapshotState.value.isImportInProgress
+            }
+
+            val expectedImportRejectedText = context.getString(R.string.mutation_rejected_import_in_progress)
+            composeTestRule.onNodeWithTag("dashboard_screen")
+                .performScrollToNode(hasTestTag("start_pomodoro_next_up_button"))
+            composeTestRule.waitForIdle()
+            composeTestRule.mainClock.autoAdvance = false
+            composeTestRule.onNodeWithTag("start_pomodoro_next_up_button").performClick()
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            composeTestRule.mainClock.advanceTimeBy(200L)
+
+            val importNotice1 = checkNotNull(vm.mutationRejectionNotice.value)
+            assertTrue(importNotice1.eventId > firstNotice.eventId)
+            assertEquals(
+                MutationResult.Rejected.ImportInProgress(ImportPhase.PENDING),
+                importNotice1.rejection
+            )
+            composeTestRule.onNodeWithText(expectedImportRejectedText).assertIsDisplayed()
+
+            // Let SnackbarDuration.Short expire -> notice is acknowledged automatically
+            composeTestRule.mainClock.advanceTimeBy(5_000L)
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            composeTestRule.mainClock.advanceTimeBy(200L)
+            assertNull(vm.mutationRejectionNotice.value)
+            composeTestRule.onAllNodesWithText(expectedImportRejectedText).assertCountEquals(0)
+
+            // Clicking blocked Pomodoro action a second time emits a fresh eventId and shows Snackbar again
+            composeTestRule.onNodeWithTag("start_pomodoro_next_up_button").performClick()
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            composeTestRule.mainClock.advanceTimeBy(200L)
+
+            val importNotice2 = checkNotNull(vm.mutationRejectionNotice.value)
+            assertTrue(importNotice2.eventId > importNotice1.eventId)
+            composeTestRule.onNodeWithText(expectedImportRejectedText).assertIsDisplayed()
+        } finally {
+            composeTestRule.mainClock.autoAdvance = true
+            pendingSession?.let { runCatching { coordinator.endImportAfterFailureOrCancellation(it) } }
+            store.clear()
+        }
+    }
+
+    @Test
+    fun mainActivity_pomodoroPillAndDialogAreIsolatedAcrossImportStatesAndRecoverRetryPath(): Unit = runBlocking {
+        val db = createDatabase()
+        val today = LocalDate.now().toString()
+        seedDataset(db, tag = "PomoIso", today = today, loggedMinutes = 0)
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        val repository = StudyRepository(db)
+        val (vm, store) = createViewModel(repository)
+        val restorationTester = StateRestorationTester(composeTestRule)
+        val importsDir = File(context.cacheDir, StudyDataImporter.IMPORTS_CACHE_DIR_NAME).apply {
+            deleteRecursively()
+        }
+
+        SnapshotTestSafDocumentsProvider.reset()
+        val providerInfo = ProviderInfo().apply {
+            authority = SNAPSHOT_TEST_SAF_AUTHORITY
+            packageName = context.packageName
+            name = SnapshotTestSafDocumentsProvider::class.java.name
+            exported = true
+            grantUriPermissions = true
+            readPermission = android.Manifest.permission.MANAGE_DOCUMENTS
+            writePermission = android.Manifest.permission.MANAGE_DOCUMENTS
+        }
+        Robolectric.buildContentProvider(SnapshotTestSafDocumentsProvider::class.java).create(providerInfo)
+        Shadows.shadowOf(context.packageManager).addResolveInfoForIntent(
+            Intent(DocumentsContract.PROVIDER_INTERFACE),
+            ResolveInfo().apply { this.providerInfo = providerInfo }
+        )
+
+        val enteredStaging = CompletableDeferred<Unit>()
+        val releaseStaging = CompletableDeferred<Unit>()
+        val backupUri = SnapshotTestSafDocumentsProvider.putLatchedDocument(
+            docId = "pomo_isolation_backup",
+            displayName = "pomo_isolation.json",
+            content = buildTestBackupJson(displayName = "Pomo Restored", today = today).toByteArray(Charsets.UTF_8),
+            onBeforeComplete = {
+                enteredStaging.complete(Unit)
+                runBlocking { releaseStaging.await() }
+            }
+        )
+
+        try {
+            restorationTester.setContent {
+                MyApplicationTheme {
+                    SmartStudyApp(viewModel = vm)
+                }
+            }
+
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("dashboard_screen")
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+
+            // 1. Start Pomodoro, pause it, and minimize dialog so Pomodoro pill sits active/paused in TopAppBar
+            composeTestRule.onNodeWithTag("dashboard_screen")
+                .performScrollToNode(hasTestTag("start_pomodoro_next_up_button"))
+            composeTestRule.onNodeWithTag("start_pomodoro_next_up_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("pomodoro_dialog")
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("pomodoro_play_pause_button").performClick()
+            composeTestRule.onNodeWithTag("close_pomodoro_button").performClick()
+            composeTestRule.waitForIdle()
+
+            assertTrue(vm.hasActivePomodoroSession.value)
+            assertFalse(vm.isPomodoroRunning.value)
+            composeTestRule.onAllNodesWithTag("pomodoro_dialog").assertCountEquals(0)
+            composeTestRule.onNodeWithTag("pomodoro_active_pill").assertIsDisplayed().assertIsEnabled()
+
+            // Navigate to Settings so Import UI states render in full workflow
+            composeTestRule.onNodeWithTag("topbar_settings_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("settings_screen")
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+
+            // 2. SelectingFile: pill is disabled, dialog suppressed, new start/resume blocked, timer kept intact
+            composeTestRule.runOnUiThread {
+                assertTrue(vm.requestImportLaunch())
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.importUiState.value is StudyImportUiState.SelectingFile
+            }
+            composeTestRule.waitForIdle()
+
+            composeTestRule.onNodeWithTag("pomodoro_active_pill").assertIsDisplayed().assertIsNotEnabled()
+            composeTestRule.onAllNodesWithTag("pomodoro_dialog").assertCountEquals(0)
+            composeTestRule.runOnUiThread {
+                vm.togglePomodoroPause()
+                vm.startPomodoroForTask(null, expectedGeneration = 0L)
+            }
+            composeTestRule.waitForIdle()
+            assertFalse(vm.isPomodoroRunning.value)
+            assertTrue(vm.hasActivePomodoroSession.value)
+
+            // 3. StagingAndValidating: pill stays disabled, dialog suppressed, resume still blocked
+            composeTestRule.runOnUiThread {
+                vm.stageImportFromUri(backupUri)
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                enteredStaging.isCompleted && vm.importUiState.value is StudyImportUiState.StagingAndValidating
+            }
+            composeTestRule.waitForIdle()
+
+            composeTestRule.onNodeWithTag("pomodoro_active_pill").assertIsDisplayed().assertIsNotEnabled()
+            composeTestRule.onAllNodesWithTag("pomodoro_dialog").assertCountEquals(0)
+            composeTestRule.runOnUiThread { vm.togglePomodoroPause() }
+            assertFalse(vm.isPomodoroRunning.value)
+
+            // 4. PreviewReady + Activity recreation: ImportPreviewDialog shows, PomodoroDialog does NOT pop over it
+            releaseStaging.complete(Unit)
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.importUiState.value is StudyImportUiState.PreviewReady &&
+                    composeTestRule.onAllNodesWithTag("import_preview_dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.waitForIdle()
+
+            composeTestRule.onNodeWithTag("import_preview_dialog").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("import_preview_pomodoro_warning")
+                .performScrollTo()
+                .assertIsDisplayed()
+            composeTestRule.onNodeWithTag("pomodoro_active_pill").assertIsDisplayed().assertIsNotEnabled()
+            composeTestRule.onAllNodesWithTag("pomodoro_dialog").assertCountEquals(0)
+
+            // Emulate Activity recreation while PreviewReady + activePomodoroTask != null
+            restorationTester.emulateSavedInstanceStateRestore()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("import_preview_dialog").assertIsDisplayed()
+            composeTestRule.onAllNodesWithTag("pomodoro_dialog").assertCountEquals(0)
+            composeTestRule.onNodeWithTag("pomodoro_active_pill").assertIsDisplayed().assertIsNotEnabled()
+            assertTrue(vm.hasActivePomodoroSession.value)
+
+            // 5. Importing / Confirm with active Pomodoro -> transitions to retryable ACTIVE_POMODORO_SESSION Error
+            composeTestRule.onNodeWithTag("import_preview_confirm_button")
+                .performScrollTo()
+                .performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                val err = vm.importUiState.value as? StudyImportUiState.Error
+                err?.preservedPreview != null && !vm.uiSnapshotState.value.isImportInProgress
+            }
+            composeTestRule.waitForIdle()
+
+            // Verify Importing itself is also covered by isImportOwningModalUi
+            val preservedPreview = (vm.importUiState.value as StudyImportUiState.Error).preservedPreview!!
+            assertTrue(
+                isImportOwningModalUi(
+                    StudyImportUiState.Importing(preservedPreview),
+                    isImportInProgress = true
+                )
+            )
+
+            // In Error recovery state, pomodoro_active_pill RE-ENABLES so user can dismiss Pomodoro and Retry
+            composeTestRule.onNodeWithTag("settings_screen").performScrollToNode(hasTestTag("import_error_card"))
+            composeTestRule.onNodeWithTag("import_error_card").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("pomodoro_active_pill").assertIsDisplayed().assertIsEnabled()
+
+            composeTestRule.onNodeWithTag("pomodoro_active_pill").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("pomodoro_dialog")
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("pomodoro_dismiss_session_button")
+                .performScrollTo()
+                .performClick()
+            composeTestRule.waitForIdle()
+            assertFalse(vm.hasActivePomodoroSession.value)
+            composeTestRule.onAllNodesWithTag("pomodoro_dialog").assertCountEquals(0)
+            val snackbarDismissMatcher =
+                hasAnyAncestor(hasTestTag("mutation_rejection_snackbar_host")) and hasText("Dismiss")
+            composeTestRule.onAllNodes(snackbarDismissMatcher).fetchSemanticsNodes().let { nodes ->
+                if (nodes.isNotEmpty()) {
+                    composeTestRule.onNode(snackbarDismissMatcher).performClick()
+                    composeTestRule.waitForIdle()
+                }
+            }
+
+            // Retry import now succeeds atomically
+            composeTestRule.onNodeWithTag("settings_screen").performScrollToNode(hasTestTag("import_error_retry_button"))
+            composeTestRule.onNodeWithTag("import_error_retry_button")
+                .performScrollTo()
+                .performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.importUiState.value !is StudyImportUiState.Importing
+            }
+            assertTrue(
+                "Expected Succeeded at generation 1, got uiState=${vm.importUiState.value}, gen=${coordinator.dbGeneration.value}",
+                vm.importUiState.value is StudyImportUiState.Succeeded &&
+                    coordinator.dbGeneration.value == 1L
+            )
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("settings_screen").performScrollToNode(hasTestTag("import_success_banner"))
+            composeTestRule.onNodeWithTag("import_success_banner").assertIsDisplayed()
+        } finally {
+            releaseStaging.complete(Unit)
+            SnapshotTestSafDocumentsProvider.reset()
+            store.clear()
+            importsDir.deleteRecursively()
+        }
+    }
+
+    private fun buildTestBackupJson(displayName: String, today: String): String {
+        val doc = StudyDataExportDocument(
+            formatVersion = 1,
+            formatId = StudyDataExportDocument.FORMAT_ID,
+            exportedAt = "2026-12-02T08:00:00Z",
+            exportedAtEpochMillis = 1_796_198_400_000L,
+            roomSchemaVersion = 2,
+            recordCounts = ExportRecordCounts(1, 1, 1, 1, 0, 0, 0),
+            data = ExportTablesData(
+                userProfiles = listOf(
+                    ExportUserProfile(
+                        id = 1L,
+                        displayName = displayName,
+                        grade = "12",
+                        stream = "PCM",
+                        targetExams = "JEE_MAIN",
+                        targetYear = 2027,
+                        schoolOrCoaching = "FIITJEE",
+                        dailyTargetHours = 7.0f,
+                        productiveTimeSlots = "MORNING",
+                        breakPreferenceMinutes = 15,
+                        streakCurrent = 4,
+                        streakLongest = 6,
+                        lastActiveDate = today,
+                        onboardingCompleted = true
+                    )
+                ),
+                subjects = listOf(ExportSubject("physics", "Physics", "#3B82F6", "bolt", 1, 0, 5)),
+                chapters = listOf(ExportChapter("ch1", "physics", "Electrostatics", "12", "HIGH", "NOT_STARTED", 3, "")),
+                tasks = listOf(
+                    ExportTask(
+                        id = 10L,
+                        subjectId = "physics",
+                        chapterId = "ch1",
+                        title = "Restored Capacitor Practice",
+                        description = "",
+                        taskType = "PROBLEM_SOLVING",
+                        priority = "HIGH",
+                        status = "PENDING",
+                        scheduledDate = today,
+                        scheduledStartTime = "09:30",
+                        estimatedMinutes = 45,
+                        actualMinutesSpent = 0,
+                        isBacklog = false,
+                        backlogReferenceId = null,
+                        createdAt = 10_000L,
+                        completedAt = null
+                    )
+                ),
+                backlogs = emptyList(),
+                studyLogs = emptyList(),
+                chatMessages = emptyList()
+            )
+        )
+        return Moshi.Builder().build().adapter(StudyDataExportDocument::class.java).serializeNulls().toJson(doc)
+    }
+
+    companion object {
+        private const val SNAPSHOT_TEST_SAF_AUTHORITY = "com.example.test.phase2c.snapshot.saf.documents"
+    }
+
+    class SnapshotTestSafDocumentsProvider : DocumentsProvider() {
+        data class Entry(
+            val docId: String,
+            val displayName: String,
+            val file: File,
+            val contentLength: Long,
+            val onBeforeComplete: (() -> Unit)? = null
+        )
+
+        override fun onCreate(): Boolean = true
+
+        override fun queryRoots(projection: Array<out String>?): Cursor =
+            MatrixCursor(projection ?: arrayOf(DocumentsContract.Root.COLUMN_ROOT_ID))
+
+        override fun queryDocument(documentId: String, projection: Array<out String>?): Cursor {
+            val entry = entries[documentId] ?: throw FileNotFoundException("Missing doc $documentId")
+            val cols = projection ?: arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                OpenableColumns.DISPLAY_NAME,
+                OpenableColumns.SIZE,
+                DocumentsContract.Document.COLUMN_MIME_TYPE
+            )
+            val cursor = MatrixCursor(cols)
+            val row = cols.map<String, Any?> { col ->
+                when (col) {
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID -> entry.docId
+                    OpenableColumns.DISPLAY_NAME -> entry.displayName
+                    OpenableColumns.SIZE -> entry.contentLength
+                    DocumentsContract.Document.COLUMN_MIME_TYPE -> "application/json"
+                    else -> null
+                }
+            }.toTypedArray()
+            cursor.addRow(row)
+            return cursor
+        }
+
+        override fun queryChildDocuments(
+            parentDocumentId: String?,
+            projection: Array<out String>?,
+            sortOrder: String?
+        ): Cursor = MatrixCursor(projection ?: arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID))
+
+        override fun openDocument(
+            documentId: String,
+            mode: String,
+            signal: CancellationSignal?
+        ): ParcelFileDescriptor {
+            val entry = entries[documentId] ?: throw FileNotFoundException("Missing doc $documentId")
+            entry.onBeforeComplete?.invoke()
+            return ParcelFileDescriptor.open(entry.file, ParcelFileDescriptor.MODE_READ_ONLY)
+        }
+
+        companion object {
+            private val entries = ConcurrentHashMap<String, Entry>()
+            private fun rootDir(): File = File(
+                ApplicationProvider.getApplicationContext<Context>().cacheDir,
+                "phase2c_snapshot_saf_provider"
+            ).apply { mkdirs() }
+
+            fun reset() {
+                entries.values.forEach { it.file.delete() }
+                entries.clear()
+            }
+
+            fun putLatchedDocument(
+                docId: String,
+                displayName: String,
+                content: ByteArray,
+                onBeforeComplete: () -> Unit
+            ): Uri {
+                val file = File(rootDir(), "$docId.json").apply {
+                    parentFile?.mkdirs()
+                    writeBytes(content)
+                }
+                entries[docId] = Entry(
+                    docId = docId,
+                    displayName = displayName,
+                    file = file,
+                    contentLength = content.size.toLong(),
+                    onBeforeComplete = onBeforeComplete
+                )
+                return DocumentsContract.buildDocumentUri(SNAPSHOT_TEST_SAF_AUTHORITY, docId)
+            }
         }
     }
 }
