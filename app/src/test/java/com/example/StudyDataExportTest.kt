@@ -69,7 +69,10 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import okio.Buffer
 import okio.BufferedSink
+import okio.Source
+import okio.Timeout
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
@@ -95,6 +98,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.CoroutineContext
 
 @RunWith(AndroidJUnit4::class)
@@ -1779,6 +1783,424 @@ class StudyDataExportTest {
                 "Expected record limit message, got ${t.message}",
                 t.message?.contains("20000") == true || t.message?.contains("20001") == true
             )
+        }
+    }
+
+    @Test
+    fun exportMultiTableCountsAboveTenThousandAndExactTwentyThousandAvoidDoubleCounting() = runBlocking {
+        // Phase 2D.1 regression: previously streamedTotal was incremented inside onRowEmitted AND
+        // reassigned via inline `+= streamTableCursor(...)`. Spanning multiple tables across
+        // > 10,000 and exact 20,000 records verifies there is zero double counting.
+        seedMultiTableRecords(taskCount = 6_000, studyLogCount = 4_500, chatCount = 2_000) // total = 12,502
+
+        val exporter = StudyDataExporter(database = database, cacheDir = tempDir, appContext = context)
+        val over10kFile = File(tempDir, "multi_table_12502.json")
+        val over10kResult = exporter.exportToUri(context.contentResolver, Uri.fromFile(over10kFile))
+
+        assertTrue("Expected Success for 12,502 multi-table records, got $over10kResult", over10kResult is StudyExportResult.Success)
+        val over10kSuccess = over10kResult as StudyExportResult.Success
+        assertEquals(12_502, over10kSuccess.recordCounts.totalRecords)
+        assertEquals(6_000, over10kSuccess.recordCounts.tasks)
+        assertEquals(4_500, over10kSuccess.recordCounts.studyLogs)
+        assertEquals(2_000, over10kSuccess.recordCounts.chatMessages)
+
+        val over10kData = JSONObject(over10kFile.readText(Charsets.UTF_8)).getJSONObject("data")
+        assertEquals(6_000, over10kData.getJSONArray("tasks").length())
+        assertEquals(4_500, over10kData.getJSONArray("studyLogs").length())
+        assertEquals(2_000, over10kData.getJSONArray("chatMessages").length())
+        assertEquals(1L, over10kData.getJSONArray("tasks").getJSONObject(0).getLong("id"))
+        assertEquals(6_000L, over10kData.getJSONArray("tasks").getJSONObject(5_999).getLong("id"))
+        assertTrue(listStagingCacheFiles().isEmpty())
+
+        // Append additional tasks & logs so combined multi-table total hits exact 20,000
+        val writableDb = database.openHelper.writableDatabase
+        writableDb.beginTransaction()
+        try {
+            val taskStmt = writableDb.compileStatement(
+                """
+                INSERT INTO tasks (
+                    id, subjectId, chapterId, title, description, taskType, priority,
+                    status, scheduledDate, scheduledStartTime, estimatedMinutes,
+                    actualMinutesSpent, isBacklog, backlogReferenceId, createdAt, completedAt
+                ) VALUES (?, 'physics', NULL, ?, '', 'THEORY', 'MEDIUM', 'PENDING', '2026-03-14', NULL, 30, 0, 0, NULL, ?, NULL)
+                """.trimIndent()
+            )
+            for (i in 6_001..10_000) {
+                taskStmt.bindLong(1, i.toLong())
+                taskStmt.bindString(2, "MT$i")
+                taskStmt.bindLong(3, 1773500000000L + i)
+                taskStmt.executeInsert()
+                taskStmt.clearBindings()
+            }
+            val logStmt = writableDb.compileStatement(
+                "INSERT INTO study_logs (id, taskId, subjectId, sessionMinutes, sessionDate, timestamp) VALUES (?, NULL, 'physics', 20, '2026-03-14', ?)"
+            )
+            for (i in 4_501..7_998) {
+                logStmt.bindLong(1, i.toLong())
+                logStmt.bindLong(2, 1773600000000L + i)
+                logStmt.executeInsert()
+                logStmt.clearBindings()
+            }
+            writableDb.setTransactionSuccessful()
+        } finally {
+            writableDb.endTransaction()
+        }
+
+        val exact20kFile = File(tempDir, "multi_table_exact_20000.json")
+        val exact20kResult = exporter.exportToUri(context.contentResolver, Uri.fromFile(exact20kFile))
+
+        assertTrue("Expected Success for exact 20,000 multi-table records, got $exact20kResult", exact20kResult is StudyExportResult.Success)
+        val exact20kSuccess = exact20kResult as StudyExportResult.Success
+        assertEquals(StudyDataImporter.MAX_TOTAL_RECORDS, exact20kSuccess.recordCounts.totalRecords)
+        assertEquals(10_000, exact20kSuccess.recordCounts.tasks)
+        assertEquals(7_998, exact20kSuccess.recordCounts.studyLogs)
+        assertEquals(2_000, exact20kSuccess.recordCounts.chatMessages)
+        assertTrue(listStagingCacheFiles().isEmpty())
+        assertTrue(BackupCacheTempRegistry.snapshotForTests().none { it.startsWith(tempDir.canonicalPath) })
+    }
+
+    @Test
+    fun exportCancellationDuringStagedJsonValidationClosesReaderCleansArtifactsAndPreservesDestinations() = runBlocking {
+        assertTrue(repository.initializeDatabaseIfEmpty() is MutationResult.Success)
+        registerExportTestSafProvider()
+
+        // 1. SAF destination cancelled mid-validation
+        val docId = "cancel_during_validation_saf"
+        val docUri = ExportTestSafDocumentsProvider.putEmptyDocument(docId, "cancel_validation.json")
+        val safReaderClosed = AtomicBoolean(false)
+        val enteredValidation = CountDownLatch(1)
+        val releaseValidation = CountDownLatch(1)
+
+        val safExporter = StudyDataExporter(
+            database = database,
+            cacheDir = tempDir,
+            appContext = context,
+            validationRecordHook = { tableName, rowIndex ->
+                if (tableName == "tasks" && rowIndex == 0) {
+                    enteredValidation.countDown()
+                    releaseValidation.await(5, TimeUnit.SECONDS)
+                }
+            },
+            validationSourceWrapper = { delegate ->
+                object : Source {
+                    override fun read(sink: Buffer, byteCount: Long): Long = delegate.read(sink, byteCount)
+                    override fun timeout(): Timeout = delegate.timeout()
+                    override fun close() {
+                        safReaderClosed.set(true)
+                        delegate.close()
+                    }
+                }
+            }
+        )
+
+        val completedResult = AtomicReference<StudyExportResult?>(null)
+        val safJob = async(Dispatchers.IO) {
+            val res = safExporter.exportToUri(context.contentResolver, docUri)
+            completedResult.set(res)
+            res
+        }
+        assertTrue(enteredValidation.await(5, TimeUnit.SECONDS))
+        safJob.cancel()
+        releaseValidation.countDown()
+
+        try {
+            safJob.await()
+            fail("Expected CancellationException during staged JSON validation")
+        } catch (_: CancellationException) {
+            // Expected
+        }
+
+        assertNull("Cancelled validation export must not return a result", completedResult.get())
+        assertTrue("Staged JSON reader/source must be closed on cancellation", safReaderClosed.get())
+        assertTrue("Staging files must be deleted after validation cancellation", listStagingCacheFiles().isEmpty())
+        assertTrue(BackupCacheTempRegistry.snapshotForTests().none { it.startsWith(tempDir.canonicalPath) })
+        assertFalse("SAF placeholder must be deleted on validation cancellation", ExportTestSafDocumentsProvider.hasDocument(docId))
+        assertEquals(1, ExportTestSafDocumentsProvider.deleteCalls.get())
+        assertEquals(0, ExportTestSafDocumentsProvider.writeOpenCalls.get())
+
+        // 2. Local file:// destination cancelled mid-validation (destination file never created)
+        val localDest = File(tempDir, "cancel_validation_local.json")
+        val localReaderClosed = AtomicBoolean(false)
+        val enteredLocalValidation = CountDownLatch(1)
+        val releaseLocalValidation = CountDownLatch(1)
+        val localExporter = StudyDataExporter(
+            database = database,
+            cacheDir = tempDir,
+            appContext = context,
+            validationRecordHook = { tableName, rowIndex ->
+                if (tableName == "tasks" && rowIndex == 0) {
+                    enteredLocalValidation.countDown()
+                    releaseLocalValidation.await(5, TimeUnit.SECONDS)
+                }
+            },
+            validationSourceWrapper = { delegate ->
+                object : Source {
+                    override fun read(sink: Buffer, byteCount: Long): Long = delegate.read(sink, byteCount)
+                    override fun timeout(): Timeout = delegate.timeout()
+                    override fun close() {
+                        localReaderClosed.set(true)
+                        delegate.close()
+                    }
+                }
+            }
+        )
+
+        val localJob = async(Dispatchers.IO) {
+            localExporter.exportToUri(context.contentResolver, Uri.fromFile(localDest))
+        }
+        assertTrue(enteredLocalValidation.await(5, TimeUnit.SECONDS))
+        localJob.cancel()
+        releaseLocalValidation.countDown()
+
+        try {
+            localJob.await()
+            fail("Expected CancellationException during local validation")
+        } catch (_: CancellationException) {
+            // Expected
+        }
+
+        assertTrue(localReaderClosed.get())
+        assertFalse("Local destination file must not be created if validation is cancelled", localDest.exists())
+        assertTrue(listStagingCacheFiles().isEmpty())
+        assertTrue(BackupCacheTempRegistry.snapshotForTests().none { it.startsWith(tempDir.canonicalPath) })
+
+        // Verify coordinator lock/transaction remain usable
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(database)
+        val postCancelMutation = withTimeout(2_000) {
+            repository.addTask(
+                TaskEntity(subjectId = "physics", title = "Post Validation Cancel", scheduledDate = "2026-03-14"),
+                expectedGeneration = coordinator.dbGeneration.value
+            )
+        }
+        assertTrue(postCancelMutation is MutationResult.Success)
+    }
+
+    @Test
+    fun exportToStreamCancellationDuringCopyAndStagingClosesStreamCleansArtifactsAndPropagates() = runBlocking {
+        // Seed multi-chunk dataset (> 8 KiB) so copy loop iterates across multiple chunks
+        database.userProfileDao().insertOrUpdate(
+            UserProfileEntity(id = 1L, displayName = "Stream Cancel User", onboardingCompleted = true)
+        )
+        database.subjectDao().insertAll(listOf(SubjectEntity("physics", "Physics", "#3B82F6", "atom", 10, 2, 5)))
+        val manyTasks = (1..250).map { i ->
+            TaskEntity(
+                id = i.toLong(),
+                subjectId = "physics",
+                title = "Stream cancel task #$i",
+                description = "Stream copy chunk padding payload #${i}_".repeat(4),
+                scheduledDate = "2026-03-14"
+            )
+        }
+        database.taskDao().insertTasks(manyTasks)
+
+        // 1. Cancellation mid-copy inside exportToStream()
+        val firstChunkWritten = CountDownLatch(1)
+        val releaseNextChunk = CountDownLatch(1)
+        val streamClosed = AtomicBoolean(false)
+        val partialOutput = java.io.ByteArrayOutputStream()
+        val writeCount = AtomicInteger(0)
+        val completedCopyResult = AtomicReference<StudyExportResult?>(null)
+
+        val streamExporter = StudyDataExporter(database = database, cacheDir = tempDir, appContext = context)
+        val copyJob = async(Dispatchers.IO) {
+            val res = streamExporter.exportToStream {
+                object : OutputStream() {
+                    override fun write(b: Int) {
+                        partialOutput.write(b)
+                    }
+
+                    override fun write(b: ByteArray, off: Int, len: Int) {
+                        partialOutput.write(b, off, len)
+                        if (writeCount.incrementAndGet() == 1) {
+                            firstChunkWritten.countDown()
+                            releaseNextChunk.await(5, TimeUnit.SECONDS)
+                        }
+                    }
+
+                    override fun flush() = partialOutput.flush()
+
+                    override fun close() {
+                        streamClosed.set(true)
+                        partialOutput.close()
+                    }
+                }
+            }
+            completedCopyResult.set(res)
+            res
+        }
+
+        assertTrue(firstChunkWritten.await(5, TimeUnit.SECONDS))
+        copyJob.cancel()
+        releaseNextChunk.countDown()
+
+        try {
+            copyJob.await()
+            fail("Expected CancellationException during exportToStream copy")
+        } catch (_: CancellationException) {
+            // Expected
+        }
+
+        assertNull("Cancelled exportToStream must not report a result", completedCopyResult.get())
+        assertTrue("OutputStream must be closed when exportToStream is cancelled", streamClosed.get())
+        assertEquals("Only partial first chunk must have been written", 1, writeCount.get())
+        assertTrue("Staging files must be deleted after exportToStream cancellation", listStagingCacheFiles().isEmpty())
+        assertTrue(BackupCacheTempRegistry.snapshotForTests().none { it.startsWith(tempDir.canonicalPath) })
+
+        // 2. Cancellation during staging/cursor phase of exportToStream() before opening destination stream
+        val enteredCursor = CountDownLatch(1)
+        val releaseCursor = CountDownLatch(1)
+        val providerCalled = AtomicBoolean(false)
+        val cursorExporter = StudyDataExporter(
+            database = database,
+            cacheDir = tempDir,
+            appContext = context,
+            cursorRowHook = { tableName, rowIndex ->
+                if (tableName == "tasks" && rowIndex == 0) {
+                    enteredCursor.countDown()
+                    releaseCursor.await(5, TimeUnit.SECONDS)
+                }
+            }
+        )
+
+        val stageJob = async(Dispatchers.IO) {
+            cursorExporter.exportToStream {
+                providerCalled.set(true)
+                java.io.ByteArrayOutputStream()
+            }
+        }
+        assertTrue(enteredCursor.await(5, TimeUnit.SECONDS))
+        stageJob.cancel()
+        releaseCursor.countDown()
+
+        try {
+            stageJob.await()
+            fail("Expected CancellationException during exportToStream cursor staging")
+        } catch (_: CancellationException) {
+            // Expected
+        }
+
+        assertFalse("Destination stream provider must not be called if cancelled during staging", providerCalled.get())
+        assertTrue(listStagingCacheFiles().isEmpty())
+        assertTrue(BackupCacheTempRegistry.snapshotForTests().none { it.startsWith(tempDir.canonicalPath) })
+    }
+
+    @Test
+    fun exportBuildExportDocumentCompatibilityApiReturnsDocumentForSmallDbAndRejectsOver25MiB() = runBlocking {
+        // 1. Valid small DB compatibility return
+        assertTrue(repository.initializeDatabaseIfEmpty() is MutationResult.Success)
+        val fixedMillis = 1773500000000L
+        val exporter = StudyDataExporter(
+            database = database,
+            cacheDir = tempDir,
+            clockMillis = { fixedMillis }
+        )
+
+        val initialTempFiles = tempDir.listFiles()?.toList().orEmpty()
+        val smallDoc = exporter.buildExportDocument()
+        assertEquals(StudyDataExportDocument.CURRENT_FORMAT_VERSION, smallDoc.formatVersion)
+        assertEquals(StudyDataExportDocument.FORMAT_ID, smallDoc.formatId)
+        assertEquals(fixedMillis, smallDoc.exportedAtEpochMillis)
+        assertEquals(2, smallDoc.roomSchemaVersion)
+        assertTrue(smallDoc.recordCounts.totalRecords > 0)
+        assertEquals(smallDoc.data.tasks.size, smallDoc.recordCounts.tasks)
+        assertEquals(
+            "buildExportDocument() must not leave staging or destination files",
+            initialTempFiles,
+            tempDir.listFiles()?.toList().orEmpty()
+        )
+        assertTrue(BackupCacheTempRegistry.snapshotForTests().none { it.startsWith(tempDir.canonicalPath) })
+
+        // 2. Exceed 25 MiB serialized output while remaining well under 20,000 records
+        val chunkPayload = "z".repeat(29_250)
+        val writableDb = database.openHelper.writableDatabase
+        writableDb.beginTransaction()
+        try {
+            val stmt = writableDb.compileStatement(
+                "INSERT INTO chat_messages (id, role, content, timestamp) VALUES (?, ?, ?, ?)"
+            )
+            for (i in 1..910) {
+                stmt.bindLong(1, 10_000L + i)
+                stmt.bindString(2, "user")
+                stmt.bindString(3, chunkPayload)
+                stmt.bindLong(4, fixedMillis + i)
+                stmt.executeInsert()
+                stmt.clearBindings()
+            }
+            writableDb.setTransactionSuccessful()
+        } finally {
+            writableDb.endTransaction()
+        }
+
+        try {
+            exporter.buildExportDocument()
+            fail("Expected BACKUP_TOO_LARGE rejection from buildExportDocument() when serialized output exceeds 25 MiB")
+        } catch (t: Throwable) {
+            assertTrue(
+                "Expected 25 MiB byte limit failure message, got ${t.message}",
+                t.message?.contains("25 MiB") == true ||
+                    t.message?.contains(StudyDataImporter.MAX_BACKUP_BYTES.toString()) == true
+            )
+        }
+
+        assertEquals(
+            "buildExportDocument() byte-limit rejection must not create staging or destination files",
+            initialTempFiles,
+            tempDir.listFiles()?.toList().orEmpty()
+        )
+        assertTrue(listStagingCacheFiles().isEmpty())
+        assertTrue(BackupCacheTempRegistry.snapshotForTests().none { it.startsWith(tempDir.canonicalPath) })
+    }
+
+    private fun seedMultiTableRecords(taskCount: Int, studyLogCount: Int, chatCount: Int) {
+        runBlocking {
+            database.userProfileDao().insertOrUpdate(
+                UserProfileEntity(id = 1L, displayName = "Multi Table User", onboardingCompleted = true)
+            )
+            database.subjectDao().insertAll(
+                listOf(SubjectEntity("physics", "Physics", "#3B82F6", "atom", 0, 0, 5))
+            )
+        }
+        val db = database.openHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            val taskStmt = db.compileStatement(
+                """
+                INSERT INTO tasks (
+                    id, subjectId, chapterId, title, description, taskType, priority,
+                    status, scheduledDate, scheduledStartTime, estimatedMinutes,
+                    actualMinutesSpent, isBacklog, backlogReferenceId, createdAt, completedAt
+                ) VALUES (?, 'physics', NULL, ?, '', 'THEORY', 'MEDIUM', 'PENDING', '2026-03-14', NULL, 30, 0, 0, NULL, ?, NULL)
+                """.trimIndent()
+            )
+            for (i in 1..taskCount) {
+                taskStmt.bindLong(1, i.toLong())
+                taskStmt.bindString(2, "MT$i")
+                taskStmt.bindLong(3, 1773500000000L + i)
+                taskStmt.executeInsert()
+                taskStmt.clearBindings()
+            }
+            val logStmt = db.compileStatement(
+                "INSERT INTO study_logs (id, taskId, subjectId, sessionMinutes, sessionDate, timestamp) VALUES (?, NULL, 'physics', 20, '2026-03-14', ?)"
+            )
+            for (i in 1..studyLogCount) {
+                logStmt.bindLong(1, i.toLong())
+                logStmt.bindLong(2, 1773600000000L + i)
+                logStmt.executeInsert()
+                logStmt.clearBindings()
+            }
+            val chatStmt = db.compileStatement(
+                "INSERT INTO chat_messages (id, role, content, timestamp) VALUES (?, 'user', ?, ?)"
+            )
+            for (i in 1..chatCount) {
+                chatStmt.bindLong(1, i.toLong())
+                chatStmt.bindString(2, "MC$i")
+                chatStmt.bindLong(3, 1773700000000L + i)
+                chatStmt.executeInsert()
+                chatStmt.clearBindings()
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
         }
     }
 

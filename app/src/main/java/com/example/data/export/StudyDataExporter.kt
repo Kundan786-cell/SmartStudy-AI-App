@@ -30,6 +30,7 @@ import kotlinx.coroutines.withContext
 import okio.Buffer
 import okio.BufferedSink
 import okio.Sink
+import okio.Source
 import okio.Timeout
 import okio.blackholeSink
 import okio.buffer
@@ -258,12 +259,15 @@ private class RecordStreamDigest {
  *
  * Architecture & guarantees:
  * - Both [exportToUri] and [exportToStream] stream rows directly from SQLite cursors into a staged
- *   JSON temp file inside a single [DatabaseMutationCoordinator.withNormalReadLock] + Room read
- *   transaction, without materializing all seven table lists in heap.
+ *   JSON temp file inside a single [DatabaseMutationCoordinator.withNormalReadLock] + Room
+ *   `withTransaction` (`writableDatabase.beginTransaction()` / `BEGIN IMMEDIATE`), without
+ *   materializing all seven table lists in heap.
  * - Enforces [StudyDataImporter.MAX_TOTAL_RECORDS] (20,000) before streaming rows and
  *   [StudyDataImporter.MAX_BACKUP_BYTES] (25 MiB = 26,214,400 UTF-8 bytes) via [BoundedCountingSink].
- * - Releases the Room transaction and coordinator mutex immediately after streaming table cursors,
- *   prior to [postSerializeHook], O(1)-memory streaming self-validation, and destination copy.
+ * - Primary cursor reads, JSON serialization, [RecordStreamDigest] updates, and staging sink flush
+ *   all execute while the SQLite transaction and coordinator mutex are held; both are released
+ *   immediately afterward, prior to [postSerializeHook], O(1)-memory streaming self-validation,
+ *   and destination copy.
  * - For `file://` destinations, atomic `File.createNewFile()` (`O_CREAT | O_EXCL` semantics) rejects
  *   any pre-existing file (including 0-byte files) without modifying or deleting it, and deletes
  *   only newly created files if export fails before completion.
@@ -282,7 +286,9 @@ class StudyDataExporter internal constructor(
     private val postSerializeHook: ((BufferedSink) -> Unit)? = null,
     private val outputStreamWrapper: ((OutputStream) -> OutputStream)? = null,
     private val cursorRowHook: ((tableName: String, rowIndex: Int) -> Unit)? = null,
-    private val postStageWriteHook: ((stagingFile: File) -> Unit)? = null
+    private val postStageWriteHook: ((stagingFile: File) -> Unit)? = null,
+    private val validationRecordHook: ((tableName: String, rowIndex: Int) -> Unit)? = null,
+    private val validationSourceWrapper: ((Source) -> Source)? = null
 ) {
 
     constructor(database: AppDatabase, cacheDir: File?) : this(
@@ -696,8 +702,10 @@ class StudyDataExporter internal constructor(
     /**
      * Streams a consistent 7-table Room snapshot directly through SQLite cursors into a private
      * staged cache file while holding [DatabaseMutationCoordinator.withNormalReadLock] and a
-     * single Room transaction, then immediately releases both before invoking [postSerializeHook],
-     * running O(1)-memory streaming validation, or opening any destination stream.
+     * single Room `withTransaction` (`writableDatabase.beginTransaction()` / `BEGIN IMMEDIATE`).
+     * Primary cursor reads, JSON serialization, [RecordStreamDigest] updates, and staging sink
+     * flush all execute inside the lock and transaction, which are released immediately afterward
+     * prior to [postSerializeHook], O(1)-memory streaming validation, or destination I/O.
      */
     private suspend fun streamAndValidateStagedExport(): StageExportOutcome {
         val coordinator = DatabaseCoordinatorRegistry.forDatabase(database)
@@ -960,7 +968,7 @@ class StudyDataExporter internal constructor(
             }
         }
 
-        streamedTotal += streamTableCursor(
+        streamTableCursor(
             db = db,
             tableKey = "userProfiles",
             sql = USER_PROFILES_SQL,
@@ -972,7 +980,7 @@ class StudyDataExporter internal constructor(
             onRowCountCheck = { count -> onRowEmitted("userProfiles", expectedCounts.userProfiles, count) }
         )
 
-        streamedTotal += streamTableCursor(
+        streamTableCursor(
             db = db,
             tableKey = "subjects",
             sql = SUBJECTS_SQL,
@@ -984,7 +992,7 @@ class StudyDataExporter internal constructor(
             onRowCountCheck = { count -> onRowEmitted("subjects", expectedCounts.subjects, count) }
         )
 
-        streamedTotal += streamTableCursor(
+        streamTableCursor(
             db = db,
             tableKey = "chapters",
             sql = CHAPTERS_SQL,
@@ -996,7 +1004,7 @@ class StudyDataExporter internal constructor(
             onRowCountCheck = { count -> onRowEmitted("chapters", expectedCounts.chapters, count) }
         )
 
-        streamedTotal += streamTableCursor(
+        streamTableCursor(
             db = db,
             tableKey = "tasks",
             sql = TASKS_SQL,
@@ -1008,7 +1016,7 @@ class StudyDataExporter internal constructor(
             onRowCountCheck = { count -> onRowEmitted("tasks", expectedCounts.tasks, count) }
         )
 
-        streamedTotal += streamTableCursor(
+        streamTableCursor(
             db = db,
             tableKey = "backlogs",
             sql = BACKLOGS_SQL,
@@ -1020,7 +1028,7 @@ class StudyDataExporter internal constructor(
             onRowCountCheck = { count -> onRowEmitted("backlogs", expectedCounts.backlogs, count) }
         )
 
-        streamedTotal += streamTableCursor(
+        streamTableCursor(
             db = db,
             tableKey = "studyLogs",
             sql = STUDY_LOGS_SQL,
@@ -1032,7 +1040,7 @@ class StudyDataExporter internal constructor(
             onRowCountCheck = { count -> onRowEmitted("studyLogs", expectedCounts.studyLogs, count) }
         )
 
-        streamedTotal += streamTableCursor(
+        streamTableCursor(
             db = db,
             tableKey = "chatMessages",
             sql = CHAT_MESSAGES_SQL,
@@ -1075,7 +1083,7 @@ class StudyDataExporter internal constructor(
         recordDigest: RecordStreamDigest,
         crossinline readRow: (Cursor) -> T,
         crossinline onRowCountCheck: (currentTableCount: Int) -> Unit
-    ): Int {
+    ) {
         val coroutineCtx = currentCoroutineContext()
         coroutineCtx.ensureActive()
 
@@ -1166,8 +1174,6 @@ class StudyDataExporter internal constructor(
             rethrowIfFatalJvmError(t)
             throw ExportSerializationException("Failed ending JSON array '$tableKey': ${t.message}", t)
         }
-
-        return rowCount
     }
 
     private fun validateFiniteFloats(tableKey: String, item: Any?) {
@@ -1225,7 +1231,9 @@ class StudyDataExporter internal constructor(
         val seenTopLevelKeys = mutableSetOf<String>()
 
         try {
-            stagingFile.source().buffer().use { source ->
+            val rawSource = stagingFile.source()
+            val wrappedSource = validationSourceWrapper?.invoke(rawSource) ?: rawSource
+            wrappedSource.buffer().use { source ->
                 JsonReader.of(source).use { reader ->
                     reader.isLenient = false
                     if (reader.peek() != JsonReader.Token.BEGIN_OBJECT) {
@@ -1432,6 +1440,8 @@ class StudyDataExporter internal constructor(
             currentCoroutineContext().ensureActive()
             val parsedItem = adapter.fromJson(reader)
                 ?: throw ExportSerializationException("Null entry in $tableKey at index $index.")
+            validationRecordHook?.invoke(tableKey, index)
+            currentCoroutineContext().ensureActive()
             validateFiniteFloats(tableKey, parsedItem)
             if (index >= expectedCount) {
                 throw ExportSerializationException(
