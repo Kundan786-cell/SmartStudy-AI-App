@@ -23,6 +23,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.example.data.model.TaskEntity
 import com.example.ui.components.SubjectBadge
 import com.example.ui.theme.IndigoPrimary
@@ -39,7 +40,9 @@ fun PomodoroDialog(
     onReset: () -> Unit,
     onFinish: () -> Unit,
     onDismiss: () -> Unit,
-    onDismissSession: (() -> Unit)? = null
+    onDismissSession: (() -> Unit)? = null,
+    isSaving: Boolean = false,
+    errorMessage: String? = null
 ) {
     val minutes = remainingSeconds / 60
     val seconds = remainingSeconds % 60
@@ -47,7 +50,13 @@ fun PomodoroDialog(
     val progress = if (totalSeconds > 0) (totalSeconds - remainingSeconds).toFloat() / totalSeconds else 0f
     val animatedProgress by animateFloatAsState(targetValue = progress, label = "pomodoro_progress")
 
-    Dialog(onDismissRequest = onDismiss) {
+    Dialog(
+        onDismissRequest = { if (!isSaving) onDismiss() },
+        properties = DialogProperties(
+            dismissOnBackPress = !isSaving,
+            dismissOnClickOutside = !isSaving
+        )
+    ) {
         Card(
             modifier = Modifier
                 .fillMaxWidth()
@@ -76,6 +85,7 @@ fun PomodoroDialog(
                     )
                     IconButton(
                         onClick = onDismiss,
+                        enabled = !isSaving,
                         modifier = Modifier.testTag("close_pomodoro_button")
                     ) {
                         Icon(Icons.Default.Close, contentDescription = "Close")
@@ -139,12 +149,27 @@ fun PomodoroDialog(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = if (isRunning) "DEEP WORK" else "PAUSED",
+                            text = when {
+                                isSaving -> "SAVING..."
+                                isRunning -> "DEEP WORK"
+                                else -> "PAUSED"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = if (isRunning) IndigoPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
                             fontWeight = FontWeight.Bold
                         )
                     }
+                }
+
+                if (!errorMessage.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        text = errorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.testTag("pomodoro_error_message")
+                    )
                 }
 
                 Spacer(modifier = Modifier.height(20.dp))
@@ -157,6 +182,7 @@ fun PomodoroDialog(
                 ) {
                     FilledTonalIconButton(
                         onClick = onReset,
+                        enabled = !isSaving,
                         modifier = Modifier.size(52.dp).testTag("pomodoro_reset_button")
                     ) {
                         Icon(Icons.Default.Refresh, contentDescription = "Reset")
@@ -164,6 +190,7 @@ fun PomodoroDialog(
 
                     Button(
                         onClick = onTogglePause,
+                        enabled = !isSaving,
                         modifier = Modifier
                             .height(52.dp)
                             .testTag("pomodoro_play_pause_button"),
@@ -184,13 +211,21 @@ fun PomodoroDialog(
                     }
 
                     FilledTonalIconButton(
-                        onClick = {
-                            onFinish()
-                            onDismiss()
-                        },
+                        onClick = onFinish,
+                        enabled = !isSaving,
                         modifier = Modifier.size(52.dp).testTag("pomodoro_finish_button")
                     ) {
-                        Icon(Icons.Default.Check, contentDescription = "Finish & Save", tint = StatusSuccess)
+                        if (isSaving) {
+                            CircularProgressIndicator(
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .testTag("pomodoro_saving_indicator"),
+                                strokeWidth = 2.5.dp,
+                                color = StatusSuccess
+                            )
+                        } else {
+                            Icon(Icons.Default.Check, contentDescription = "Finish & Save", tint = StatusSuccess)
+                        }
                     }
                 }
 
@@ -198,6 +233,7 @@ fun PomodoroDialog(
                     Spacer(modifier = Modifier.height(10.dp))
                     TextButton(
                         onClick = onDismissSession,
+                        enabled = !isSaving,
                         modifier = Modifier
                             .heightIn(min = 48.dp)
                             .testTag("pomodoro_dismiss_session_button")
@@ -206,12 +242,12 @@ fun PomodoroDialog(
                             imageVector = Icons.Default.Cancel,
                             contentDescription = null,
                             modifier = Modifier.size(16.dp),
-                            tint = MaterialTheme.colorScheme.error
+                            tint = if (isSaving) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = "Dismiss Session",
-                            color = MaterialTheme.colorScheme.error,
+                            color = if (isSaving) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
                             fontWeight = FontWeight.SemiBold
                         )
                     }

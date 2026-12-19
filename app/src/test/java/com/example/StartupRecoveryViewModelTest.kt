@@ -13,6 +13,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
@@ -37,7 +38,9 @@ import com.example.data.model.UserProfileEntity
 import com.example.data.model.VersionedSnapshotState
 import com.example.data.repository.StudyRepository
 import com.example.ui.theme.MyApplicationTheme
+import com.example.viewmodel.PomodoroClock
 import com.example.viewmodel.StudyViewModel
+import com.example.viewmodel.SystemPomodoroClock
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
@@ -200,7 +203,9 @@ class StartupRecoveryViewModelTest {
     private fun createViewModel(
         store: ViewModelStore,
         repository: StudyRepository,
-        autoInitialize: Boolean = true
+        autoInitialize: Boolean = true,
+        savedStateHandle: SavedStateHandle = SavedStateHandle(),
+        pomodoroClock: PomodoroClock = SystemPomodoroClock
     ): StudyViewModel {
         val app = context as Application
         return ViewModelProvider(
@@ -210,7 +215,13 @@ class StartupRecoveryViewModelTest {
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
                 override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                    return StudyViewModel(app, repository, autoInitialize = autoInitialize) as T
+                    return StudyViewModel(
+                        application = app,
+                        repository = repository,
+                        autoInitialize = autoInitialize,
+                        savedStateHandle = savedStateHandle,
+                        pomodoroClock = pomodoroClock
+                    ) as T
                 }
             }
         )[StudyViewModel::class.java]
@@ -932,7 +943,12 @@ class StartupRecoveryViewModelTest {
 
         try {
             // versionedSnapshotState is NOT collected -> stays Loading
-            val coldVm = createViewModel(store, repository, autoInitialize = false)
+            val coldVm = createViewModel(
+                store = store,
+                repository = repository,
+                autoInitialize = false,
+                pomodoroClock = PomodoroClock { mainDispatcher.scheduler.currentTime }
+            )
             assertEquals(VersionedSnapshotState.Loading, coldVm.versionedSnapshotState.value)
 
             // Part A: Loading + durationMinutes == null MUST reject cleanly (no cold DB lookup, no session, no log)
@@ -1020,7 +1036,12 @@ class StartupRecoveryViewModelTest {
         val store = ViewModelStore()
 
         try {
-            val vm = createViewModel(store, repository, autoInitialize = false)
+            val vm = createViewModel(
+                store = store,
+                repository = repository,
+                autoInitialize = false,
+                pomodoroClock = PomodoroClock { mainDispatcher.scheduler.currentTime }
+            )
             val collectJob = launch(start = CoroutineStart.UNDISPATCHED) {
                 vm.versionedSnapshotState.collect {}
             }
@@ -1060,6 +1081,11 @@ class StartupRecoveryViewModelTest {
                     vm.lastMutationRejection.value
                 )
                 assertEquals(postImportLogCount, db.studyLogDao().getAllLogsSync().size)
+                assertTrue("Rejected stale-generation finish must preserve active session", vm.hasActivePomodoroSession.value)
+                assertEquals(23 * 60, vm.pomodoroRemainingSeconds.value)
+                assertEquals(task.id, vm.activePomodoroTask.value?.id)
+                assertFalse(vm.isSavingPomodoro.value)
+                assertNotNull(vm.pomodoroSaveError.value)
             } finally {
                 collectJob.cancelAndJoin()
             }
@@ -1651,7 +1677,12 @@ class StartupRecoveryViewModelTest {
 
         var collectJob: Job? = null
         try {
-            val vm = createViewModel(store, repository, autoInitialize = false)
+            val vm = createViewModel(
+                store = store,
+                repository = repository,
+                autoInitialize = false,
+                pomodoroClock = PomodoroClock { mainDispatcher.scheduler.currentTime }
+            )
             collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
             pumpUntil(mainDispatcher, ioDispatcher) { vm.uiSnapshotState.value.displayedGeneration == 0L }
             val task = vm.uiSnapshotState.value.allTasks.single()
@@ -1769,7 +1800,9 @@ class StartupRecoveryViewModelTest {
 
             vm.finishPomodoroSession()
             pumpUntil(mainDispatcher, ioDispatcher) {
-                db.studyLogDao().getAllLogsSync().size == baselineLogs + 2
+                db.studyLogDao().getAllLogsSync().size == baselineLogs + 2 &&
+                    !vm.hasActivePomodoroSession.value &&
+                    !vm.isSavingPomodoro.value
             }
             assertEquals(baselineLogs + 2, db.studyLogDao().getAllLogsSync().size)
             assertFalse(vm.hasActivePomodoroSession.value)
@@ -1800,7 +1833,12 @@ class StartupRecoveryViewModelTest {
         var collectJob: Job? = null
 
         try {
-            val vm = createViewModel(store, repository, autoInitialize = false)
+            val vm = createViewModel(
+                store = store,
+                repository = repository,
+                autoInitialize = false,
+                pomodoroClock = PomodoroClock { mainDispatcher.scheduler.currentTime }
+            )
             collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
             pumpUntil(mainDispatcher, ioDispatcher) { vm.uiSnapshotState.value.displayedGeneration == 0L }
             val task = vm.uiSnapshotState.value.allTasks.single()
@@ -2147,4 +2185,443 @@ class StartupRecoveryViewModelTest {
             }
         }
     }
+
+    // ---- Phase 3A.1 Pomodoro Lifecycle Hardening Regression Tests ----
+
+    @Test
+    fun pomodoroActiveSessionRestoresAcrossProcessRecreationAndAdvancesWithClock(): Unit = runBlocking {
+        val db = createDatabase()
+        seedUnreconciledDataset(db, tag = "RestoreActive")
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val savedState = SavedStateHandle()
+        val clockTime = AtomicLongLike(10_000L)
+        val clock = PomodoroClock { clockTime.value }
+
+        val store1 = ViewModelStore()
+        val store2 = ViewModelStore()
+        var collect1: Job? = null
+        var collect2: Job? = null
+        try {
+            val vm1 = createViewModel(store1, repository, autoInitialize = false, savedStateHandle = savedState, pomodoroClock = clock)
+            collect1 = launch(start = CoroutineStart.UNDISPATCHED) { vm1.uiSnapshotState.collect {} }
+            pumpUntil(mainDispatcher, ioDispatcher) { vm1.uiSnapshotState.value.displayedGeneration == 0L }
+            val task = vm1.uiSnapshotState.value.allTasks.single()
+            val baselineIds = db.studyLogDao().getAllLogsSync().map { it.id }.toSet()
+
+            vm1.startPomodoroForTask(task, expectedGeneration = 0L, durationMinutes = 10)
+            clockTime.value += 30_000L
+            mainDispatcher.scheduler.advanceTimeBy(30_000L)
+            mainDispatcher.scheduler.runCurrent()
+            assertEquals(570, vm1.pomodoroRemainingSeconds.value)
+
+            // Simulate process death: discard old VM while keeping SavedStateHandle and advance clock 90s while dead
+            collect1.cancelAndJoin()
+            collect1 = null
+            store1.clear()
+            clockTime.value += 90_000L
+
+            val vm2 = createViewModel(store2, repository, autoInitialize = false, savedStateHandle = savedState, pomodoroClock = clock)
+            assertTrue(vm2.hasActivePomodoroSession.value)
+            assertTrue(vm2.isPomodoroRunning.value)
+            assertEquals(600, vm2.pomodoroTotalSeconds.value)
+            assertEquals(480, vm2.pomodoroRemainingSeconds.value)
+            assertEquals("physics", vm2.activePomodoroSubjectId.value)
+            // Task must remain detached until first Ready snapshot validates its fingerprint
+            assertNull(vm2.activePomodoroTask.value)
+
+            collect2 = launch(start = CoroutineStart.UNDISPATCHED) { vm2.uiSnapshotState.collect {} }
+            pumpUntil(mainDispatcher, ioDispatcher) { vm2.activePomodoroTask.value != null }
+            assertEquals(task.id, vm2.activePomodoroTask.value?.id)
+            assertTrue(vm2.isPomodoroRunning.value)
+            assertEquals(480, vm2.pomodoroRemainingSeconds.value)
+
+            // Finish saves exact elapsed minutes (2 minutes) once
+            vm2.finishPomodoroSession()
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                !vm2.hasActivePomodoroSession.value && !vm2.isSavingPomodoro.value
+            }
+            val newLogs = db.studyLogDao().getAllLogsSync().filter { it.id !in baselineIds }
+            assertEquals(1, newLogs.size)
+            assertEquals(task.id, newLogs.single().taskId)
+            assertEquals("physics", newLogs.single().subjectId)
+            assertEquals(2, newLogs.single().sessionMinutes)
+        } finally {
+            collect1?.cancelAndJoin()
+            collect2?.cancelAndJoin()
+            store1.clear()
+            store2.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun pomodoroPausedAndTasklessSessionsRestoreCleanlyWithoutDrifting(): Unit = runBlocking {
+        val db = createDatabase()
+        seedUnreconciledDataset(db, tag = "RestorePaused")
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val clockTime = AtomicLongLike(5_000L)
+        val clock = PomodoroClock { clockTime.value }
+
+        val pausedState = SavedStateHandle()
+        val tasklessState = SavedStateHandle()
+        val stores = mutableListOf<ViewModelStore>()
+        val jobs = mutableListOf<Job>()
+        try {
+            val baselineIds = db.studyLogDao().getAllLogsSync().map { it.id }.toSet()
+            // A) Paused task session stays paused with exact remaining seconds across 5-minute clock jump
+            val s1 = ViewModelStore().also(stores::add)
+            val vm1 = createViewModel(s1, repository, autoInitialize = false, savedStateHandle = pausedState, pomodoroClock = clock)
+            jobs += launch(start = CoroutineStart.UNDISPATCHED) { vm1.uiSnapshotState.collect {} }
+            pumpUntil(mainDispatcher, ioDispatcher) { vm1.uiSnapshotState.value.displayedGeneration == 0L }
+            val task = vm1.uiSnapshotState.value.allTasks.single()
+
+            vm1.startPomodoroForTask(task, expectedGeneration = 0L, durationMinutes = 25)
+            clockTime.value += 60_000L
+            mainDispatcher.scheduler.advanceTimeBy(60_000L)
+            mainDispatcher.scheduler.runCurrent()
+            vm1.togglePomodoroPause()
+            assertFalse(vm1.isPomodoroRunning.value)
+            assertEquals(24 * 60, vm1.pomodoroRemainingSeconds.value)
+
+            jobs.removeAt(0).cancelAndJoin()
+            s1.clear()
+            clockTime.value += 300_000L
+
+            val s2 = ViewModelStore().also(stores::add)
+            val vm2 = createViewModel(s2, repository, autoInitialize = false, savedStateHandle = pausedState, pomodoroClock = clock)
+            jobs += launch(start = CoroutineStart.UNDISPATCHED) { vm2.uiSnapshotState.collect {} }
+            pumpUntil(mainDispatcher, ioDispatcher) { vm2.activePomodoroTask.value != null }
+            assertFalse(vm2.isPomodoroRunning.value)
+            assertTrue(vm2.hasActivePomodoroSession.value)
+            assertEquals(24 * 60, vm2.pomodoroRemainingSeconds.value)
+            assertEquals(task.id, vm2.activePomodoroTask.value?.id)
+
+            // B) Taskless session restores with null task and general subject
+            jobs.removeAt(0).cancelAndJoin()
+            s2.clear()
+            val s3 = ViewModelStore().also(stores::add)
+            val vm3 = createViewModel(s3, repository, autoInitialize = false, savedStateHandle = tasklessState, pomodoroClock = clock)
+            jobs += launch(start = CoroutineStart.UNDISPATCHED) { vm3.uiSnapshotState.collect {} }
+            pumpUntil(mainDispatcher, ioDispatcher) { vm3.uiSnapshotState.value.displayedGeneration == 0L }
+            vm3.startPomodoroForTask(null, expectedGeneration = 0L, durationMinutes = 15)
+            clockTime.value += 60_000L
+            mainDispatcher.scheduler.advanceTimeBy(60_000L)
+            mainDispatcher.scheduler.runCurrent()
+            assertNull(vm3.activePomodoroTask.value)
+            assertEquals("general", vm3.activePomodoroSubjectId.value)
+
+            jobs.removeAt(0).cancelAndJoin()
+            s3.clear()
+            clockTime.value += 60_000L
+
+            val s4 = ViewModelStore().also(stores::add)
+            val vm4 = createViewModel(s4, repository, autoInitialize = false, savedStateHandle = tasklessState, pomodoroClock = clock)
+            jobs += launch(start = CoroutineStart.UNDISPATCHED) { vm4.uiSnapshotState.collect {} }
+            pumpUntil(mainDispatcher, ioDispatcher) { vm4.uiSnapshotState.value.displayedGeneration == 0L }
+            assertTrue(vm4.hasActivePomodoroSession.value)
+            assertTrue(vm4.isPomodoroRunning.value)
+            assertNull(vm4.activePomodoroTask.value)
+            assertEquals("general", vm4.activePomodoroSubjectId.value)
+            assertEquals(13 * 60, vm4.pomodoroRemainingSeconds.value)
+
+            vm4.finishPomodoroSession()
+            pumpUntil(mainDispatcher, ioDispatcher) { !vm4.hasActivePomodoroSession.value && !vm4.isSavingPomodoro.value }
+            val newLogs = db.studyLogDao().getAllLogsSync().filter { it.id !in baselineIds }
+            assertEquals(1, newLogs.size)
+            val saved = newLogs.single()
+            assertNull(saved.taskId)
+            assertEquals("general", saved.subjectId)
+            assertEquals(2, saved.sessionMinutes)
+        } finally {
+            jobs.forEach { it.cancelAndJoin() }
+            stores.forEach { it.clear() }
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun pomodoroTaskFingerprintMismatchDetachesAndRebindsToNewProcessGeneration(): Unit = runBlocking {
+        val db1 = createDatabase()
+        seedUnreconciledDataset(db1, tag = "FpMatch")
+        val io1 = TrackingIoDispatcher()
+        val repo1 = StudyRepository(db1, io1)
+
+        // Separate fresh DB simulating a new process whose coordinator starts at gen 0 and advances to gen 2
+        val db2 = createDatabase()
+        seedUnreconciledDataset(db2, tag = "FpReplaced")
+        val coord2 = DatabaseCoordinatorRegistry.forDatabase(db2)
+        repeat(2) { idx ->
+            val session = (coord2.beginImport() as ImportBeginResult.Acquired).session
+            coord2.activateImportAndRunTransaction(db2, session) {
+                db2.clearAllTables()
+                seedUnreconciledDataset(db2, tag = "FpGen${idx + 1}")
+            }
+        }
+        val io2 = TrackingIoDispatcher()
+        val repo2 = StudyRepository(db2, io2)
+
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val clockTime = AtomicLongLike(1_000L)
+        val clock = PomodoroClock { clockTime.value }
+        val savedState = SavedStateHandle()
+        val store1 = ViewModelStore()
+        val store2 = ViewModelStore()
+        var c1: Job? = null
+        var c2: Job? = null
+        try {
+            val vm1 = createViewModel(store1, repo1, autoInitialize = false, savedStateHandle = savedState, pomodoroClock = clock)
+            c1 = launch(start = CoroutineStart.UNDISPATCHED) { vm1.uiSnapshotState.collect {} }
+            pumpUntil(mainDispatcher, io1) { vm1.uiSnapshotState.value.displayedGeneration == 0L }
+            val originalTask = vm1.uiSnapshotState.value.allTasks.single()
+
+            vm1.startPomodoroForTask(originalTask, expectedGeneration = 0L, durationMinutes = 5)
+            clockTime.value += 120_000L
+            mainDispatcher.scheduler.advanceTimeBy(120_000L)
+            mainDispatcher.scheduler.runCurrent()
+
+            c1.cancelAndJoin()
+            c1 = null
+            store1.clear()
+
+            val db2BaselineIds = db2.studyLogDao().getAllLogsSync().map { it.id }.toSet()
+            // Restore into the new process repo (generation = 2, same task id = 1 but different title/createdAt)
+            val vm2 = createViewModel(store2, repo2, autoInitialize = false, savedStateHandle = savedState, pomodoroClock = clock)
+            c2 = launch(start = CoroutineStart.UNDISPATCHED) { vm2.uiSnapshotState.collect {} }
+            pumpUntil(mainDispatcher, io2) { vm2.uiSnapshotState.value.displayedGeneration == 2L }
+
+            assertTrue(vm2.hasActivePomodoroSession.value)
+            assertNull("Fingerprint mismatch must detach task", vm2.activePomodoroTask.value)
+            assertEquals("physics", vm2.activePomodoroSubjectId.value)
+            assertEquals(180, vm2.pomodoroRemainingSeconds.value)
+
+            // Finish must succeed against the rebound generation (2L), saving a detached log with taskId = null
+            vm2.finishPomodoroSession()
+            pumpUntil(mainDispatcher, io2) { !vm2.hasActivePomodoroSession.value && !vm2.isSavingPomodoro.value }
+            val newLogs = db2.studyLogDao().getAllLogsSync().filter { it.id !in db2BaselineIds }
+            assertEquals(1, newLogs.size)
+            assertNull(newLogs.single().taskId)
+            assertEquals("physics", newLogs.single().subjectId)
+            assertEquals(2, newLogs.single().sessionMinutes)
+            assertEquals(2L, coord2.dbGeneration.value)
+        } finally {
+            c1?.cancelAndJoin()
+            c2?.cancelAndJoin()
+            store1.clear()
+            store2.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun pomodoroClockRollBackAndBackgroundResumeRefreshBehaveSafely(): Unit = runBlocking {
+        val db = createDatabase()
+        seedUnreconciledDataset(db, tag = "ResumeRefresh")
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val clockTime = AtomicLongLike(50_000L)
+        val clock = PomodoroClock { clockTime.value }
+        val savedState = SavedStateHandle()
+        val store1 = ViewModelStore()
+        val store2 = ViewModelStore()
+        var c1: Job? = null
+        var c2: Job? = null
+        try {
+            val baselineIds = db.studyLogDao().getAllLogsSync().map { it.id }.toSet()
+            val vm1 = createViewModel(store1, repository, autoInitialize = false, savedStateHandle = savedState, pomodoroClock = clock)
+            c1 = launch(start = CoroutineStart.UNDISPATCHED) { vm1.uiSnapshotState.collect {} }
+            pumpUntil(mainDispatcher, ioDispatcher) { vm1.uiSnapshotState.value.displayedGeneration == 0L }
+            val task = vm1.uiSnapshotState.value.allTasks.single()
+
+            vm1.startPomodoroForTask(task, expectedGeneration = 0L, durationMinutes = 5)
+            // Simulate background/Doze: advance monotonic clock by 90s WITHOUT advancing coroutine scheduler
+            clockTime.value += 90_000L
+            assertEquals(300, vm1.pomodoroRemainingSeconds.value)
+            vm1.refreshPomodoroCountdown()
+            assertEquals(210, vm1.pomodoroRemainingSeconds.value)
+            assertTrue(vm1.isPomodoroRunning.value)
+
+            // Simulate reboot / clock rollback during process recreation -> safely restores as paused
+            c1.cancelAndJoin()
+            c1 = null
+            store1.clear()
+            clockTime.value = 1_000L
+
+            val vm2 = createViewModel(store2, repository, autoInitialize = false, savedStateHandle = savedState, pomodoroClock = clock)
+            c2 = launch(start = CoroutineStart.UNDISPATCHED) { vm2.uiSnapshotState.collect {} }
+            pumpUntil(mainDispatcher, ioDispatcher) { vm2.uiSnapshotState.value.displayedGeneration == 0L }
+            assertTrue(vm2.hasActivePomodoroSession.value)
+            assertFalse("Clock rollback must restore safely paused", vm2.isPomodoroRunning.value)
+            assertEquals(210, vm2.pomodoroRemainingSeconds.value)
+
+            // Jump past deadline after resuming & verify immediate refresh auto-finishes once when import is idle
+            vm2.togglePomodoroPause()
+            assertTrue(vm2.isPomodoroRunning.value)
+            clockTime.value += 220_000L
+            vm2.refreshPomodoroCountdown()
+            pumpUntil(mainDispatcher, ioDispatcher) { !vm2.hasActivePomodoroSession.value && !vm2.isSavingPomodoro.value }
+            val newLogs = db.studyLogDao().getAllLogsSync().filter { it.id !in baselineIds }
+            assertEquals(1, newLogs.size)
+            assertEquals(5, newLogs.single().sessionMinutes)
+        } finally {
+            c1?.cancelAndJoin()
+            c2?.cancelAndJoin()
+            store1.clear()
+            store2.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun pomodoroFinishDuringImportPreservesRunningTimerAndState(): Unit = runBlocking {
+        val db = createDatabase()
+        seedUnreconciledDataset(db, tag = "ImportFinishGuard")
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val clock = PomodoroClock { mainDispatcher.scheduler.currentTime }
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+        try {
+            val baselineCount = db.studyLogDao().getAllLogsSync().size
+            val vm = createViewModel(store, repository, autoInitialize = false, pomodoroClock = clock)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            pumpUntil(mainDispatcher, ioDispatcher) { vm.uiSnapshotState.value.displayedGeneration == 0L }
+            val task = vm.uiSnapshotState.value.allTasks.single()
+
+            vm.startPomodoroForTask(task, expectedGeneration = 0L, durationMinutes = 10)
+            mainDispatcher.scheduler.advanceTimeBy(60_000L)
+            mainDispatcher.scheduler.runCurrent()
+            assertTrue(vm.isPomodoroRunning.value)
+            assertTrue(vm.requestImportLaunch())
+            assertTrue(vm.importUiState.value is StudyImportUiState.SelectingFile)
+
+            val dispatchesBefore = ioDispatcher.totalDispatches
+            vm.finishPomodoroSession()
+            assertEquals(MutationResult.Rejected.ImportInProgress(ImportPhase.IDLE), vm.lastMutationRejection.value)
+            assertTrue("Running timer must NOT stop on import rejection", vm.isPomodoroRunning.value)
+            assertTrue(vm.hasActivePomodoroSession.value)
+            assertEquals(task.id, vm.activePomodoroTask.value?.id)
+            assertEquals("physics", vm.activePomodoroSubjectId.value)
+            assertEquals(540, vm.pomodoroRemainingSeconds.value)
+            assertEquals(dispatchesBefore, ioDispatcher.totalDispatches)
+            assertEquals(baselineCount, db.studyLogDao().getAllLogsSync().size)
+        } finally {
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun pomodoroRepositoryExceptionPreservesRetryableSessionAndDuplicateFinishIsSingleFlight(): Unit = runBlocking {
+        val db = createDatabase()
+        seedUnreconciledDataset(db, tag = "SingleFlight")
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val clock = PomodoroClock { mainDispatcher.scheduler.currentTime }
+        val savedState = SavedStateHandle()
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+        try {
+            val baselineIds = db.studyLogDao().getAllLogsSync().map { it.id }.toSet()
+            val vm = createViewModel(store, repository, autoInitialize = false, savedStateHandle = savedState, pomodoroClock = clock)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            pumpUntil(mainDispatcher, ioDispatcher) { vm.uiSnapshotState.value.displayedGeneration == 0L }
+            val task = vm.uiSnapshotState.value.allTasks.single()
+
+            // A) Repository SQLite exception preserves session and allows retry
+            db.openHelper.writableDatabase.execSQL(
+                "CREATE TRIGGER fail_study_log_insert BEFORE INSERT ON study_logs BEGIN SELECT RAISE(ABORT, 'forced_failure'); END"
+            )
+            vm.startPomodoroForTask(task, expectedGeneration = 0L, durationMinutes = 10)
+            mainDispatcher.scheduler.advanceTimeBy(120_000L)
+            mainDispatcher.scheduler.runCurrent()
+
+            vm.finishPomodoroSession()
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                !vm.isSavingPomodoro.value && vm.pomodoroSaveError.value != null
+            }
+            assertTrue("Session must be preserved after repository exception", vm.hasActivePomodoroSession.value)
+            assertEquals(task.id, vm.activePomodoroTask.value?.id)
+            assertEquals("physics", vm.activePomodoroSubjectId.value)
+            assertEquals(480, vm.pomodoroRemainingSeconds.value)
+            assertEquals(baselineIds.size, db.studyLogDao().getAllLogsSync().size)
+
+            // Drop trigger -> duplicate finish calls produce exactly ONE in-flight repository operation
+            db.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_study_log_insert")
+            val enteredSave = CompletableDeferred<Unit>()
+            val releaseSave = CompletableDeferred<Unit>()
+            val saveDispatches = AtomicInteger(0)
+            val dispatchStartCount = ioDispatcher.totalDispatches
+            ioDispatcher.onBeforeDispatch = { dispatchNum ->
+                if (dispatchNum == dispatchStartCount + 1) {
+                    saveDispatches.incrementAndGet()
+                    enteredSave.complete(Unit)
+                    releaseSave.await()
+                }
+            }
+
+            vm.finishPomodoroSession()
+            mainDispatcher.scheduler.runCurrent()
+            assertTrue(vm.isSavingPomodoro.value)
+            assertTrue(vm.hasActivePomodoroSession.value)
+            withTimeout(5_000L) { enteredSave.await() }
+
+            // Duplicate finish, pause, reset, and dismiss while in-flight must be ignored
+            vm.finishPomodoroSession()
+            vm.finishPomodoroSession()
+            vm.togglePomodoroPause()
+            vm.resetPomodoro()
+            vm.dismissPomodoro()
+            mainDispatcher.scheduler.runCurrent()
+            assertEquals(1, saveDispatches.get())
+            assertTrue(vm.hasActivePomodoroSession.value)
+            assertTrue(vm.isSavingPomodoro.value)
+
+            releaseSave.complete(Unit)
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                !vm.isSavingPomodoro.value && !vm.hasActivePomodoroSession.value
+            }
+            ioDispatcher.onBeforeDispatch = null
+            val newLogs = db.studyLogDao().getAllLogsSync().filter { it.id !in baselineIds }
+            assertEquals(1, newLogs.size)
+            assertEquals(task.id, newLogs.single().taskId)
+            assertEquals(2, newLogs.single().sessionMinutes)
+            val committedId = savedState.get<String>("pomodoro_last_committed_session_id")
+            assertNotNull(committedId)
+
+            // Re-restoring the already-committed session ID clears instead of double-committing
+            savedState["pomodoro_has_active_session"] = true
+            savedState["pomodoro_session_id"] = committedId
+            savedState["pomodoro_total_seconds"] = 600
+            savedState["pomodoro_remaining_seconds"] = 480
+            val s2 = ViewModelStore()
+            try {
+                val vmAfterCommit = createViewModel(s2, repository, autoInitialize = false, savedStateHandle = savedState, pomodoroClock = clock)
+                assertFalse(vmAfterCommit.hasActivePomodoroSession.value)
+                assertEquals(baselineIds.size + 1, db.studyLogDao().getAllLogsSync().size)
+            } finally {
+                s2.clear()
+            }
+        } finally {
+            ioDispatcher.onBeforeDispatch = null
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    private class AtomicLongLike(@Volatile var value: Long)
 }

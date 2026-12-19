@@ -32,6 +32,7 @@ import com.example.data.repository.BacklogPlanItem
 import com.example.data.repository.BacklogRecoveryPlanResult
 import com.example.data.repository.StudyRepository
 import com.example.data.repository.TaskValidationResult
+import com.example.viewmodel.PomodoroClock
 import com.example.viewmodel.StudyViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -995,7 +996,12 @@ class RepositoryMutationGenerationTest {
                 object : ViewModelProvider.Factory {
                     @Suppress("UNCHECKED_CAST")
                     override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                        return StudyViewModel(app, pomRepo, autoInitialize = false) as T
+                        return StudyViewModel(
+                            application = app,
+                            repository = pomRepo,
+                            autoInitialize = false,
+                            pomodoroClock = PomodoroClock { standardDispatcher.scheduler.currentTime }
+                        ) as T
                     }
                 }
             )[StudyViewModel::class.java]

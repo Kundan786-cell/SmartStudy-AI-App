@@ -50,6 +50,7 @@ import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.PlannerScreen
 import com.example.ui.screens.TasksScreen
 import com.example.ui.theme.MyApplicationTheme
+import com.example.viewmodel.PomodoroClock
 import com.example.viewmodel.StudyViewModel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -791,7 +792,13 @@ class RoomDataIntegrityTest {
             val otherTask = database.taskDao().getTaskById(otherTaskId)!!
 
             val app = ApplicationProvider.getApplicationContext<Application>()
-            val viewModel = StudyViewModel(app, repository, autoInitialize = false)
+            val fakeClock = PomodoroClock { mainDispatcher.scheduler.currentTime }
+            val viewModel = StudyViewModel(
+                application = app,
+                repository = repository,
+                autoInitialize = false,
+                pomodoroClock = fakeClock
+            )
             snapshotCollectorJob = awaitViewModelReady(viewModel, mainDispatcher)
             val displayedGeneration = (viewModel.versionedSnapshotState.value as VersionedSnapshotState.Ready)
                 .snapshot.generation
@@ -829,26 +836,26 @@ class RoomDataIntegrityTest {
             assertEquals(23 * 60, viewModel.pomodoroRemainingSeconds.value)
 
             // Wait for Room deletion coroutine on IO before finishing session
-            var deleted = false
-            repeat(50) {
-                if (database.taskDao().getTaskById(activeTaskId) == null) {
-                    deleted = true
-                    return@repeat
+            withTimeout(5_000L) {
+                while (database.taskDao().getTaskById(activeTaskId) != null) {
+                    mainDispatcher.scheduler.runCurrent()
+                    kotlinx.coroutines.yield()
                 }
-                Thread.sleep(20)
             }
-            assertTrue("Deleted task should be removed from Room", deleted)
+            assertNull("Deleted task should be removed from Room", database.taskDao().getTaskById(activeTaskId))
 
-            // Finish the Pomodoro session after deletion
+            // Finish the Pomodoro session after deletion and await confirmed persistence
             viewModel.finishPomodoroSession()
-            mainDispatcher.scheduler.runCurrent()
-
-            var savedLogs: List<StudyLogEntity> = emptyList()
-            repeat(50) {
-                savedLogs = database.studyLogDao().getAllLogsSync()
-                if (savedLogs.isNotEmpty()) return@repeat
-                Thread.sleep(20)
+            withTimeout(5_000L) {
+                while (database.studyLogDao().getAllLogsSync().isEmpty() ||
+                    viewModel.hasActivePomodoroSession.value ||
+                    viewModel.isSavingPomodoro.value
+                ) {
+                    mainDispatcher.scheduler.runCurrent()
+                    kotlinx.coroutines.yield()
+                }
             }
+            val savedLogs: List<StudyLogEntity> = database.studyLogDao().getAllLogsSync()
             assertEquals(1, savedLogs.size)
             assertNull("Detached Pomodoro log must have taskId = null", savedLogs[0].taskId)
             assertEquals("chemistry", savedLogs[0].subjectId)
@@ -1253,7 +1260,13 @@ class RoomDataIntegrityTest {
             ).requireSuccess()
             val task = database.taskDao().getTaskById(taskId)!!
             val app = ApplicationProvider.getApplicationContext<Application>()
-            val viewModel = StudyViewModel(app, repository, autoInitialize = false)
+            val fakeClock = PomodoroClock { mainDispatcher.scheduler.currentTime }
+            val viewModel = StudyViewModel(
+                application = app,
+                repository = repository,
+                autoInitialize = false,
+                pomodoroClock = fakeClock
+            )
             snapshotCollectorJob = awaitViewModelReady(viewModel, mainDispatcher)
             val displayedGeneration = (viewModel.versionedSnapshotState.value as VersionedSnapshotState.Ready)
                 .snapshot.generation
@@ -1285,12 +1298,20 @@ class RoomDataIntegrityTest {
                 )
             )
 
-            // Resume & record 1 minute -> finish clears session visibility and saves detached log
+            // Resume & record 1 minute -> finish clears session visibility after Room persistence completes
             viewModel.togglePomodoroPause()
             mainDispatcher.scheduler.advanceTimeBy(60_000L)
             mainDispatcher.scheduler.runCurrent()
             viewModel.finishPomodoroSession()
-            mainDispatcher.scheduler.runCurrent()
+            withTimeout(5_000L) {
+                while (database.studyLogDao().getAllLogsSync().isEmpty() ||
+                    viewModel.hasActivePomodoroSession.value ||
+                    viewModel.isSavingPomodoro.value
+                ) {
+                    mainDispatcher.scheduler.runCurrent()
+                    kotlinx.coroutines.yield()
+                }
+            }
 
             assertFalse(viewModel.hasActivePomodoroSession.value)
             assertFalse(
@@ -1303,12 +1324,7 @@ class RoomDataIntegrityTest {
                 )
             )
 
-            var logs: List<StudyLogEntity> = emptyList()
-            repeat(50) {
-                logs = database.studyLogDao().getAllLogsSync()
-                if (logs.isNotEmpty()) return@repeat
-                Thread.sleep(20)
-            }
+            val logs: List<StudyLogEntity> = database.studyLogDao().getAllLogsSync()
             assertEquals(1, logs.size)
             assertNull(logs[0].taskId)
             assertEquals("physics", logs[0].subjectId)

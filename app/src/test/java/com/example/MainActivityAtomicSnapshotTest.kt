@@ -6,8 +6,11 @@ import android.os.Looper
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
+import androidx.compose.runtime.saveable.SaveableStateRegistry
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsActions
@@ -36,6 +39,7 @@ import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
@@ -66,8 +70,10 @@ import com.example.data.repository.StudyRepository
 import com.example.data.repository.TaskValidationResult
 import com.example.ui.screens.AiMentorScreen
 import com.example.ui.theme.MyApplicationTheme
+import com.example.viewmodel.PomodoroClock
 import com.example.viewmodel.StudyUiSnapshotState
 import com.example.viewmodel.StudyViewModel
+import com.example.viewmodel.SystemPomodoroClock
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -171,7 +177,9 @@ class MainActivityAtomicSnapshotTest {
 
     private fun createViewModel(
         repository: StudyRepository,
-        store: ViewModelStore = ViewModelStore()
+        store: ViewModelStore = ViewModelStore(),
+        savedStateHandle: SavedStateHandle = SavedStateHandle(),
+        pomodoroClock: PomodoroClock = SystemPomodoroClock
     ): Pair<StudyViewModel, ViewModelStore> {
         val app = context as Application
         val owner = object : ViewModelStoreOwner {
@@ -182,7 +190,13 @@ class MainActivityAtomicSnapshotTest {
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
                 override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                    return StudyViewModel(app, repository, autoInitialize = false) as T
+                    return StudyViewModel(
+                        application = app,
+                        repository = repository,
+                        autoInitialize = false,
+                        savedStateHandle = savedStateHandle,
+                        pomodoroClock = pomodoroClock
+                    ) as T
                 }
             }
         )[StudyViewModel::class.java]
@@ -730,7 +744,10 @@ class MainActivityAtomicSnapshotTest {
 
         val mainDispatcher = StandardTestDispatcher()
         Dispatchers.setMain(mainDispatcher)
-        val (vm, store) = createViewModel(repository)
+        val (vm, store) = createViewModel(
+            repository = repository,
+            pomodoroClock = PomodoroClock { mainDispatcher.scheduler.currentTime }
+        )
         val collectJob = launch { vm.uiSnapshotState.collect {} }
 
         try {
@@ -3049,6 +3066,260 @@ class MainActivityAtomicSnapshotTest {
                 )
                 return DocumentsContract.buildDocumentUri(SNAPSHOT_TEST_SAF_AUTHORITY, docId)
             }
+        }
+    }
+
+    @Test
+    fun mainActivity_noActiveSessionPreventsOrphanPomodoroDialogAfterRecreation(): Unit = runBlocking {
+        val db = createDatabase()
+        val today = LocalDate.now().toString()
+        seedDataset(db, tag = "NoOrphan", today = today, loggedMinutes = 0)
+        val repository = StudyRepository(db)
+        val savedState = SavedStateHandle()
+        val (vm, store) = createViewModel(repository = repository, savedStateHandle = savedState)
+        val restorationTester = StateRestorationTester(composeTestRule)
+        try {
+            restorationTester.setContent {
+                MyApplicationTheme {
+                    SmartStudyApp(viewModel = vm)
+                }
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("dashboard_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+            assertFalse(vm.hasActivePomodoroSession.value)
+            composeTestRule.onAllNodesWithTag("pomodoro_dialog").assertCountEquals(0)
+            composeTestRule.onAllNodesWithTag("pomodoro_active_pill").assertCountEquals(0)
+
+            // Even after saved-instance-state recreation with no active session, no orphan dialog renders
+            restorationTester.emulateSavedInstanceStateRestore()
+            composeTestRule.waitForIdle()
+            assertFalse(vm.hasActivePomodoroSession.value)
+            composeTestRule.onAllNodesWithTag("pomodoro_dialog").assertCountEquals(0)
+            composeTestRule.onAllNodesWithTag("pomodoro_active_pill").assertCountEquals(0)
+        } finally {
+            store.clear()
+        }
+    }
+
+    @Test
+    fun mainActivity_pomodoroDialogStaysOpenAfterRejectedFinishAndClosesAfterSuccess(): Unit = runBlocking {
+        val db = createDatabase()
+        val today = LocalDate.now().toString()
+        val taskId = seedDataset(db, tag = "DialogFinish", today = today, loggedMinutes = 0)
+        val task = db.taskDao().getTaskById(taskId)!!
+        val repository = StudyRepository(db)
+        val fakeClockMs = java.util.concurrent.atomic.AtomicLong(1_000L)
+        val fakeClock = PomodoroClock { fakeClockMs.get() }
+        val (vm, store) = createViewModel(repository = repository, pomodoroClock = fakeClock)
+        try {
+            composeTestRule.setContent {
+                MyApplicationTheme {
+                    SmartStudyApp(viewModel = vm)
+                }
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("dashboard_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            // Start 5m Pomodoro and jump clock forward 2 minutes via ON_RESUME refresh
+            composeTestRule.runOnUiThread {
+                vm.startPomodoroForTask(task, expectedGeneration = 0L, durationMinutes = 5)
+                fakeClockMs.addAndGet(120_000L)
+                vm.refreshPomodoroCountdown()
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("pomodoro_dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+            assertEquals(180, vm.pomodoroRemainingSeconds.value)
+
+            // Force DB insert failure -> Finish keeps dialog OPEN and surfaces inline error
+            db.openHelper.writableDatabase.execSQL(
+                "CREATE TRIGGER fail_dialog_finish BEFORE INSERT ON study_logs BEGIN SELECT RAISE(ABORT, 'forced_ui_failure'); END"
+            )
+            composeTestRule.onNodeWithTag("pomodoro_finish_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                !vm.isSavingPomodoro.value && vm.pomodoroSaveError.value != null
+            }
+            composeTestRule.onNodeWithTag("pomodoro_dialog").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("pomodoro_error_message").assertIsDisplayed()
+            assertTrue(vm.hasActivePomodoroSession.value)
+            assertEquals(0, db.studyLogDao().getAllLogsSync().size)
+
+            // Drop trigger -> retry Finish closes dialog ONLY after confirmed Room persistence
+            db.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_dialog_finish")
+            composeTestRule.onNodeWithTag("pomodoro_finish_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                !vm.hasActivePomodoroSession.value &&
+                    composeTestRule.onAllNodesWithTag("pomodoro_dialog").fetchSemanticsNodes().isEmpty()
+            }
+            composeTestRule.onAllNodesWithTag("pomodoro_dialog").assertCountEquals(0)
+            val savedLogs = db.studyLogDao().getAllLogsSync()
+            assertEquals(1, savedLogs.size)
+            assertEquals(taskId, savedLogs.single().taskId)
+            assertEquals(2, savedLogs.single().sessionMinutes)
+        } finally {
+            store.clear()
+        }
+    }
+
+    @Test
+    fun mainActivity_minimizedTaskBoundPomodoroStaysMinimizedAcrossProcessRecreation(): Unit = runBlocking {
+        val db = createDatabase()
+        val today = LocalDate.now().toString()
+        val taskId = seedDataset(db, tag = "MinimizedRestore", today = today, loggedMinutes = 0)
+        val task = db.taskDao().getTaskById(taskId)!!
+        val repository1 = StudyRepository(db)
+        val fakeClockMs = java.util.concurrent.atomic.AtomicLong(10_000L)
+        val fakeClock = PomodoroClock { fakeClockMs.get() }
+        val savedState1 = SavedStateHandle()
+        val (vm1, store1) = createViewModel(
+            repository = repository1,
+            savedStateHandle = savedState1,
+            pomodoroClock = fakeClock
+        )
+
+        val gatedDispatcher = object : CoroutineDispatcher() {
+            private val released = java.util.concurrent.atomic.AtomicBoolean(false)
+            private val pending = java.util.concurrent.ConcurrentLinkedQueue<Pair<CoroutineContext, Runnable>>()
+
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                if (released.get()) {
+                    Dispatchers.IO.dispatch(context, block)
+                    return
+                }
+                pending.add(context to block)
+                if (released.get()) {
+                    drain()
+                }
+            }
+
+            fun release() {
+                released.set(true)
+                drain()
+            }
+
+            private fun drain() {
+                while (true) {
+                    val next = pending.poll() ?: break
+                    Dispatchers.IO.dispatch(next.first, next.second)
+                }
+            }
+        }
+
+        val registry1 = SaveableStateRegistry(restoredValues = null) { true }
+        var showApp by mutableStateOf(true)
+        var currentVm by mutableStateOf(vm1)
+        var currentRegistry by mutableStateOf(registry1)
+        var store2: ViewModelStore? = null
+
+        try {
+            composeTestRule.setContent {
+                if (showApp) {
+                    CompositionLocalProvider(LocalSaveableStateRegistry provides currentRegistry) {
+                        MyApplicationTheme {
+                            SmartStudyApp(viewModel = currentVm)
+                        }
+                    }
+                }
+            }
+
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("dashboard_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            // 1. Start a task-bound active Pomodoro session and verify auto-open.
+            composeTestRule.runOnUiThread {
+                vm1.startPomodoroForTask(task, expectedGeneration = 0L, durationMinutes = 10)
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("pomodoro_dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+            assertEquals(taskId, vm1.activePomodoroTask.value?.id)
+
+            // 2. Minimize/dismiss the dialog via the close button.
+            composeTestRule.onNodeWithTag("close_pomodoro_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("pomodoro_dialog").fetchSemanticsNodes().isEmpty() &&
+                    composeTestRule.onAllNodesWithTag("pomodoro_active_pill").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            // 3. Save both Compose rememberSaveable state and ViewModel SavedStateHandle bundle.
+            val savedUiState = composeTestRule.runOnUiThread {
+                registry1.performSave()
+            }
+            val savedVmBundle = savedState1.savedStateProvider().saveState()
+            composeTestRule.runOnUiThread {
+                showApp = false
+            }
+            composeTestRule.waitForIdle()
+            store1.clear()
+
+            // Advance monotonic clock while process is dead.
+            fakeClockMs.addAndGet(30_000L)
+
+            // 4. Create a genuinely fresh StudyViewModel with the saved bundle and a gated snapshot dispatcher.
+            val savedState2 = SavedStateHandle.createHandle(savedVmBundle, null)
+            assertTrue(savedState2.get<Boolean>("pomodoro_has_active_session") == true)
+            val repository2 = StudyRepository(db, gatedDispatcher)
+            val (vm2, createdStore2) = createViewModel(
+                repository = repository2,
+                savedStateHandle = savedState2,
+                pomodoroClock = fakeClock
+            )
+            store2 = createdStore2
+
+            // 5. Verify restored session initially has no rebound task.
+            assertTrue(vm2.hasActivePomodoroSession.value)
+            assertTrue(vm2.isPomodoroRunning.value)
+            assertNull(vm2.activePomodoroTask.value)
+
+            val registry2 = SaveableStateRegistry(restoredValues = savedUiState) { true }
+            composeTestRule.runOnUiThread {
+                currentVm = vm2
+                currentRegistry = registry2
+                showApp = true
+            }
+            composeTestRule.waitForIdle()
+
+            // While snapshot is still loading (activePomodoroTask == null), dialog must stay closed.
+            assertNull(vm2.activePomodoroTask.value)
+            composeTestRule.onAllNodesWithTag("pomodoro_dialog").assertCountEquals(0)
+
+            // 6. Release gated dispatcher to deliver Ready snapshot containing the matching task.
+            gatedDispatcher.release()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm2.activePomodoroTask.value?.id == taskId &&
+                    composeTestRule.onAllNodesWithTag("dashboard_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.waitForIdle()
+
+            // 7 & 8. Verify the task is rebound AND the dialog remains minimized.
+            assertEquals(taskId, vm2.activePomodoroTask.value?.id)
+            assertEquals(570, vm2.pomodoroRemainingSeconds.value)
+            composeTestRule.onAllNodesWithTag("pomodoro_dialog").assertCountEquals(0)
+            composeTestRule.onNodeWithTag("pomodoro_active_pill").assertIsDisplayed()
+
+            // 9. Explicit user interaction with the Pomodoro pill still reopens the dialog.
+            composeTestRule.onNodeWithTag("pomodoro_active_pill").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("pomodoro_dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("pomodoro_dialog").assertIsDisplayed()
+        } finally {
+            gatedDispatcher.release()
+            store1.clear()
+            store2?.clear()
         }
     }
 }

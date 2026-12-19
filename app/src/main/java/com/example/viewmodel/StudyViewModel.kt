@@ -2,8 +2,10 @@ package com.example.viewmodel
 
 import android.app.Application
 import android.net.Uri
+import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import com.example.data.ai.AiMentorUnavailableException
 import com.example.data.ai.GeminiClient
@@ -59,9 +61,45 @@ import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.temporal.ChronoUnit
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Monotonic elapsed-realtime clock abstraction for deadline-based Pomodoro timing.
+ * Production uses [SystemPomodoroClock] backed by [SystemClock.elapsedRealtime].
+ */
+fun interface PomodoroClock {
+    fun elapsedRealtimeMs(): Long
+}
+
+internal object SystemPomodoroClock : PomodoroClock {
+    override fun elapsedRealtimeMs(): Long = SystemClock.elapsedRealtime()
+}
+
+internal data class PomodoroTaskFingerprint(
+    val id: Long,
+    val title: String,
+    val subjectId: String,
+    val createdAt: Long
+) {
+    fun matches(task: TaskEntity): Boolean =
+        task.id == id &&
+            task.title == title &&
+            task.subjectId == subjectId &&
+            task.createdAt == createdAt
+
+    companion object {
+        fun from(task: TaskEntity): PomodoroTaskFingerprint =
+            PomodoroTaskFingerprint(
+                id = task.id,
+                title = task.title,
+                subjectId = task.subjectId,
+                createdAt = task.createdAt
+            )
+    }
+}
 
 data class TaskDialogState(
     val initialDate: String,
@@ -130,16 +168,28 @@ class StudyViewModel internal constructor(
     autoInitialize: Boolean = true,
     private val dataExporter: StudyDataExporter? = null,
     private val themePreferencesRepository: ThemePreferencesRepository = ThemePreferencesRepository(application),
-    private val cleanupDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val cleanupDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val savedStateHandle: SavedStateHandle = SavedStateHandle(),
+    private val pomodoroClock: PomodoroClock = SystemPomodoroClock
 ) : AndroidViewModel(application) {
 
-    constructor(application: Application) : this(
+    constructor(
+        application: Application,
+        savedStateHandle: SavedStateHandle
+    ) : this(
         application = application,
         repository = StudyRepository(AppDatabase.getDatabase(application)),
         autoInitialize = true,
         dataExporter = null,
         themePreferencesRepository = ThemePreferencesRepository(application),
-        cleanupDispatcher = Dispatchers.IO
+        cleanupDispatcher = Dispatchers.IO,
+        savedStateHandle = savedStateHandle,
+        pomodoroClock = SystemPomodoroClock
+    )
+
+    constructor(application: Application) : this(
+        application = application,
+        savedStateHandle = SavedStateHandle()
     )
 
     val themeMode: StateFlow<ThemeMode> = themePreferencesRepository.themeModeFlow
@@ -154,6 +204,7 @@ class StudyViewModel internal constructor(
                     val previous = _lastValidSnapshot.value
                     if (previous == null || state.snapshot.generation >= previous.generation) {
                         _lastValidSnapshot.value = state.snapshot
+                        rebindRestoredPomodoroIfNeeded(state.snapshot)
                         if (previous != null && state.snapshot.generation > previous.generation) {
                             clearObsoletePreImportFailedChatState(state.snapshot.generation)
                         }
@@ -321,6 +372,15 @@ class StudyViewModel internal constructor(
     private val _hasActivePomodoroSession = MutableStateFlow(false)
     val hasActivePomodoroSession: StateFlow<Boolean> = _hasActivePomodoroSession.asStateFlow()
 
+    private val _isSavingPomodoro = MutableStateFlow(false)
+    val isSavingPomodoro: StateFlow<Boolean> = _isSavingPomodoro.asStateFlow()
+
+    private val _pomodoroSaveError = MutableStateFlow<String?>(null)
+    val pomodoroSaveError: StateFlow<String?> = _pomodoroSaveError.asStateFlow()
+
+    private val _pomodoroCloseDialogEvent = MutableStateFlow(0L)
+    val pomodoroCloseDialogEvent: StateFlow<Long> = _pomodoroCloseDialogEvent.asStateFlow()
+
     private val _isExportingData = MutableStateFlow(false)
     val isExportingData: StateFlow<Boolean> = _isExportingData.asStateFlow()
 
@@ -352,6 +412,12 @@ class StudyViewModel internal constructor(
     private val cleanupScope = CoroutineScope(SupervisorJob() + cleanupExceptionHandler)
     private var _generatedRecoveryPlanGeneration: Long? = null
     private var activePomodoroGeneration: Long? = null
+    private var currentPomodoroSessionId: String? = null
+    private var lastCommittedPomodoroSessionId: String? = null
+    private var savedPomodoroTaskFingerprint: PomodoroTaskFingerprint? = null
+    private var awaitingPomodoroGenerationRebind: Boolean = false
+    private var pomodoroTargetElapsedRealtimeMs: Long? = null
+    private var finishPomodoroJob: Job? = null
     private var failedChatPromptGeneration: Long? = null
     private var activeChatJob: Job? = null
     private var activeChatRequestId: Long = 0L
@@ -381,6 +447,7 @@ class StudyViewModel internal constructor(
     internal var cleanupFailureListener: ((Throwable) -> Unit)? = null
 
     init {
+        restorePomodoroFromSavedState()
         if (autoInitialize) {
             ensureStartupInitialized()
         }
@@ -752,10 +819,20 @@ class StudyViewModel internal constructor(
         readySnapshot: VersionedStudySnapshot
     ) {
         val capturedGeneration = readySnapshot.generation
-        val activeTask = _activePomodoroTask.value
-        if (activeTask != null && activeTask.id == task.id) {
-            _activePomodoroSubjectId.value = activeTask.subjectId.ifBlank { "general" }
-            _activePomodoroTask.value = null
+        synchronized(pomodoroImportLock) {
+            val activeTask = _activePomodoroTask.value
+            val fingerprint = savedPomodoroTaskFingerprint
+            if ((activeTask != null && activeTask.id == task.id) ||
+                (fingerprint != null && fingerprint.id == task.id)
+            ) {
+                val preservedSubject = activeTask?.subjectId?.takeIf { it.isNotBlank() }
+                    ?: fingerprint?.subjectId?.takeIf { it.isNotBlank() }
+                    ?: _activePomodoroSubjectId.value.ifBlank { "general" }
+                _activePomodoroSubjectId.value = preservedSubject
+                _activePomodoroTask.value = null
+                savedPomodoroTaskFingerprint = null
+                persistPomodoroStateLocked()
+            }
         }
         viewModelScope.launch {
             recordMutationOutcome(
@@ -1179,6 +1256,222 @@ class StudyViewModel internal constructor(
     }
 
     // Pomodoro Timer Controls
+    //
+    // Persistence limitation: SavedStateHandle + Room recordStudySession() without a durable
+    // database idempotency key cannot guarantee crash-proof exactly-once persistence if the OS
+    // kills the process after Room commits the StudyLogEntity transaction and before
+    // SavedStateHandle records lastCommittedPomodoroSessionId. SavedStateHandle also does not
+    // survive user force-stop or device reboot (where clock rollback falls back to paused state).
+    private fun persistPomodoroStateLocked() {
+        savedStateHandle[KEY_POMO_LAST_COMMITTED_SESSION_ID] = lastCommittedPomodoroSessionId
+        val hasSession = _hasActivePomodoroSession.value && !currentPomodoroSessionId.isNullOrBlank()
+        savedStateHandle[KEY_POMO_HAS_ACTIVE] = hasSession
+        if (!hasSession) {
+            savedStateHandle.remove<String>(KEY_POMO_SESSION_ID)
+            savedStateHandle.remove<Boolean>(KEY_POMO_IS_RUNNING)
+            savedStateHandle.remove<Int>(KEY_POMO_TOTAL_SECONDS)
+            savedStateHandle.remove<Int>(KEY_POMO_REMAINING_SECONDS)
+            savedStateHandle.remove<Long>(KEY_POMO_TARGET_ELAPSED_MS)
+            savedStateHandle.remove<Long>(KEY_POMO_SAVED_ELAPSED_MS)
+            savedStateHandle.remove<String>(KEY_POMO_SUBJECT_ID)
+            savedStateHandle.remove<Boolean>(KEY_POMO_HAS_TASK)
+            savedStateHandle.remove<Long>(KEY_POMO_TASK_ID)
+            savedStateHandle.remove<String>(KEY_POMO_TASK_TITLE)
+            savedStateHandle.remove<String>(KEY_POMO_TASK_SUBJECT_ID)
+            savedStateHandle.remove<Long>(KEY_POMO_TASK_CREATED_AT)
+            return
+        }
+
+        val nowMs = pomodoroClock.elapsedRealtimeMs()
+        val isRunning = _isPomodoroRunning.value && pomodoroTargetElapsedRealtimeMs != null
+        savedStateHandle[KEY_POMO_SESSION_ID] = currentPomodoroSessionId
+        savedStateHandle[KEY_POMO_IS_RUNNING] = isRunning
+        savedStateHandle[KEY_POMO_TOTAL_SECONDS] = _pomodoroTotalSeconds.value
+        savedStateHandle[KEY_POMO_REMAINING_SECONDS] = _pomodoroRemainingSeconds.value
+        savedStateHandle[KEY_POMO_TARGET_ELAPSED_MS] = if (isRunning) pomodoroTargetElapsedRealtimeMs else null
+        savedStateHandle[KEY_POMO_SAVED_ELAPSED_MS] = nowMs
+        savedStateHandle[KEY_POMO_SUBJECT_ID] = _activePomodoroSubjectId.value.ifBlank { "general" }
+
+        val fingerprint = _activePomodoroTask.value?.let(PomodoroTaskFingerprint::from)
+            ?: savedPomodoroTaskFingerprint
+        savedStateHandle[KEY_POMO_HAS_TASK] = fingerprint != null
+        if (fingerprint != null) {
+            savedStateHandle[KEY_POMO_TASK_ID] = fingerprint.id
+            savedStateHandle[KEY_POMO_TASK_TITLE] = fingerprint.title
+            savedStateHandle[KEY_POMO_TASK_SUBJECT_ID] = fingerprint.subjectId
+            savedStateHandle[KEY_POMO_TASK_CREATED_AT] = fingerprint.createdAt
+        } else {
+            savedStateHandle.remove<Long>(KEY_POMO_TASK_ID)
+            savedStateHandle.remove<String>(KEY_POMO_TASK_TITLE)
+            savedStateHandle.remove<String>(KEY_POMO_TASK_SUBJECT_ID)
+            savedStateHandle.remove<Long>(KEY_POMO_TASK_CREATED_AT)
+        }
+    }
+
+    private fun restorePomodoroFromSavedState() {
+        var shouldStartCountdown = false
+        synchronized(pomodoroImportLock) {
+            lastCommittedPomodoroSessionId = savedStateHandle.get<String>(KEY_POMO_LAST_COMMITTED_SESSION_ID)
+                ?.takeIf { it.isNotBlank() }
+            val hasActive = savedStateHandle.get<Boolean>(KEY_POMO_HAS_ACTIVE) == true
+            val sessionId = savedStateHandle.get<String>(KEY_POMO_SESSION_ID)
+                ?.takeIf { it.isNotBlank() }
+
+            if (!hasActive || sessionId == null || sessionId == lastCommittedPomodoroSessionId) {
+                if (hasActive || sessionId != null) {
+                    clearPomodoroStateLocked(clearLastCommitted = false)
+                }
+                return
+            }
+
+            val totalSeconds = savedStateHandle.get<Int>(KEY_POMO_TOTAL_SECONDS)
+            val savedRemainingSeconds = savedStateHandle.get<Int>(KEY_POMO_REMAINING_SECONDS)
+            if (totalSeconds == null || totalSeconds <= 0 || savedRemainingSeconds == null) {
+                clearPomodoroStateLocked(clearLastCommitted = false)
+                return
+            }
+
+            val clampedSavedRemaining = savedRemainingSeconds.coerceIn(0, totalSeconds)
+            val savedSubjectId = savedStateHandle.get<String>(KEY_POMO_SUBJECT_ID)
+                ?.takeIf { it.isNotBlank() } ?: "general"
+
+            val hasTask = savedStateHandle.get<Boolean>(KEY_POMO_HAS_TASK) == true
+            val restoredFingerprint = if (hasTask) {
+                val taskId = savedStateHandle.get<Long>(KEY_POMO_TASK_ID)
+                val taskTitle = savedStateHandle.get<String>(KEY_POMO_TASK_TITLE)
+                val taskSubjectId = savedStateHandle.get<String>(KEY_POMO_TASK_SUBJECT_ID)
+                val taskCreatedAt = savedStateHandle.get<Long>(KEY_POMO_TASK_CREATED_AT)
+                if (taskId != null && taskTitle != null && taskSubjectId != null && taskCreatedAt != null) {
+                    PomodoroTaskFingerprint(
+                        id = taskId,
+                        title = taskTitle,
+                        subjectId = taskSubjectId,
+                        createdAt = taskCreatedAt
+                    )
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+
+            val savedIsRunning = savedStateHandle.get<Boolean>(KEY_POMO_IS_RUNNING) == true
+            val savedTargetMs = savedStateHandle.get<Long>(KEY_POMO_TARGET_ELAPSED_MS)
+            val savedAtMs = savedStateHandle.get<Long>(KEY_POMO_SAVED_ELAPSED_MS)
+            val nowMs = pomodoroClock.elapsedRealtimeMs()
+
+            val restoredRunning: Boolean
+            val restoredRemaining: Int
+            val restoredTargetMs: Long?
+            if (savedIsRunning && savedTargetMs != null && savedAtMs != null && nowMs >= savedAtMs) {
+                val maxDurationMs = totalSeconds.toLong() * 1000L
+                val remainingMs = (savedTargetMs - nowMs).coerceIn(0L, maxDurationMs)
+                restoredRemaining = ceilMillisToSeconds(remainingMs).coerceIn(0, totalSeconds)
+                if (restoredRemaining <= 0) {
+                    restoredRunning = false
+                    restoredTargetMs = null
+                } else {
+                    restoredRunning = true
+                    restoredTargetMs = nowMs + remainingMs
+                }
+            } else {
+                // Paused session or monotonic clock rolled back (e.g., reboot): restore safely as paused.
+                restoredRunning = false
+                restoredRemaining = clampedSavedRemaining
+                restoredTargetMs = null
+            }
+
+            currentPomodoroSessionId = sessionId
+            // Never trust a previous process's dbGeneration; wait for the new process's first Ready snapshot.
+            activePomodoroGeneration = null
+            awaitingPomodoroGenerationRebind = true
+            savedPomodoroTaskFingerprint = restoredFingerprint
+            _activePomodoroTask.value = null
+            _activePomodoroSubjectId.value = savedSubjectId.ifBlank {
+                restoredFingerprint?.subjectId?.takeIf { it.isNotBlank() } ?: "general"
+            }
+            _pomodoroTotalSeconds.value = totalSeconds
+            _pomodoroRemainingSeconds.value = restoredRemaining
+            _isPomodoroRunning.value = restoredRunning
+            pomodoroTargetElapsedRealtimeMs = restoredTargetMs
+            _hasActivePomodoroSession.value = true
+            _isSavingPomodoro.value = false
+            _pomodoroSaveError.value = null
+            persistPomodoroStateLocked()
+            shouldStartCountdown = restoredRunning
+        }
+        if (shouldStartCountdown) {
+            synchronized(pomodoroImportLock) {
+                if (_isPomodoroRunning.value && !isCleared.get()) {
+                    launchPomodoroCountdownLocked()
+                }
+            }
+        }
+    }
+
+    private fun rebindRestoredPomodoroIfNeeded(snapshot: VersionedStudySnapshot) {
+        synchronized(pomodoroImportLock) {
+            if (!awaitingPomodoroGenerationRebind || !_hasActivePomodoroSession.value) return
+            val fingerprint = savedPomodoroTaskFingerprint
+            if (fingerprint != null) {
+                val matchedTask = snapshot.tasks.firstOrNull { it.id == fingerprint.id }
+                if (matchedTask != null && fingerprint.matches(matchedTask)) {
+                    _activePomodoroTask.value = matchedTask
+                    _activePomodoroSubjectId.value = matchedTask.subjectId.ifBlank {
+                        _activePomodoroSubjectId.value.ifBlank { "general" }
+                    }
+                } else {
+                    // Task deleted, imported over, or modified: detach task while preserving subject and elapsed time.
+                    _activePomodoroTask.value = null
+                    savedPomodoroTaskFingerprint = null
+                    _activePomodoroSubjectId.value = _activePomodoroSubjectId.value.ifBlank {
+                        fingerprint.subjectId.ifBlank { "general" }
+                    }
+                }
+            } else {
+                _activePomodoroTask.value = null
+            }
+            activePomodoroGeneration = snapshot.generation
+            awaitingPomodoroGenerationRebind = false
+            persistPomodoroStateLocked()
+        }
+    }
+
+    private fun clearPomodoroStateLocked(clearLastCommitted: Boolean) {
+        pomodoroJob?.cancel()
+        pomodoroJob = null
+        pomodoroTargetElapsedRealtimeMs = null
+        _isPomodoroRunning.value = false
+        _hasActivePomodoroSession.value = false
+        _isSavingPomodoro.value = false
+        _pomodoroSaveError.value = null
+        activePomodoroGeneration = null
+        currentPomodoroSessionId = null
+        savedPomodoroTaskFingerprint = null
+        awaitingPomodoroGenerationRebind = false
+        if (clearLastCommitted) {
+            lastCommittedPomodoroSessionId = null
+        }
+        _pomodoroRemainingSeconds.value = _pomodoroTotalSeconds.value
+        _activePomodoroTask.value = null
+        _activePomodoroSubjectId.value = "general"
+        persistPomodoroStateLocked()
+    }
+
+    private fun syncPomodoroRemainingFromDeadlineLocked(nowMs: Long): Long {
+        val targetMs = pomodoroTargetElapsedRealtimeMs
+        if (targetMs == null) {
+            return _pomodoroRemainingSeconds.value.toLong() * 1000L
+        }
+        val maxDurationMs = _pomodoroTotalSeconds.value.toLong() * 1000L
+        val remainingMs = (targetMs - nowMs).coerceIn(0L, maxDurationMs)
+        val nextSeconds = ceilMillisToSeconds(remainingMs).coerceIn(0, _pomodoroTotalSeconds.value)
+        if (_pomodoroRemainingSeconds.value != nextSeconds) {
+            _pomodoroRemainingSeconds.value = nextSeconds
+        }
+        return remainingMs
+    }
+
     private fun isImportAdmissionOrPhaseActiveLocked(): Boolean {
         val currentImport = _importUiState.value
         return importAdmissionActive.get() ||
@@ -1201,6 +1494,7 @@ class StudyViewModel internal constructor(
     ) {
         synchronized(pomodoroImportLock) {
             if (isCleared.get()) return
+            if (_isSavingPomodoro.value || finishPomodoroJob?.isActive == true) return
             if (isImportAdmissionOrPhaseActiveLocked()) {
                 publishMutationRejection(
                     MutationResult.Rejected.ImportInProgress(
@@ -1226,6 +1520,11 @@ class StudyViewModel internal constructor(
         snapshotStudyLogs: List<StudyLogEntity>
     ) {
         activePomodoroGeneration = startGeneration
+        awaitingPomodoroGenerationRebind = false
+        currentPomodoroSessionId = UUID.randomUUID().toString()
+        savedPomodoroTaskFingerprint = task?.let(PomodoroTaskFingerprint::from)
+        _pomodoroSaveError.value = null
+        _isSavingPomodoro.value = false
 
         val cachedLogged = if (task != null) {
             snapshotStudyLogs
@@ -1238,14 +1537,48 @@ class StudyViewModel internal constructor(
             durationMinutes ?: BacklogRecoveryManager.resolvePomodoroDurationMinutes(task, cachedLogged)
             ).coerceAtLeast(1)
 
+        val totalSeconds = initialMinutes * 60
         _activePomodoroTask.value = task
         _activePomodoroSubjectId.value = task?.subjectId?.takeIf { it.isNotBlank() } ?: "general"
-        _pomodoroTotalSeconds.value = initialMinutes * 60
-        _pomodoroRemainingSeconds.value = initialMinutes * 60
+        _pomodoroTotalSeconds.value = totalSeconds
+        _pomodoroRemainingSeconds.value = totalSeconds
+        pomodoroTargetElapsedRealtimeMs = pomodoroClock.elapsedRealtimeMs() + (totalSeconds.toLong() * 1000L)
         _isPomodoroRunning.value = true
         _hasActivePomodoroSession.value = true
+        persistPomodoroStateLocked()
 
         launchPomodoroCountdownLocked()
+    }
+
+    fun refreshPomodoroCountdown() {
+        var shouldAutoFinish = false
+        synchronized(pomodoroImportLock) {
+            if (isCleared.get() || !_hasActivePomodoroSession.value || !_isPomodoroRunning.value) {
+                return
+            }
+            if (_isSavingPomodoro.value || finishPomodoroJob?.isActive == true) {
+                return
+            }
+            val nowMs = pomodoroClock.elapsedRealtimeMs()
+            val remainingMs = syncPomodoroRemainingFromDeadlineLocked(nowMs)
+            if (remainingMs <= 0L) {
+                _pomodoroRemainingSeconds.value = 0
+                _isPomodoroRunning.value = false
+                pomodoroTargetElapsedRealtimeMs = null
+                pomodoroJob?.cancel()
+                pomodoroJob = null
+                shouldAutoFinish = !isImportAdmissionOrPhaseActiveLocked() &&
+                    !awaitingPomodoroGenerationRebind &&
+                    activePomodoroGeneration != null
+                persistPomodoroStateLocked()
+            } else {
+                persistPomodoroStateLocked()
+                launchPomodoroCountdownLocked()
+            }
+        }
+        if (shouldAutoFinish) {
+            finishPomodoroSession()
+        }
     }
 
     private fun launchPomodoroCountdownLocked() {
@@ -1253,32 +1586,53 @@ class StudyViewModel internal constructor(
         val countdownJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
             val selfJob = currentCoroutineContext()[Job]
             while (selfJob?.isActive == true) {
-                val shouldContinue = synchronized(pomodoroImportLock) {
-                    !isCleared.get() &&
-                        pomodoroJob === selfJob &&
-                        _isPomodoroRunning.value &&
-                        _pomodoroRemainingSeconds.value > 0
+                val waitMs = synchronized(pomodoroImportLock) {
+                    if (isCleared.get() ||
+                        pomodoroJob !== selfJob ||
+                        !_isPomodoroRunning.value ||
+                        _isSavingPomodoro.value
+                    ) {
+                        return@synchronized null
+                    }
+                    val nowMs = pomodoroClock.elapsedRealtimeMs()
+                    val remainingMs = syncPomodoroRemainingFromDeadlineLocked(nowMs)
+                    if (remainingMs <= 0L) {
+                        0L
+                    } else {
+                        computeNextCountdownDelayMs(remainingMs)
+                    }
+                } ?: break
+
+                if (waitMs > 0L) {
+                    delay(waitMs)
                 }
-                if (!shouldContinue) break
-                delay(1000)
+
                 var reachedZero = false
                 var shouldAutoFinish = false
                 val stillRunning = synchronized(pomodoroImportLock) {
                     if (selfJob.isActive != true ||
                         isCleared.get() ||
                         pomodoroJob !== selfJob ||
-                        !_isPomodoroRunning.value
+                        !_isPomodoroRunning.value ||
+                        _isSavingPomodoro.value
                     ) {
                         return@synchronized false
                     }
-                    val nextRemaining = (_pomodoroRemainingSeconds.value - 1).coerceAtLeast(0)
-                    _pomodoroRemainingSeconds.value = nextRemaining
-                    if (nextRemaining <= 0) {
+                    val nowMs = pomodoroClock.elapsedRealtimeMs()
+                    val remainingMs = syncPomodoroRemainingFromDeadlineLocked(nowMs)
+                    if (remainingMs <= 0L) {
+                        _pomodoroRemainingSeconds.value = 0
                         _isPomodoroRunning.value = false
+                        pomodoroTargetElapsedRealtimeMs = null
+                        pomodoroJob = null
                         reachedZero = true
-                        shouldAutoFinish = !isImportAdmissionOrPhaseActiveLocked()
+                        shouldAutoFinish = !isImportAdmissionOrPhaseActiveLocked() &&
+                            !awaitingPomodoroGenerationRebind &&
+                            activePomodoroGeneration != null
+                        persistPomodoroStateLocked()
                         false
                     } else {
+                        persistPomodoroStateLocked()
                         true
                     }
                 }
@@ -1298,10 +1652,15 @@ class StudyViewModel internal constructor(
     fun togglePomodoroPause() {
         var shouldFinishCompletedSession = false
         synchronized(pomodoroImportLock) {
+            if (_isSavingPomodoro.value || finishPomodoroJob?.isActive == true) return
             if (_isPomodoroRunning.value) {
+                val nowMs = pomodoroClock.elapsedRealtimeMs()
+                syncPomodoroRemainingFromDeadlineLocked(nowMs)
                 _isPomodoroRunning.value = false
+                pomodoroTargetElapsedRealtimeMs = null
                 pomodoroJob?.cancel()
                 pomodoroJob = null
+                persistPomodoroStateLocked()
             } else {
                 if (isCleared.get()) return
                 if (isImportAdmissionOrPhaseActiveLocked()) {
@@ -1317,8 +1676,12 @@ class StudyViewModel internal constructor(
                 ) {
                     shouldFinishCompletedSession = true
                 } else {
+                    _pomodoroSaveError.value = null
                     _isPomodoroRunning.value = true
                     _hasActivePomodoroSession.value = true
+                    pomodoroTargetElapsedRealtimeMs = pomodoroClock.elapsedRealtimeMs() +
+                        (_pomodoroRemainingSeconds.value.toLong() * 1000L)
+                    persistPomodoroStateLocked()
                     launchPomodoroCountdownLocked()
                 }
             }
@@ -1330,32 +1693,40 @@ class StudyViewModel internal constructor(
 
     fun resetPomodoro() {
         synchronized(pomodoroImportLock) {
+            if (_isSavingPomodoro.value || finishPomodoroJob?.isActive == true) return
             _isPomodoroRunning.value = false
+            pomodoroTargetElapsedRealtimeMs = null
             pomodoroJob?.cancel()
             pomodoroJob = null
+            _pomodoroSaveError.value = null
             _pomodoroRemainingSeconds.value = _pomodoroTotalSeconds.value
+            persistPomodoroStateLocked()
         }
     }
 
     fun finishPomodoroSession() {
+        // Attempt lazy rebind if a restored session is waiting and a Ready snapshot already arrived.
+        _lastValidSnapshot.value?.let { latest ->
+            rebindRestoredPomodoroIfNeeded(latest)
+        }
+
+        val sessionId: String
         val task: TaskEntity?
         val subject: String
         val minutesStudied: Int
-        val capturedGeneration: Long?
+        val capturedGeneration: Long
         synchronized(pomodoroImportLock) {
-            _isPomodoroRunning.value = false
-            pomodoroJob?.cancel()
-            pomodoroJob = null
+            if (isCleared.get()) return
+            // Single-flight guard: ignore duplicate finish taps while a save is already running.
+            if (_isSavingPomodoro.value || finishPomodoroJob?.isActive == true) return
 
             val hasSessionOrElapsed = _hasActivePomodoroSession.value ||
                 activePomodoroGeneration != null ||
                 _activePomodoroTask.value != null ||
                 _pomodoroRemainingSeconds.value < _pomodoroTotalSeconds.value
+            if (!hasSessionOrElapsed) return
 
-            if (isCleared.get() || !hasSessionOrElapsed) {
-                return
-            }
-
+            // Check import guards BEFORE stopping, pausing, or mutating any session state.
             if (isImportAdmissionOrPhaseActiveLocked()) {
                 publishMutationRejection(
                     MutationResult.Rejected.ImportInProgress(
@@ -1365,52 +1736,145 @@ class StudyViewModel internal constructor(
                 return
             }
 
-            _hasActivePomodoroSession.value = false
-            task = _activePomodoroTask.value
-            subject = task?.subjectId?.takeIf { it.isNotBlank() }
-                ?: _activePomodoroSubjectId.value.ifBlank { "general" }
-            minutesStudied = (_pomodoroTotalSeconds.value - _pomodoroRemainingSeconds.value) / 60
-            capturedGeneration = activePomodoroGeneration
-            activePomodoroGeneration = null
-            _pomodoroRemainingSeconds.value = _pomodoroTotalSeconds.value
-            _activePomodoroTask.value = null
-            _activePomodoroSubjectId.value = "general"
-        }
-        if (minutesStudied > 0) {
-            if (capturedGeneration == null) {
+            val existingSessionId = currentPomodoroSessionId
+            if (existingSessionId != null && existingSessionId == lastCommittedPomodoroSessionId) {
+                clearPomodoroStateLocked(clearLastCommitted = false)
+                _pomodoroCloseDialogEvent.update { it + 1L }
+                return
+            }
+
+            val resolvedGeneration = activePomodoroGeneration
+            if (awaitingPomodoroGenerationRebind || resolvedGeneration == null) {
                 val activeImportPhase = repository.importPhase.value
                 if (activeImportPhase != ImportPhase.IDLE) {
                     publishMutationRejection(MutationResult.Rejected.ImportInProgress(activeImportPhase))
                 } else {
                     (versionedSnapshotState.value as? VersionedSnapshotState.SuppressedImportInProgress)?.let { suppressed ->
                         publishMutationRejection(MutationResult.Rejected.ImportInProgress(suppressed.phase))
+                    } ?: run {
+                        _pomodoroSaveError.value = "Still loading study data. Please try again."
                     }
                 }
                 return
             }
-            viewModelScope.launch {
-                recordMutationOutcome(
-                    repository.recordStudySession(
-                        taskId = task?.id,
-                        subjectId = subject,
-                        minutes = minutesStudied,
-                        expectedGeneration = capturedGeneration
-                    )
+
+            // Compute exact remaining time from the monotonic deadline before deciding whether a save is needed.
+            val remainingSeconds = if (_isPomodoroRunning.value && pomodoroTargetElapsedRealtimeMs != null) {
+                val nowMs = pomodoroClock.elapsedRealtimeMs()
+                val remainingMs = syncPomodoroRemainingFromDeadlineLocked(nowMs)
+                ceilMillisToSeconds(remainingMs).coerceIn(0, _pomodoroTotalSeconds.value)
+            } else {
+                _pomodoroRemainingSeconds.value.coerceIn(0, _pomodoroTotalSeconds.value)
+            }
+
+            val computedMinutes = (_pomodoroTotalSeconds.value - remainingSeconds) / 60
+            if (computedMinutes <= 0) {
+                clearPomodoroStateLocked(clearLastCommitted = false)
+                _pomodoroCloseDialogEvent.update { it + 1L }
+                return
+            }
+
+            // Transition to saving state while preserving all retryable session fields until Room confirms Success.
+            sessionId = existingSessionId ?: UUID.randomUUID().toString().also {
+                currentPomodoroSessionId = it
+            }
+            task = _activePomodoroTask.value
+            subject = task?.subjectId?.takeIf { it.isNotBlank() }
+                ?: savedPomodoroTaskFingerprint?.subjectId?.takeIf { it.isNotBlank() }
+                ?: _activePomodoroSubjectId.value.ifBlank { "general" }
+            minutesStudied = computedMinutes
+            capturedGeneration = resolvedGeneration
+
+            _pomodoroRemainingSeconds.value = remainingSeconds
+            _isPomodoroRunning.value = false
+            pomodoroTargetElapsedRealtimeMs = null
+            pomodoroJob?.cancel()
+            pomodoroJob = null
+            _isSavingPomodoro.value = true
+            _pomodoroSaveError.value = null
+            persistPomodoroStateLocked()
+        }
+
+        val launchedJob = viewModelScope.launch {
+            var completedSuccessfully = false
+            try {
+                val outcome = repository.recordStudySession(
+                    taskId = task?.id,
+                    subjectId = subject,
+                    minutes = minutesStudied,
+                    expectedGeneration = capturedGeneration
                 )
+                when (outcome) {
+                    is MutationResult.Success -> {
+                        completedSuccessfully = true
+                        withContext(NonCancellable) {
+                            synchronized(pomodoroImportLock) {
+                                if (currentPomodoroSessionId == sessionId) {
+                                    lastCommittedPomodoroSessionId = sessionId
+                                    clearPomodoroStateLocked(clearLastCommitted = false)
+                                    _pomodoroCloseDialogEvent.update { it + 1L }
+                                } else {
+                                    _isSavingPomodoro.value = false
+                                }
+                            }
+                        }
+                        recordMutationOutcome(outcome)
+                    }
+
+                    is MutationResult.Rejected -> {
+                        synchronized(pomodoroImportLock) {
+                            if (currentPomodoroSessionId == sessionId) {
+                                _isSavingPomodoro.value = false
+                                _pomodoroSaveError.value = when (outcome) {
+                                    is MutationResult.Rejected.ImportInProgress ->
+                                        "Cannot save while backup import is active."
+                                    is MutationResult.Rejected.StaleGeneration ->
+                                        "Study data changed before saving. Please retry or dismiss."
+                                }
+                                persistPomodoroStateLocked()
+                            }
+                        }
+                        recordMutationOutcome(outcome)
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (isFatalJvmError(t)) throw t
+                synchronized(pomodoroImportLock) {
+                    if (currentPomodoroSessionId == sessionId) {
+                        _isSavingPomodoro.value = false
+                        _pomodoroSaveError.value = "Could not save focus session. Please try again."
+                        persistPomodoroStateLocked()
+                    }
+                }
+            } finally {
+                val selfJob = currentCoroutineContext()[Job]
+                withContext(NonCancellable) {
+                    synchronized(pomodoroImportLock) {
+                        if (!completedSuccessfully && currentPomodoroSessionId == sessionId) {
+                            _isSavingPomodoro.value = false
+                        }
+                        if (finishPomodoroJob === selfJob) {
+                            finishPomodoroJob = null
+                        }
+                    }
+                }
+            }
+        }
+        synchronized(pomodoroImportLock) {
+            if (launchedJob.isActive) {
+                finishPomodoroJob = launchedJob
+            } else {
+                finishPomodoroJob = null
             }
         }
     }
 
     fun dismissPomodoro() {
         synchronized(pomodoroImportLock) {
-            _isPomodoroRunning.value = false
-            _hasActivePomodoroSession.value = false
-            pomodoroJob?.cancel()
-            pomodoroJob = null
-            activePomodoroGeneration = null
-            _pomodoroRemainingSeconds.value = _pomodoroTotalSeconds.value
-            _activePomodoroTask.value = null
-            _activePomodoroSubjectId.value = "general"
+            if (_isSavingPomodoro.value || finishPomodoroJob?.isActive == true) return
+            clearPomodoroStateLocked(clearLastCommitted = false)
         }
     }
 
@@ -2058,6 +2522,10 @@ class StudyViewModel internal constructor(
 
     override fun onCleared() {
         isCleared.set(true)
+        synchronized(pomodoroImportLock) {
+            pomodoroJob?.cancel()
+            pomodoroJob = null
+        }
         stagingCancelFlag?.set(true)
         importCancelFlag?.set(true)
         val activeStaging = stagingJob
@@ -2185,6 +2653,32 @@ class StudyViewModel internal constructor(
             val nowInstant = now.atZone(zoneId).toInstant()
             val nextInstant = nextMidnight.atZone(zoneId).toInstant()
             return ChronoUnit.MILLIS.between(nowInstant, nextInstant).coerceAtLeast(1L)
+        }
+
+        private const val KEY_POMO_SESSION_ID = "pomodoro_session_id"
+        private const val KEY_POMO_LAST_COMMITTED_SESSION_ID = "pomodoro_last_committed_session_id"
+        private const val KEY_POMO_HAS_ACTIVE = "pomodoro_has_active_session"
+        private const val KEY_POMO_IS_RUNNING = "pomodoro_is_running"
+        private const val KEY_POMO_TOTAL_SECONDS = "pomodoro_total_seconds"
+        private const val KEY_POMO_REMAINING_SECONDS = "pomodoro_remaining_seconds"
+        private const val KEY_POMO_TARGET_ELAPSED_MS = "pomodoro_target_elapsed_ms"
+        private const val KEY_POMO_SAVED_ELAPSED_MS = "pomodoro_saved_elapsed_ms"
+        private const val KEY_POMO_SUBJECT_ID = "pomodoro_subject_id"
+        private const val KEY_POMO_HAS_TASK = "pomodoro_has_task"
+        private const val KEY_POMO_TASK_ID = "pomodoro_task_id"
+        private const val KEY_POMO_TASK_TITLE = "pomodoro_task_title"
+        private const val KEY_POMO_TASK_SUBJECT_ID = "pomodoro_task_subject_id"
+        private const val KEY_POMO_TASK_CREATED_AT = "pomodoro_task_created_at"
+
+        internal fun ceilMillisToSeconds(remainingMs: Long): Int {
+            if (remainingMs <= 0L) return 0
+            return ((remainingMs + 999L) / 1000L).toInt()
+        }
+
+        internal fun computeNextCountdownDelayMs(remainingMs: Long): Long {
+            if (remainingMs <= 0L) return 0L
+            val remainder = remainingMs % 1000L
+            return if (remainder == 0L) 1000L else remainder
         }
 
         fun isPomodoroSessionVisible(

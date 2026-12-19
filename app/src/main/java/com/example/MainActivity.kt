@@ -128,6 +128,9 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
     val pomodoroTotalSeconds by viewModel.pomodoroTotalSeconds.collectAsStateWithLifecycle()
     val isPomodoroRunning by viewModel.isPomodoroRunning.collectAsStateWithLifecycle()
     val hasActivePomodoroSession by viewModel.hasActivePomodoroSession.collectAsStateWithLifecycle()
+    val isSavingPomodoro by viewModel.isSavingPomodoro.collectAsStateWithLifecycle()
+    val pomodoroSaveError by viewModel.pomodoroSaveError.collectAsStateWithLifecycle()
+    val pomodoroCloseDialogEvent by viewModel.pomodoroCloseDialogEvent.collectAsStateWithLifecycle()
     val taskDialogState by viewModel.taskDialogState.collectAsStateWithLifecycle()
     val isExportingData by viewModel.isExportingData.collectAsStateWithLifecycle()
     val isExportPickerPending by viewModel.isExportPickerPending.collectAsStateWithLifecycle()
@@ -168,11 +171,12 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
 
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    // Refresh todayDate & streaks whenever the app resumes (lifecycle-safe cleanup)
+    // Refresh todayDate, streaks, and deadline-based Pomodoro countdown whenever the app resumes
     DisposableEffect(lifecycleOwner, viewModel) {
         val observer = LifecycleEventObserver { _, event ->
             if (StudyViewModel.shouldRefreshOnLifecycleEvent(event)) {
                 viewModel.refreshTodayDate()
+                viewModel.refreshPomodoroCountdown()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -217,12 +221,36 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
         }
     }
 
+    val hasInProgressPomodoroSession = StudyViewModel.isPomodoroSessionVisible(
+        hasActiveSession = hasActivePomodoroSession,
+        isRunning = isPomodoroRunning,
+        activeTask = activePomodoroTask,
+        remainingSeconds = pomodoroRemainingSeconds,
+        totalSeconds = pomodoroTotalSeconds
+    )
+
+    // Prevent orphan Pomodoro dialog after process death when no active session exists.
+    LaunchedEffect(hasInProgressPomodoroSession) {
+        if (!hasInProgressPomodoroSession && showPomodoroDialog) {
+            showPomodoroDialog = false
+        }
+    }
+
+    // Close Pomodoro dialog only after ViewModel confirms Finish completed or required no DB write.
+    var lastHandledPomodoroCloseEvent by remember(viewModel) { mutableStateOf(pomodoroCloseDialogEvent) }
+    LaunchedEffect(pomodoroCloseDialogEvent) {
+        if (pomodoroCloseDialogEvent > lastHandledPomodoroCloseEvent) {
+            lastHandledPomodoroCloseEvent = pomodoroCloseDialogEvent
+            showPomodoroDialog = false
+        }
+    }
+
     // Auto-open dialog once per active Pomodoro task without reopening minimized sessions across recreation.
     LaunchedEffect(activePomodoroTask?.id, hasActivePomodoroSession, isImportModalOrTransitionActive) {
         val task = activePomodoroTask
-        if (task == null || !hasActivePomodoroSession) {
+        if (!hasActivePomodoroSession) {
             lastAutoOpenedPomodoroTaskId = null
-        } else if (!isImportModalOrTransitionActive && lastAutoOpenedPomodoroTaskId != task.id) {
+        } else if (task != null && !isImportModalOrTransitionActive && lastAutoOpenedPomodoroTaskId != task.id) {
             lastAutoOpenedPomodoroTaskId = task.id
             showPomodoroDialog = true
         }
@@ -280,13 +308,6 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
     }
 
     val activeBacklogsCount = uiState.activeBacklogsCount
-    val hasInProgressPomodoroSession = StudyViewModel.isPomodoroSessionVisible(
-        hasActiveSession = hasActivePomodoroSession,
-        isRunning = isPomodoroRunning,
-        activeTask = activePomodoroTask,
-        remainingSeconds = pomodoroRemainingSeconds,
-        totalSeconds = pomodoroTotalSeconds
-    )
 
     Scaffold(
         modifier = Modifier
@@ -783,8 +804,8 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
         )
     }
 
-    // Pomodoro Session Dialog (suppressed while Import owns modal or transition UI)
-    if (showPomodoroDialog && !isImportModalOrTransitionActive) {
+    // Pomodoro Session Dialog (suppressed while Import owns modal or transition UI, or when no active session exists)
+    if (showPomodoroDialog && !isImportModalOrTransitionActive && hasInProgressPomodoroSession) {
         PomodoroDialog(
             task = activePomodoroTask,
             activeSubjectId = activePomodoroSubjectId,
@@ -795,15 +816,20 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
             onReset = { viewModel.resetPomodoro() },
             onFinish = {
                 viewModel.finishPomodoroSession()
-                showPomodoroDialog = false
             },
             onDismiss = {
-                showPomodoroDialog = false
+                if (!isSavingPomodoro) {
+                    showPomodoroDialog = false
+                }
             },
             onDismissSession = {
-                viewModel.dismissPomodoro()
-                showPomodoroDialog = false
-            }
+                if (!isSavingPomodoro) {
+                    viewModel.dismissPomodoro()
+                    showPomodoroDialog = false
+                }
+            },
+            isSaving = isSavingPomodoro,
+            errorMessage = pomodoroSaveError
         )
     }
 
