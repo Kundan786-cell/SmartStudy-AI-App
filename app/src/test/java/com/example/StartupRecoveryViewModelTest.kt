@@ -2835,60 +2835,96 @@ class StartupRecoveryViewModelTest {
 
     @Test
     fun taskDialog_cancellationIsRethrownAndLeavesNoFalseError(): Unit = runBlocking {
-        val db = createDatabase()
+        // Use a single transaction executor thread so holding a Room transaction deterministically
+        // suspends repository.addTask inside acquireTransactionThread without SQLite busy failures.
+        val db = createDatabase(queryExecutorThreads = 1)
         val today = LocalDate.now()
         seedUnreconciledDataset(db, tag = "TaskCancel", today = today)
-        val enteredIo = CompletableDeferred<Unit>()
-        val cancelOnDispatch = AtomicBoolean(false)
-        val cancelDispatcher = object : CoroutineDispatcher() {
-            override fun dispatch(context: CoroutineContext, block: Runnable) {
-                if (cancelOnDispatch.getAndSet(false)) {
-                    enteredIo.complete(Unit)
-                    context[kotlinx.coroutines.Job]?.cancel(
-                        kotlinx.coroutines.CancellationException("simulated_cancellation")
-                    )
-                }
-                Dispatchers.IO.dispatch(context, block)
-            }
-        }
-        val repository = StudyRepository(db, cancelDispatcher)
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
         val mainDispatcher = StandardTestDispatcher()
         Dispatchers.setMain(mainDispatcher)
         val store = ViewModelStore()
         var collectJob: Job? = null
+        var blockerJob: Job? = null
+        val lockAcquired = CompletableDeferred<Unit>()
+        val releaseLock = CompletableDeferred<Unit>()
 
         try {
             val vm = createViewModel(store, repository, autoInitialize = false)
             collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
-            withTimeout(5_000L) {
-                while (vm.uiSnapshotState.value.displayedGeneration != 0L) {
-                    mainDispatcher.scheduler.runCurrent()
-                    kotlinx.coroutines.delay(5L)
-                }
-            }
+            pumpUntil(mainDispatcher, ioDispatcher) { vm.uiSnapshotState.value.displayedGeneration == 0L }
 
             vm.openCreateTaskDialog(expectedGeneration = 0L, date = today.toString(), time = "12:00")
             vm.updateTaskDraftTitle("Cancelled Save Draft")
             val draftBefore = vm.taskDialogState.value!!.draft
 
-            cancelOnDispatch.set(true)
-            vm.submitTaskDialog()
-            mainDispatcher.scheduler.runCurrent()
-            withTimeout(5_000L) { enteredIo.await() }
-            withTimeout(5_000L) {
-                while (vm.taskDialogState.value?.isSaving == true) {
-                    mainDispatcher.scheduler.runCurrent()
-                    kotlinx.coroutines.delay(5L)
+            // Hold Room's single transaction slot so addTask suspends genuinely in flight.
+            blockerJob = launch(Dispatchers.IO) {
+                db.withTransaction {
+                    lockAcquired.complete(Unit)
+                    releaseLock.await()
                 }
             }
+            withTimeout(5_000L) { lockAcquired.await() }
+
+            val enteredSave = CompletableDeferred<Unit>()
+            val saveDispatchNum = ioDispatcher.totalDispatches + 1
+            ioDispatcher.onBeforeDispatch = { num ->
+                if (num == saveDispatchNum) {
+                    enteredSave.complete(Unit)
+                }
+            }
+
+            vm.submitTaskDialog()
+            mainDispatcher.scheduler.runCurrent()
+
+            val saveJob = vm.saveTaskJob
+            assertNotNull("Expected active saveTaskJob after submitTaskDialog()", saveJob)
+            assertTrue("Expected saveTaskJob to be active while suspended in repository", saveJob!!.isActive)
+            assertTrue("Expected dialog isSaving while save is in flight", vm.taskDialogState.value!!.isSaving)
+
+            withTimeout(5_000L) { enteredSave.await() }
+            // Wait until the IO dispatch of addTask reaches its suspension point inside Room.
+            ioDispatcher.awaitNextDispatchCompleted()
+            assertTrue("saveTaskJob must still be active suspended at Room transaction lock", saveJob.isActive)
+
+            val completionCause = CompletableDeferred<Throwable?>()
+            saveJob.invokeOnCompletion { cause -> completionCause.complete(cause) }
+
+            val cancelException = kotlinx.coroutines.CancellationException("in_flight_cancel")
+            saveJob.cancel(cancelException)
+
+            // Wait deterministically for cancellation propagation on Main without delay polling.
+            withTimeout(5_000L) {
+                mainDispatcher.scheduler.runCurrent()
+                while (!completionCause.isCompleted) {
+                    mainDispatcher.scheduler.advanceUntilIdle()
+                    Thread.yield()
+                }
+            }
+            val actualCause = completionCause.await()
+            assertTrue("saveTaskJob must be cancelled", saveJob.isCancelled)
+            assertTrue(
+                "Expected CancellationException to propagate through saveTaskJob, got $actualCause",
+                actualCause is kotlinx.coroutines.CancellationException
+            )
+            assertEquals("in_flight_cancel", actualCause?.message)
+
+            releaseLock.complete(Unit)
+            blockerJob.join()
+            mainDispatcher.scheduler.runCurrent()
 
             val afterCancel = vm.taskDialogState.value!!
             assertFalse(afterCancel.isSaving)
             assertNull("Cancellation must never produce a false persistence error", afterCancel.persistenceError)
             assertEquals(draftBefore, afterCancel.draft)
+            assertNull(vm.saveTaskJob)
             assertFalse(db.taskDao().getAllTasksSync().any { it.title == "Cancelled Save Draft" })
         } finally {
-            cancelOnDispatch.set(false)
+            ioDispatcher.onBeforeDispatch = null
+            releaseLock.complete(Unit)
+            blockerJob?.cancelAndJoin()
             collectJob?.cancelAndJoin()
             store.clear()
             Dispatchers.resetMain()
@@ -3175,6 +3211,326 @@ class StartupRecoveryViewModelTest {
         } finally {
             collectJob?.cancelAndJoin()
             store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun taskDialog_staleCompletedSaveDoesNotOverwriteClearedOrReplacedSession(): Unit = runBlocking {
+        val db = createDatabase()
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        val today = LocalDate.now()
+        seedUnreconciledDataset(db, tag = "TaskStaleSession", today = today)
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            pumpUntil(mainDispatcher, ioDispatcher) { vm.uiSnapshotState.value.displayedGeneration == 0L }
+
+            val initialDate = vm.selectedDate.value
+            val initialTime = vm.selectedSlotTime.value
+
+            // Seed a known mutation rejection so we can prove an old save never clears or overwrites it.
+            val existingTask = vm.uiSnapshotState.value.allTasks.single()
+            vm.openCreateTaskDialog(expectedGeneration = 0L, date = initialDate, time = initialTime)
+            vm.updateTaskDraftTitle("Seed Rejection")
+            val acquired0 = coordinator.beginImport() as ImportBeginResult.Acquired
+            try {
+                vm.submitTaskDialog()
+                pumpUntil(mainDispatcher, ioDispatcher) {
+                    val s = vm.taskDialogState.value
+                    s != null && !s.isSaving && s.persistenceError != null
+                }
+            } finally {
+                coordinator.endImportAfterFailureOrCancellation(acquired0.session)
+            }
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                vm.versionedSnapshotState.value is VersionedSnapshotState.Ready &&
+                    vm.uiSnapshotState.value.displayedGeneration == 0L
+            }
+            val seededRejection = vm.lastMutationRejection.value
+            assertEquals(
+                MutationResult.Rejected.ImportInProgress(ImportPhase.PENDING),
+                seededRejection
+            )
+
+            // A) Create session cleared by requestImportLaunch() while old save is in flight.
+            val staleCreateDate = today.plusDays(7).toString()
+            val staleCreateTime = "21:45"
+            vm.confirmDiscardTaskDialog()
+            vm.openCreateTaskDialog(expectedGeneration = 0L, date = initialDate, time = initialTime)
+            vm.updateTaskDraftDate(staleCreateDate)
+            vm.updateTaskDraftStartTime(staleCreateTime)
+            vm.updateTaskDraftTitle("Old Session Create")
+
+            val enteredCreateSave = CompletableDeferred<Unit>()
+            val releaseCreateSave = CompletableDeferred<Unit>()
+            val createDispatchNum = ioDispatcher.totalDispatches + 1
+            ioDispatcher.onBeforeDispatch = { num ->
+                if (num == createDispatchNum) {
+                    enteredCreateSave.complete(Unit)
+                    releaseCreateSave.await()
+                }
+            }
+
+            try {
+                vm.submitTaskDialog()
+                val oldCreateJob = vm.saveTaskJob
+                assertNotNull("Expected active saveTaskJob for create save", oldCreateJob)
+                mainDispatcher.scheduler.runCurrent()
+                withTimeout(5_000L) { enteredCreateSave.await() }
+
+                val createDone = CompletableDeferred<Unit>()
+                oldCreateJob!!.invokeOnCompletion { createDone.complete(Unit) }
+                // Import flow clears the dialog session while the old save is still pending.
+                assertTrue(vm.requestImportLaunch())
+                assertNull(vm.taskDialogState.value)
+                releaseCreateSave.complete(Unit)
+                withTimeout(5_000L) {
+                    mainDispatcher.scheduler.runCurrent()
+                    while (!createDone.isCompleted) {
+                        mainDispatcher.scheduler.advanceUntilIdle()
+                        Thread.yield()
+                    }
+                }
+                mainDispatcher.scheduler.runCurrent()
+            } finally {
+                releaseCreateSave.complete(Unit)
+                ioDispatcher.onBeforeDispatch = null
+            }
+
+            assertNull(vm.taskDialogState.value)
+            assertEquals(initialDate, vm.selectedDate.value)
+            assertEquals(initialTime, vm.selectedSlotTime.value)
+            assertEquals(seededRejection, vm.lastMutationRejection.value)
+
+            // Cancel picker so we can test session replacement cleanly.
+            vm.onImportPickerCancelled()
+
+            // B) Edit session replaced by a brand-new dialog session while old edit save is in flight.
+            val staleEditDate = today.plusDays(9).toString()
+            val staleEditTime = "22:30"
+            val replacementDate = today.plusDays(1).toString()
+            val replacementTime = "09:15"
+            vm.openEditTaskDialog(existingTask, expectedGeneration = 0L)
+            vm.updateTaskDraftDate(staleEditDate)
+            vm.updateTaskDraftStartTime(staleEditTime)
+            vm.updateTaskDraftTitle("Old Session Edit")
+
+            val enteredEditSave = CompletableDeferred<Unit>()
+            val releaseEditSave = CompletableDeferred<Unit>()
+            val editDispatchNum = ioDispatcher.totalDispatches + 1
+            ioDispatcher.onBeforeDispatch = { num ->
+                if (num == editDispatchNum) {
+                    enteredEditSave.complete(Unit)
+                    releaseEditSave.await()
+                }
+            }
+
+            val replacementSessionId: String
+            try {
+                vm.submitTaskDialog()
+                val oldEditJob = vm.saveTaskJob
+                assertNotNull("Expected active saveTaskJob for edit save", oldEditJob)
+                mainDispatcher.scheduler.runCurrent()
+                withTimeout(5_000L) { enteredEditSave.await() }
+
+                val editDone = CompletableDeferred<Unit>()
+                oldEditJob!!.invokeOnCompletion { editDone.complete(Unit) }
+                // Replace dialog with a new session using distinct date/time.
+                vm.openCreateTaskDialog(expectedGeneration = 0L, date = replacementDate, time = replacementTime)
+                replacementSessionId = vm.taskDialogState.value!!.sessionId
+                vm.updateTaskDraftTitle("Replacement Session Draft")
+
+                releaseEditSave.complete(Unit)
+                withTimeout(5_000L) {
+                    mainDispatcher.scheduler.runCurrent()
+                    while (!editDone.isCompleted) {
+                        mainDispatcher.scheduler.advanceUntilIdle()
+                        Thread.yield()
+                    }
+                }
+                mainDispatcher.scheduler.runCurrent()
+            } finally {
+                releaseEditSave.complete(Unit)
+                ioDispatcher.onBeforeDispatch = null
+            }
+
+            val afterOldEdit = vm.taskDialogState.value!!
+            assertEquals(replacementSessionId, afterOldEdit.sessionId)
+            assertEquals("Replacement Session Draft", afterOldEdit.draft.title)
+            assertEquals(replacementDate, vm.selectedDate.value)
+            assertEquals(replacementTime, vm.selectedSlotTime.value)
+            assertEquals(seededRejection, vm.lastMutationRejection.value)
+        } finally {
+            ioDispatcher.onBeforeDispatch = null
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun taskDialog_freshViewModelRestoresExistingEditTaskMergesConcurrentUpdatesAndPreventsDuplicates(): Unit = runBlocking {
+        val db = createDatabase()
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        val today = LocalDate.now()
+        seedUnreconciledDataset(db, tag = "TaskExistingEditRestore", today = today)
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+
+        // 1. Open edit dialog on existing task, mutate editor fields, and persist SavedStateHandle bundle.
+        val savedState1 = SavedStateHandle()
+        val store1 = ViewModelStore()
+        var collectJob1: Job? = null
+        val initialTask: TaskEntity
+        val newScheduledDate = today.plusDays(3).toString()
+        val editBundle = try {
+            val vm1 = createViewModel(store1, repository, autoInitialize = false, savedStateHandle = savedState1)
+            collectJob1 = launch(start = CoroutineStart.UNDISPATCHED) { vm1.uiSnapshotState.collect {} }
+            pumpUntil(mainDispatcher, ioDispatcher) { vm1.uiSnapshotState.value.displayedGeneration == 0L }
+
+            initialTask = vm1.uiSnapshotState.value.allTasks.single()
+            assertEquals(0, initialTask.actualMinutesSpent)
+            assertEquals("PENDING", initialTask.status)
+
+            vm1.openEditTaskDialog(initialTask, expectedGeneration = 0L)
+            vm1.updateTaskDraftTitle("Restored Edited Title")
+            vm1.updateTaskDraftDescription("Restored edited details")
+            vm1.updateTaskDraftPriority("CRITICAL")
+            vm1.updateTaskDraftDuration("90")
+            vm1.updateTaskDraftDate(newScheduledDate)
+            savedState1.savedStateProvider().saveState()
+        } finally {
+            collectJob1?.cancelAndJoin()
+            store1.clear()
+        }
+
+        // 2. While process is dead, update non-editor fields (Pomodoro minutes & completion status).
+        val pomoResult = repository.recordStudySession(
+            taskId = initialTask.id,
+            subjectId = initialTask.subjectId,
+            minutes = 35,
+            expectedGeneration = 0L,
+            today = today
+        )
+        assertTrue(pomoResult is MutationResult.Success)
+        val toggleResult = repository.toggleTaskCompletion(
+            task = db.taskDao().getTaskById(initialTask.id)!!,
+            expectedGeneration = 0L,
+            today = today
+        )
+        assertTrue(toggleResult is MutationResult.Success)
+        val updatedBeforeRestore = db.taskDao().getTaskById(initialTask.id)!!
+        assertEquals(35, updatedBeforeRestore.actualMinutesSpent)
+        assertEquals("COMPLETED", updatedBeforeRestore.status)
+        assertNotNull(updatedBeforeRestore.completedAt)
+
+        // 3. Recreate fresh ViewModel from SavedStateHandle bundle and wait for first Ready snapshot.
+        val savedState2 = SavedStateHandle.createHandle(editBundle, null)
+        val store2 = ViewModelStore()
+        var collectJob2: Job? = null
+        try {
+            val vm2 = createViewModel(store2, repository, autoInitialize = false, savedStateHandle = savedState2)
+            val preReady = vm2.taskDialogState.value!!
+            assertTrue(preReady.isEditMode)
+            assertTrue(preReady.awaitingGenerationRebind)
+            assertFalse(preReady.isEditingTaskMissing)
+            assertNull(preReady.capturedGeneration)
+            assertEquals("Restored Edited Title", preReady.draft.title)
+
+            // Saving before Ready snapshot must be refused and keep the draft.
+            vm2.submitTaskDialog()
+            assertNotNull(vm2.taskDialogState.value?.persistenceError)
+
+            collectJob2 = launch(start = CoroutineStart.UNDISPATCHED) { vm2.uiSnapshotState.collect {} }
+            pumpUntil(mainDispatcher, ioDispatcher) { vm2.taskDialogState.value?.awaitingGenerationRebind == false }
+
+            val rebound = vm2.taskDialogState.value!!
+            assertFalse(rebound.isEditingTaskMissing)
+            assertEquals(initialTask.id, rebound.editingTaskId)
+            assertEquals(initialTask.createdAt, rebound.editingTaskCreatedAt)
+            assertEquals(0L, rebound.capturedGeneration)
+            assertEquals("Restored Edited Title", rebound.draft.title)
+            assertEquals("Restored edited details", rebound.draft.description)
+            assertEquals("CRITICAL", rebound.draft.priority)
+            assertEquals("90", rebound.draft.durationText)
+            assertEquals(newScheduledDate, rebound.draft.scheduledDate)
+            assertNull(rebound.persistenceError)
+
+            // Save restored draft -> must apply editor changes and preserve latest non-editor DB fields.
+            vm2.submitTaskDialog()
+            pumpUntil(mainDispatcher, ioDispatcher) { vm2.taskDialogState.value == null }
+
+            val allTasks = db.taskDao().getAllTasksSync()
+            assertEquals(1, allTasks.size)
+            val merged = allTasks.single()
+            assertEquals(initialTask.id, merged.id)
+            assertEquals("Restored Edited Title", merged.title)
+            assertEquals("Restored edited details", merged.description)
+            assertEquals("CRITICAL", merged.priority)
+            assertEquals(90, merged.estimatedMinutes)
+            assertEquals(newScheduledDate, merged.scheduledDate)
+            assertEquals(35, merged.actualMinutesSpent)
+            assertEquals("COMPLETED", merged.status)
+            assertEquals(updatedBeforeRestore.completedAt, merged.completedAt)
+            assertEquals(initialTask.createdAt, merged.createdAt)
+        } finally {
+            collectJob2?.cancelAndJoin()
+            store2.clear()
+        }
+
+        // 4. Verify stale pre-death generation is never accepted after generation advances (0 -> 1).
+        val savedState3 = SavedStateHandle()
+        val store3 = ViewModelStore()
+        var collectJob3: Job? = null
+        val staleBundle = try {
+            val vm3 = createViewModel(store3, repository, autoInitialize = false, savedStateHandle = savedState3)
+            collectJob3 = launch(start = CoroutineStart.UNDISPATCHED) { vm3.uiSnapshotState.collect {} }
+            pumpUntil(mainDispatcher, ioDispatcher) { vm3.uiSnapshotState.value.displayedGeneration == 0L }
+            val currentTask = db.taskDao().getTaskById(initialTask.id)!!
+            vm3.openEditTaskDialog(currentTask, expectedGeneration = 0L)
+            vm3.updateTaskDraftTitle("Edited Before Gen Bump")
+            savedState3.savedStateProvider().saveState()
+        } finally {
+            collectJob3?.cancelAndJoin()
+            store3.clear()
+        }
+
+        val acquired = coordinator.beginImport() as ImportBeginResult.Acquired
+        coordinator.activateImportAndRunTransaction(db, acquired.session) {
+            db.userProfileDao().insertOrUpdate(
+                UserProfileEntity(id = 1L, displayName = "Gen1 User", onboardingCompleted = true, lastActiveDate = today.toString())
+            )
+        }
+
+        val savedState4 = SavedStateHandle.createHandle(staleBundle, null)
+        val store4 = ViewModelStore()
+        var collectJob4: Job? = null
+        try {
+            val vm4 = createViewModel(store4, repository, autoInitialize = false, savedStateHandle = savedState4)
+            assertNull(vm4.taskDialogState.value?.capturedGeneration)
+            collectJob4 = launch(start = CoroutineStart.UNDISPATCHED) { vm4.uiSnapshotState.collect {} }
+            pumpUntil(mainDispatcher, ioDispatcher) { vm4.taskDialogState.value?.awaitingGenerationRebind == false }
+            assertEquals(1L, vm4.taskDialogState.value?.capturedGeneration)
+            assertFalse(vm4.taskDialogState.value!!.isEditingTaskMissing)
+
+            vm4.submitTaskDialog()
+            pumpUntil(mainDispatcher, ioDispatcher) { vm4.taskDialogState.value == null }
+            assertEquals(1, db.taskDao().getAllTasksSync().size)
+            assertEquals("Edited Before Gen Bump", db.taskDao().getTaskById(initialTask.id)!!.title)
+            assertEquals(35, db.taskDao().getTaskById(initialTask.id)!!.actualMinutesSpent)
+        } finally {
+            collectJob4?.cancelAndJoin()
+            store4.clear()
             Dispatchers.resetMain()
         }
     }

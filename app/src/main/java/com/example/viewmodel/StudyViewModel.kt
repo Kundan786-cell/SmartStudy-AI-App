@@ -484,7 +484,8 @@ class StudyViewModel internal constructor(
     private var lastCommittedPomodoroSessionId: String? = null
     private var savedPomodoroTaskFingerprint: PomodoroTaskFingerprint? = null
     private var savedTaskDialogFingerprint: TaskDialogFingerprint? = null
-    private var saveTaskJob: Job? = null
+    internal var saveTaskJob: Job? = null
+        private set
     private var awaitingPomodoroGenerationRebind: Boolean = false
     private var pomodoroTargetElapsedRealtimeMs: Long? = null
     private var finishPomodoroJob: Job? = null
@@ -945,10 +946,10 @@ class StudyViewModel internal constructor(
                         is MutationResult.Success -> {
                             when (result.value) {
                                 is BacklogRecoveryManager.TaskEditResult.Updated -> {
-                                    _selectedDate.value = valid.scheduledDate
-                                    _selectedSlotTime.value = valid.scheduledStartTime
-                                    recordMutationOutcome(result)
                                     if (_taskDialogState.value?.sessionId == activeSessionId) {
+                                        _selectedDate.value = valid.scheduledDate
+                                        _selectedSlotTime.value = valid.scheduledStartTime
+                                        recordMutationOutcome(result)
                                         clearTaskDialogState(cancelActiveJob = false)
                                     }
                                 }
@@ -967,9 +968,9 @@ class StudyViewModel internal constructor(
                             }
                         }
                         is MutationResult.Rejected -> {
-                            recordMutationOutcome(result)
                             val current = _taskDialogState.value
                             if (current?.sessionId == activeSessionId) {
+                                recordMutationOutcome(result)
                                 _taskDialogState.value = current.copy(
                                     isSaving = false,
                                     persistenceError = formatTaskSaveRejectionMessage(result)
@@ -984,17 +985,17 @@ class StudyViewModel internal constructor(
                     )
                     when (result) {
                         is MutationResult.Success -> {
-                            _selectedDate.value = valid.scheduledDate
-                            _selectedSlotTime.value = valid.scheduledStartTime
-                            recordMutationOutcome(result)
                             if (_taskDialogState.value?.sessionId == activeSessionId) {
+                                _selectedDate.value = valid.scheduledDate
+                                _selectedSlotTime.value = valid.scheduledStartTime
+                                recordMutationOutcome(result)
                                 clearTaskDialogState(cancelActiveJob = false)
                             }
                         }
                         is MutationResult.Rejected -> {
-                            recordMutationOutcome(result)
                             val current = _taskDialogState.value
                             if (current?.sessionId == activeSessionId) {
+                                recordMutationOutcome(result)
                                 _taskDialogState.value = current.copy(
                                     isSaving = false,
                                     persistenceError = formatTaskSaveRejectionMessage(result)

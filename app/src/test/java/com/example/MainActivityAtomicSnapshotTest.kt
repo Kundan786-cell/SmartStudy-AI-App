@@ -123,9 +123,14 @@ import com.example.data.export.StudyDataExportDocument
 import com.example.data.export.StudyDataImporter
 import com.example.viewmodel.StudyImportUiState
 import com.squareup.moshi.Moshi
+import android.app.Dialog
+import android.os.SystemClock
+import android.view.KeyEvent
+import android.view.MotionEvent
 import org.robolectric.Robolectric
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowDialog
 import java.io.File
 import java.io.FileNotFoundException
 import java.time.LocalDate
@@ -3466,12 +3471,68 @@ class MainActivityAtomicSnapshotTest {
         }
     }
 
+    private class GateableIoDispatcher : CoroutineDispatcher() {
+        private val seq = AtomicInteger(0)
+
+        @Volatile
+        var gateOnNextDispatch: Pair<CompletableDeferred<Unit>, CompletableDeferred<Unit>>? = null
+
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            seq.incrementAndGet()
+            val gate = gateOnNextDispatch
+            if (gate != null) {
+                gateOnNextDispatch = null
+                Dispatchers.IO.dispatch(context) {
+                    gate.first.complete(Unit)
+                    runBlocking { gate.second.await() }
+                    block.run()
+                }
+            } else {
+                Dispatchers.IO.dispatch(context, block)
+            }
+        }
+    }
+
+    private fun latestShownDialog(): Dialog {
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        val shown = ShadowDialog.getShownDialogs().filter { it.isShowing }
+        assertTrue("Expected a visible Dialog window", shown.isNotEmpty())
+        return shown.last()
+    }
+
+    private fun triggerDialogBackPress(dialog: Dialog) {
+        composeTestRule.runOnUiThread {
+            val now = SystemClock.uptimeMillis()
+            dialog.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0))
+            dialog.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0))
+        }
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    private fun triggerDialogOutsideTap(dialog: Dialog) {
+        composeTestRule.runOnUiThread {
+            val decor = dialog.window?.decorView ?: error("Dialog has no window decorView")
+            val now = SystemClock.uptimeMillis()
+            val down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, -50f, -50f, 0)
+            val up = MotionEvent.obtain(now, now, MotionEvent.ACTION_UP, -50f, -50f, 0)
+            try {
+                decor.dispatchTouchEvent(down)
+                decor.dispatchTouchEvent(up)
+            } finally {
+                down.recycle()
+                up.recycle()
+            }
+        }
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+    }
+
     @Test
     fun mainActivity_taskDialogShowsPersistenceErrorAndDisablesSaveWhileSaving(): Unit = runBlocking {
         val db = createDatabase()
         val today = LocalDate.now().toString()
         seedDataset(db, tag = "TaskUiSaveErr", today = today, loggedMinutes = 0)
-        val repository = StudyRepository(db)
+        val ioDispatcher = GateableIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
         val (vm, store) = createViewModel(repository = repository)
 
         try {
@@ -3485,7 +3546,7 @@ class MainActivityAtomicSnapshotTest {
                 composeTestRule.onAllNodesWithTag("dashboard_screen").fetchSemanticsNodes().isNotEmpty()
             }
 
-            // Force SQLite error on insert to confirm inline persistence error stays visible with draft.
+            // Force SQLite error on first insert attempt to verify error + retry after pending save.
             db.openHelper.writableDatabase.execSQL(
                 "CREATE TRIGGER fail_ui_task_insert BEFORE INSERT ON tasks BEGIN SELECT RAISE(ABORT, 'ui_forced_error'); END"
             )
@@ -3498,8 +3559,35 @@ class MainActivityAtomicSnapshotTest {
                 composeTestRule.onAllNodesWithTag("create_task_dialog").fetchSemanticsNodes().isNotEmpty()
             }
             composeTestRule.onNodeWithTag("new_task_title_input").performTextReplacement("Retry After Failure")
-            composeTestRule.onNodeWithTag("save_new_task_button").performScrollTo().performClick()
 
+            // Hold the first repository save in flight using a controllable gate.
+            val enteredFirstSave = CompletableDeferred<Unit>()
+            val releaseFirstSave = CompletableDeferred<Unit>()
+            ioDispatcher.gateOnNextDispatch = enteredFirstSave to releaseFirstSave
+
+            composeTestRule.onNodeWithTag("save_new_task_button").performScrollTo().performClick()
+            withTimeout(5_000L) { enteredFirstSave.await() }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("task_saving_indicator").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            // While saving: indicator visible, Save/Cancel/inputs disabled, Back & outside-tap blocked.
+            composeTestRule.onNodeWithTag("task_saving_indicator").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("save_new_task_button").assertIsNotEnabled()
+            composeTestRule.onNodeWithTag("cancel_task_dialog_button").assertIsNotEnabled()
+            composeTestRule.onNodeWithTag("new_task_title_input").assertIsNotEnabled()
+
+            val dialogDuringFirstSave = latestShownDialog()
+            triggerDialogBackPress(dialogDuringFirstSave)
+            triggerDialogOutsideTap(dialogDuringFirstSave)
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("create_task_dialog").assertIsDisplayed()
+            composeTestRule.onAllNodesWithTag("task_discard_confirmation_dialog").assertCountEquals(0)
+            assertTrue(vm.taskDialogState.value?.isSaving == true)
+
+            // Release first save -> SQLite trigger fails it, draft stays intact, controls re-enable.
+            releaseFirstSave.complete(Unit)
             composeTestRule.waitUntil(timeoutMillis = 5_000L) {
                 Shadows.shadowOf(Looper.getMainLooper()).idle()
                 composeTestRule.onAllNodesWithTag("task_persistence_error").fetchSemanticsNodes().isNotEmpty()
@@ -3507,15 +3595,163 @@ class MainActivityAtomicSnapshotTest {
             composeTestRule.onNodeWithTag("create_task_dialog").assertIsDisplayed()
             composeTestRule.onNodeWithTag("new_task_title_input").assertTextContains("Retry After Failure")
             composeTestRule.onNodeWithTag("task_persistence_error").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("save_new_task_button").assertIsEnabled()
+            composeTestRule.onNodeWithTag("cancel_task_dialog_button").assertIsEnabled()
 
+            // Drop trigger, hold retry save pending, verify controls disable again, then succeed.
             db.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_ui_task_insert")
+            val enteredRetrySave = CompletableDeferred<Unit>()
+            val releaseRetrySave = CompletableDeferred<Unit>()
+            ioDispatcher.gateOnNextDispatch = enteredRetrySave to releaseRetrySave
+
             composeTestRule.onNodeWithTag("save_new_task_button").performScrollTo().performClick()
+            withTimeout(5_000L) { enteredRetrySave.await() }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("task_saving_indicator").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("save_new_task_button").assertIsNotEnabled()
+            releaseRetrySave.complete(Unit)
+
             composeTestRule.waitUntil(timeoutMillis = 5_000L) {
                 Shadows.shadowOf(Looper.getMainLooper()).idle()
                 composeTestRule.onAllNodesWithTag("create_task_dialog").fetchSemanticsNodes().isEmpty()
             }
-            assertTrue(db.taskDao().getAllTasksSync().any { it.title == "Retry After Failure" })
+            assertEquals(1, db.taskDao().getAllTasksSync().count { it.title == "Retry After Failure" })
         } finally {
+            ioDispatcher.gateOnNextDispatch = null
+            store.clear()
+        }
+    }
+
+    @Test
+    fun mainActivity_taskDialogBackAndOutsideDismissalBehavior(): Unit = runBlocking {
+        val db = createDatabase()
+        val today = LocalDate.now().toString()
+        seedDataset(db, tag = "TaskUiDismiss", today = today, loggedMinutes = 0)
+        val ioDispatcher = GateableIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val savedState = SavedStateHandle()
+        val (vm, store) = createViewModel(repository = repository, savedStateHandle = savedState)
+
+        try {
+            composeTestRule.setContent {
+                MyApplicationTheme {
+                    SmartStudyApp(viewModel = vm)
+                }
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("dashboard_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            // 1. Clean dialog: Back press closes immediately and clears persisted state.
+            composeTestRule.runOnUiThread {
+                vm.openCreateTaskDialog(expectedGeneration = 0L, date = today, time = "09:00")
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("create_task_dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+            triggerDialogBackPress(latestShownDialog())
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("create_task_dialog").fetchSemanticsNodes().isEmpty()
+            }
+            assertNull(vm.taskDialogState.value)
+            assertNull(savedState.get<Boolean>("task_dialog_open"))
+
+            // 2. Clean dialog: outside tap closes immediately and clears persisted state.
+            composeTestRule.runOnUiThread {
+                vm.openCreateTaskDialog(expectedGeneration = 0L, date = today, time = "10:00")
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("create_task_dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+            triggerDialogOutsideTap(latestShownDialog())
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("create_task_dialog").fetchSemanticsNodes().isEmpty()
+            }
+            assertNull(vm.taskDialogState.value)
+            assertNull(savedState.get<Boolean>("task_dialog_open"))
+
+            // 3. Dirty dialog: Back press opens discard confirmation; Keep Editing preserves draft.
+            composeTestRule.runOnUiThread {
+                vm.openCreateTaskDialog(expectedGeneration = 0L, date = today, time = "11:00")
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("create_task_dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("new_task_title_input").performTextReplacement("Dirty Dismiss Draft")
+            assertTrue(vm.taskDialogState.value!!.isDirty)
+
+            triggerDialogBackPress(latestShownDialog())
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("task_discard_confirmation_dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("keep_editing_task_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("task_discard_confirmation_dialog").fetchSemanticsNodes().isEmpty()
+            }
+            composeTestRule.onNodeWithTag("create_task_dialog").assertIsDisplayed()
+            assertEquals("Dirty Dismiss Draft", vm.taskDialogState.value?.draft?.title)
+
+            // 4. Dirty dialog: outside tap opens discard confirmation; Confirm Discard closes & clears SavedStateHandle.
+            triggerDialogOutsideTap(latestShownDialog())
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("task_discard_confirmation_dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("confirm_discard_task_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("create_task_dialog").fetchSemanticsNodes().isEmpty()
+            }
+            assertNull(vm.taskDialogState.value)
+            assertNull(savedState.get<Boolean>("task_dialog_open"))
+            assertNull(savedState.get<String>("task_draft_title"))
+
+            // 5. Saving dialog: Back press and outside tap cannot close or trigger discard confirmation.
+            composeTestRule.runOnUiThread {
+                vm.openCreateTaskDialog(expectedGeneration = 0L, date = today, time = "14:00")
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("create_task_dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("new_task_title_input").performTextReplacement("Saving Guard Draft")
+            val enteredSave = CompletableDeferred<Unit>()
+            val releaseSave = CompletableDeferred<Unit>()
+            ioDispatcher.gateOnNextDispatch = enteredSave to releaseSave
+
+            composeTestRule.onNodeWithTag("save_new_task_button").performScrollTo().performClick()
+            withTimeout(5_000L) { enteredSave.await() }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("task_saving_indicator").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            val savingDialog = latestShownDialog()
+            triggerDialogBackPress(savingDialog)
+            triggerDialogOutsideTap(savingDialog)
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("create_task_dialog").assertIsDisplayed()
+            composeTestRule.onAllNodesWithTag("task_discard_confirmation_dialog").assertCountEquals(0)
+            assertTrue(vm.taskDialogState.value?.isSaving == true)
+
+            releaseSave.complete(Unit)
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("create_task_dialog").fetchSemanticsNodes().isEmpty()
+            }
+            assertTrue(db.taskDao().getAllTasksSync().any { it.title == "Saving Guard Draft" })
+        } finally {
+            ioDispatcher.gateOnNextDispatch = null
             store.clear()
         }
     }
