@@ -3322,4 +3322,201 @@ class MainActivityAtomicSnapshotTest {
             store2?.clear()
         }
     }
+
+    @Test
+    fun mainActivity_taskDialogDraftSurvivesProcessRecreationAndSubjectsUpdateKeepsSelectedSubject(): Unit = runBlocking {
+        val db = createDatabase()
+        val today = LocalDate.now().toString()
+        seedDataset(db, tag = "TaskUiRestore", today = today, loggedMinutes = 0)
+        // Ensure a second subject exists so we can verify subject selection isn't reset by subjects emission.
+        db.subjectDao().insertAll(
+            listOf(
+                SubjectEntity(
+                    id = "chemistry",
+                    name = "Chemistry",
+                    colorHex = "#10B981",
+                    iconName = "science",
+                    totalChapters = 10,
+                    completedChapters = 0,
+                    priorityScore = 4
+                )
+            )
+        )
+        val repository1 = StudyRepository(db)
+        val savedState1 = SavedStateHandle()
+        val (vm1, store1) = createViewModel(
+            repository = repository1,
+            savedStateHandle = savedState1
+        )
+        val registry1 = SaveableStateRegistry(restoredValues = null) { true }
+        var showApp by mutableStateOf(true)
+        var currentVm by mutableStateOf(vm1)
+        var currentRegistry by mutableStateOf(registry1)
+        var store2: ViewModelStore? = null
+
+        try {
+            composeTestRule.setContent {
+                if (showApp) {
+                    CompositionLocalProvider(LocalSaveableStateRegistry provides currentRegistry) {
+                        MyApplicationTheme {
+                            SmartStudyApp(viewModel = currentVm)
+                        }
+                    }
+                }
+            }
+
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("dashboard_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            composeTestRule.runOnUiThread {
+                vm1.openCreateTaskDialog(expectedGeneration = 0L, date = today, time = "15:00")
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("create_task_dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            composeTestRule.onNodeWithTag("new_task_title_input").performTextReplacement("Organic Reaction Mechanisms")
+            composeTestRule.onNodeWithText("Task Type").performScrollTo()
+            composeTestRule.onNodeWithTag("subject_chip_chemistry").performScrollTo().performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm1.taskDialogState.value?.draft?.subjectId == "chemistry"
+            }
+            assertEquals("chemistry", vm1.taskDialogState.value?.draft?.subjectId)
+
+            // Updating subjects list in Room must NOT reset user's selected subject.
+            db.subjectDao().insertAll(
+                listOf(
+                    SubjectEntity(
+                        id = "biology",
+                        name = "Biology",
+                        colorHex = "#F59E0B",
+                        iconName = "biotech",
+                        totalChapters = 10,
+                        completedChapters = 0,
+                        priorityScore = 3
+                    )
+                )
+            )
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("subject_chip_biology").fetchSemanticsNodes().isNotEmpty()
+            }
+            assertEquals("chemistry", vm1.taskDialogState.value?.draft?.subjectId)
+            assertEquals("Organic Reaction Mechanisms", vm1.taskDialogState.value?.draft?.title)
+
+            // Simulate process death and fresh ViewModel recreation with saved bundle.
+            val savedUiState = composeTestRule.runOnUiThread { registry1.performSave() }
+            val savedVmBundle = savedState1.savedStateProvider().saveState()
+            composeTestRule.runOnUiThread { showApp = false }
+            composeTestRule.waitForIdle()
+            store1.clear()
+
+            val savedState2 = SavedStateHandle.createHandle(savedVmBundle, null)
+            val (vm2, createdStore2) = createViewModel(
+                repository = StudyRepository(db),
+                savedStateHandle = savedState2
+            )
+            store2 = createdStore2
+            val registry2 = SaveableStateRegistry(restoredValues = savedUiState) { true }
+            composeTestRule.runOnUiThread {
+                currentVm = vm2
+                currentRegistry = registry2
+                showApp = true
+            }
+
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("create_task_dialog").fetchSemanticsNodes().isNotEmpty() &&
+                    vm2.taskDialogState.value?.awaitingGenerationRebind == false
+            }
+            assertEquals("Organic Reaction Mechanisms", vm2.taskDialogState.value?.draft?.title)
+            assertEquals("chemistry", vm2.taskDialogState.value?.draft?.subjectId)
+            composeTestRule.onNodeWithTag("new_task_title_input").assertTextContains("Organic Reaction Mechanisms")
+
+            // Dirty Cancel requests discard confirmation; Keep Editing keeps draft; Discard clears dialog.
+            composeTestRule.onNodeWithTag("cancel_task_dialog_button").performScrollTo().performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("task_discard_confirmation_dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("keep_editing_task_button").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onAllNodesWithTag("task_discard_confirmation_dialog").assertCountEquals(0)
+            assertEquals("Organic Reaction Mechanisms", vm2.taskDialogState.value?.draft?.title)
+
+            composeTestRule.onNodeWithTag("cancel_task_dialog_button").performScrollTo().performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("confirm_discard_task_button").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("confirm_discard_task_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("create_task_dialog").fetchSemanticsNodes().isEmpty()
+            }
+            assertNull(vm2.taskDialogState.value)
+            assertNull(savedState2.get<Boolean>("task_dialog_open"))
+        } finally {
+            store1.clear()
+            store2?.clear()
+        }
+    }
+
+    @Test
+    fun mainActivity_taskDialogShowsPersistenceErrorAndDisablesSaveWhileSaving(): Unit = runBlocking {
+        val db = createDatabase()
+        val today = LocalDate.now().toString()
+        seedDataset(db, tag = "TaskUiSaveErr", today = today, loggedMinutes = 0)
+        val repository = StudyRepository(db)
+        val (vm, store) = createViewModel(repository = repository)
+
+        try {
+            composeTestRule.setContent {
+                MyApplicationTheme {
+                    SmartStudyApp(viewModel = vm)
+                }
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("dashboard_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            // Force SQLite error on insert to confirm inline persistence error stays visible with draft.
+            db.openHelper.writableDatabase.execSQL(
+                "CREATE TRIGGER fail_ui_task_insert BEFORE INSERT ON tasks BEGIN SELECT RAISE(ABORT, 'ui_forced_error'); END"
+            )
+
+            composeTestRule.runOnUiThread {
+                vm.openCreateTaskDialog(expectedGeneration = 0L, date = today, time = "16:30")
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("create_task_dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("new_task_title_input").performTextReplacement("Retry After Failure")
+            composeTestRule.onNodeWithTag("save_new_task_button").performScrollTo().performClick()
+
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("task_persistence_error").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("create_task_dialog").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("new_task_title_input").assertTextContains("Retry After Failure")
+            composeTestRule.onNodeWithTag("task_persistence_error").assertIsDisplayed()
+
+            db.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_ui_task_insert")
+            composeTestRule.onNodeWithTag("save_new_task_button").performScrollTo().performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("create_task_dialog").fetchSemanticsNodes().isEmpty()
+            }
+            assertTrue(db.taskDao().getAllTasksSync().any { it.title == "Retry After Failure" })
+        } finally {
+            store.clear()
+        }
+    }
 }

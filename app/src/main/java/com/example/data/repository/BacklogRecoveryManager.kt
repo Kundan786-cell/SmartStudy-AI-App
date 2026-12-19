@@ -1078,6 +1078,53 @@ object BacklogRecoveryManager {
         }
     }
 
+    sealed class TaskEditResult {
+        data class Updated(val task: TaskEntity) : TaskEditResult()
+        data object TaskNotFound : TaskEditResult()
+    }
+
+    private suspend fun reconcileAffectedBacklogsAfterTaskUpdate(
+        store: StudyTaskSyncStore,
+        previousTask: TaskEntity?,
+        updatedTask: TaskEntity
+    ) {
+        val affectedBacklogIds = buildSet {
+            if (previousTask?.isBacklog == true && !previousTask.backlogReferenceId.isNullOrBlank()) {
+                add(previousTask.backlogReferenceId)
+            }
+            if (updatedTask.isBacklog && !updatedTask.backlogReferenceId.isNullOrBlank()) {
+                add(updatedTask.backlogReferenceId)
+            }
+        }
+
+        for (backlogId in affectedBacklogIds) {
+            val linkedBacklog = store.getBacklogById(backlogId) ?: continue
+            if (linkedBacklog.status == "CLEARED") continue
+
+            val remainingActiveTasks = store.getTasksForBacklog(backlogId)
+                .filter { it.status == "PENDING" || it.status == "IN_PROGRESS" }
+            val earliestActiveDate = remainingActiveTasks
+                .mapNotNull { candidate -> parseTaskDateOrNull(candidate.scheduledDate)?.toString() }
+                .minOrNull()
+
+            val nextStatus = when {
+                remainingActiveTasks.isEmpty() -> {
+                    if (linkedBacklog.recoveredHours > 0.001f) "PARTIALLY_RECOVERED" else "UNRESOLVED"
+                }
+                linkedBacklog.status == "UNRESOLVED" -> "SCHEDULED"
+                else -> linkedBacklog.status
+            }
+
+            val nextBacklog = linkedBacklog.copy(
+                status = nextStatus,
+                scheduledRecoveryDate = earliestActiveDate
+            )
+            if (nextBacklog != linkedBacklog) {
+                store.updateBacklog(nextBacklog)
+            }
+        }
+    }
+
     /**
      * Atomically updates [updatedTask] and recalculates `scheduledRecoveryDate` on any linked
      * [BacklogEntity] from remaining active (`PENDING` / `IN_PROGRESS`) tasks, without altering
@@ -1090,42 +1137,42 @@ object BacklogRecoveryManager {
         store.withTransaction {
             val previousTask = store.getTaskById(updatedTask.id)
             store.updateTask(updatedTask)
+            reconcileAffectedBacklogsAfterTaskUpdate(
+                store = store,
+                previousTask = previousTask,
+                updatedTask = updatedTask
+            )
+        }
+    }
 
-            val affectedBacklogIds = buildSet {
-                if (previousTask?.isBacklog == true && !previousTask.backlogReferenceId.isNullOrBlank()) {
-                    add(previousTask.backlogReferenceId)
-                }
-                if (updatedTask.isBacklog && !updatedTask.backlogReferenceId.isNullOrBlank()) {
-                    add(updatedTask.backlogReferenceId)
-                }
+    /**
+     * Atomically applies editor-editable fields from [valid] onto the latest persisted [TaskEntity]
+     * row fetched inside the same transaction, preserving concurrent updates to `actualMinutesSpent`,
+     * `status`, `completedAt`, `chapterId`, backlog metadata, and `createdAt`.
+     *
+     * Returns [TaskEditResult.TaskNotFound] without recreating or mutating any row if the task was
+     * deleted or replaced (when [expectedCreatedAt] does not match).
+     */
+    suspend fun applyTaskEditSafely(
+        store: StudyTaskSyncStore,
+        taskId: Long,
+        valid: TaskValidationResult.Valid,
+        expectedCreatedAt: Long? = null
+    ): TaskEditResult {
+        return store.withTransaction {
+            val latestTask = store.getTaskById(taskId)
+                ?: return@withTransaction TaskEditResult.TaskNotFound
+            if (expectedCreatedAt != null && latestTask.createdAt != expectedCreatedAt) {
+                return@withTransaction TaskEditResult.TaskNotFound
             }
-
-            for (backlogId in affectedBacklogIds) {
-                val linkedBacklog = store.getBacklogById(backlogId) ?: continue
-                if (linkedBacklog.status == "CLEARED") continue
-
-                val remainingActiveTasks = store.getTasksForBacklog(backlogId)
-                    .filter { it.status == "PENDING" || it.status == "IN_PROGRESS" }
-                val earliestActiveDate = remainingActiveTasks
-                    .mapNotNull { candidate -> parseTaskDateOrNull(candidate.scheduledDate)?.toString() }
-                    .minOrNull()
-
-                val nextStatus = when {
-                    remainingActiveTasks.isEmpty() -> {
-                        if (linkedBacklog.recoveredHours > 0.001f) "PARTIALLY_RECOVERED" else "UNRESOLVED"
-                    }
-                    linkedBacklog.status == "UNRESOLVED" -> "SCHEDULED"
-                    else -> linkedBacklog.status
-                }
-
-                val nextBacklog = linkedBacklog.copy(
-                    status = nextStatus,
-                    scheduledRecoveryDate = earliestActiveDate
-                )
-                if (nextBacklog != linkedBacklog) {
-                    store.updateBacklog(nextBacklog)
-                }
-            }
+            val mergedTask = TaskPlannerManager.applyTaskEdit(latestTask, valid)
+            store.updateTask(mergedTask)
+            reconcileAffectedBacklogsAfterTaskUpdate(
+                store = store,
+                previousTask = latestTask,
+                updatedTask = mergedTask
+            )
+            TaskEditResult.Updated(mergedTask)
         }
     }
 

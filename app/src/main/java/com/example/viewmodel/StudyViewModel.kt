@@ -101,12 +101,79 @@ internal data class PomodoroTaskFingerprint(
     }
 }
 
+data class TaskDraft(
+    val title: String = "",
+    val description: String = "",
+    val subjectId: String = "physics",
+    val taskType: String = "PROBLEM_SOLVING",
+    val priority: String = "MEDIUM",
+    val scheduledDate: String = "",
+    val scheduledTime: String = "08:00",
+    val durationText: String = "60",
+    val useEndTimeRange: Boolean = false,
+    val endTimeText: String = "09:00"
+)
+
+internal data class TaskDialogFingerprint(
+    val id: Long,
+    val createdAt: Long,
+    val initialTitle: String,
+    val initialSubjectId: String
+) {
+    /**
+     * Matches a restored editing task by stable database identity (`id` + `createdAt`),
+     * allowing concurrent title/subject changes without detaching the active draft.
+     */
+    fun matches(task: TaskEntity): Boolean =
+        task.id == id && task.createdAt == createdAt
+
+    companion object {
+        fun from(task: TaskEntity): TaskDialogFingerprint =
+            TaskDialogFingerprint(
+                id = task.id,
+                createdAt = task.createdAt,
+                initialTitle = task.title,
+                initialSubjectId = task.subjectId
+            )
+    }
+}
+
 data class TaskDialogState(
     val initialDate: String,
     val initialTime: String,
     val editingTask: TaskEntity? = null,
-    val capturedGeneration: Long? = null
-)
+    val capturedGeneration: Long? = null,
+    val sessionId: String = UUID.randomUUID().toString(),
+    val isEditMode: Boolean = editingTask != null,
+    val editingTaskId: Long? = editingTask?.id,
+    val editingTaskCreatedAt: Long? = editingTask?.createdAt,
+    val draft: TaskDraft = TaskDraft(
+        scheduledDate = initialDate,
+        scheduledTime = initialTime,
+        endTimeText = TaskEditorDraftDefaults.defaultEndTimeFor(initialTime, 60)
+    ),
+    val baselineDraft: TaskDraft = draft,
+    val showDatePicker: Boolean = false,
+    val showStartTimePicker: Boolean = false,
+    val showEndTimePicker: Boolean = false,
+    val showDiscardConfirmation: Boolean = false,
+    val awaitingGenerationRebind: Boolean = false,
+    val isEditingTaskMissing: Boolean = false,
+    val isSaving: Boolean = false,
+    val validationErrors: List<String> = emptyList(),
+    val persistenceError: String? = null
+) {
+    val isDirty: Boolean get() = draft != baselineDraft
+}
+
+private object TaskEditorDraftDefaults {
+    fun defaultEndTimeFor(startTime: String, durationMinutes: Int): String {
+        val baseComponents = TaskPlannerManager.parseTimeComponents(startTime) ?: (8 to 0)
+        val totalEndMins = (baseComponents.first * 60 + baseComponents.second + durationMinutes)
+            .coerceAtMost(23 * 60 + 59)
+        return TaskPlannerManager.formatTime(totalEndMins / 60, totalEndMins % 60)
+    }
+}
 
 data class StudyUiSnapshotState(
     val snapshotState: VersionedSnapshotState = VersionedSnapshotState.Loading,
@@ -205,6 +272,7 @@ class StudyViewModel internal constructor(
                     if (previous == null || state.snapshot.generation >= previous.generation) {
                         _lastValidSnapshot.value = state.snapshot
                         rebindRestoredPomodoroIfNeeded(state.snapshot)
+                        rebindRestoredTaskDialogIfNeeded(state.snapshot)
                         if (previous != null && state.snapshot.generation > previous.generation) {
                             clearObsoletePreImportFailedChatState(state.snapshot.generation)
                         }
@@ -415,6 +483,8 @@ class StudyViewModel internal constructor(
     private var currentPomodoroSessionId: String? = null
     private var lastCommittedPomodoroSessionId: String? = null
     private var savedPomodoroTaskFingerprint: PomodoroTaskFingerprint? = null
+    private var savedTaskDialogFingerprint: TaskDialogFingerprint? = null
+    private var saveTaskJob: Job? = null
     private var awaitingPomodoroGenerationRebind: Boolean = false
     private var pomodoroTargetElapsedRealtimeMs: Long? = null
     private var finishPomodoroJob: Job? = null
@@ -448,6 +518,7 @@ class StudyViewModel internal constructor(
 
     init {
         restorePomodoroFromSavedState()
+        restoreTaskDialogFromSavedState()
         if (autoInitialize) {
             ensureStartupInitialized()
         }
@@ -649,61 +720,533 @@ class StudyViewModel internal constructor(
         date: String,
         time: String?
     ) {
+        val defaultSubjectId = _lastValidSnapshot.value?.subjects?.firstOrNull()?.id ?: "physics"
         val state = resolveCreateDialogState(
             currentSelectedDate = _selectedDate.value,
             currentSelectedTime = _selectedSlotTime.value,
             requestedDate = date,
-            requestedTime = time
+            requestedTime = time,
+            defaultSubjectId = defaultSubjectId
         ).copy(capturedGeneration = capturedGeneration)
+        savedTaskDialogFingerprint = null
+        saveTaskJob?.cancel()
+        saveTaskJob = null
         _selectedDate.value = state.initialDate
         _selectedSlotTime.value = state.initialTime
         _taskDialogState.value = state
+        persistTaskDialogState(state)
     }
 
     fun openEditTaskDialog(task: TaskEntity, expectedGeneration: Long) {
         val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
-        _taskDialogState.value = resolveEditDialogState(
+        val state = resolveEditDialogState(
             task = task,
             fallbackDate = _selectedDate.value,
             fallbackTime = _selectedSlotTime.value
         ).copy(capturedGeneration = readySnapshot.generation)
+        savedTaskDialogFingerprint = TaskDialogFingerprint.from(task)
+        saveTaskJob?.cancel()
+        saveTaskJob = null
+        _taskDialogState.value = state
+        persistTaskDialogState(state)
     }
 
     fun dismissTaskDialog() {
-        _taskDialogState.value = null
+        requestDismissTaskDialog()
+    }
+
+    fun requestDismissTaskDialog() {
+        val dialogState = _taskDialogState.value ?: return
+        if (dialogState.isSaving) return
+        if (dialogState.isDirty) {
+            _taskDialogState.value = dialogState.copy(showDiscardConfirmation = true)
+        } else {
+            clearTaskDialogState()
+        }
+    }
+
+    fun cancelDiscardTaskDialog() {
+        val dialogState = _taskDialogState.value ?: return
+        if (!dialogState.showDiscardConfirmation) return
+        _taskDialogState.value = dialogState.copy(showDiscardConfirmation = false)
+    }
+
+    fun confirmDiscardTaskDialog() {
+        val dialogState = _taskDialogState.value ?: return
+        if (dialogState.isSaving) return
+        clearTaskDialogState()
+    }
+
+    fun updateTaskDraftTitle(value: String) {
+        updateTaskDraft(clearValidation = true) { it.copy(title = value) }
+    }
+
+    fun updateTaskDraftDescription(value: String) {
+        updateTaskDraft { it.copy(description = value) }
+    }
+
+    fun updateTaskDraftSubject(subjectId: String) {
+        updateTaskDraft(clearValidation = true) { it.copy(subjectId = subjectId) }
+    }
+
+    fun updateTaskDraftType(taskType: String) {
+        updateTaskDraft(clearValidation = true) { it.copy(taskType = taskType) }
+    }
+
+    fun updateTaskDraftPriority(priority: String) {
+        updateTaskDraft(clearValidation = true) { it.copy(priority = priority) }
+    }
+
+    fun updateTaskDraftDate(date: String) {
+        updateTaskDraft(clearValidation = true) { it.copy(scheduledDate = date) }
+    }
+
+    fun updateTaskDraftStartTime(time: String) {
+        updateTaskDraft(clearValidation = true) { it.copy(scheduledTime = time) }
+    }
+
+    fun updateTaskDraftDuration(input: String) {
+        val sanitized = input.filter { it.isDigit() }.take(4)
+        updateTaskDraft(clearValidation = true) { it.copy(durationText = sanitized) }
+    }
+
+    fun toggleTaskDraftEndTimeRange() {
+        updateTaskDraft(clearValidation = true) { it.copy(useEndTimeRange = !it.useEndTimeRange) }
+    }
+
+    fun updateTaskDraftEndTime(time: String) {
+        updateTaskDraft(clearValidation = true) { it.copy(endTimeText = time) }
+    }
+
+    fun setTaskDatePickerVisible(visible: Boolean) {
+        updateTaskPickerState { it.copy(showDatePicker = visible) }
+    }
+
+    fun setTaskStartTimePickerVisible(visible: Boolean) {
+        updateTaskPickerState { it.copy(showStartTimePicker = visible) }
+    }
+
+    fun setTaskEndTimePickerVisible(visible: Boolean) {
+        updateTaskPickerState { it.copy(showEndTimePicker = visible) }
+    }
+
+    private fun updateTaskDraft(
+        clearValidation: Boolean = false,
+        transform: (TaskDraft) -> TaskDraft
+    ) {
+        val dialogState = _taskDialogState.value ?: return
+        if (dialogState.isSaving) return
+        val nextDraft = transform(dialogState.draft)
+        val nextState = dialogState.copy(
+            draft = nextDraft,
+            validationErrors = if (clearValidation) emptyList() else dialogState.validationErrors,
+            persistenceError = null
+        )
+        _taskDialogState.value = nextState
+        persistTaskDialogState(nextState)
+    }
+
+    private fun updateTaskPickerState(transform: (TaskDialogState) -> TaskDialogState) {
+        val dialogState = _taskDialogState.value ?: return
+        if (dialogState.isSaving) return
+        val nextState = transform(dialogState)
+        _taskDialogState.value = nextState
+        persistTaskDialogState(nextState)
+    }
+
+    fun submitTaskDialog() {
+        val dialogState = _taskDialogState.value ?: return
+        if (dialogState.isSaving) return
+        val draft = dialogState.draft
+        val mins = draft.durationText.toIntOrNull() ?: 0
+        val result = TaskPlannerManager.validateTaskInput(
+            title = draft.title,
+            description = draft.description,
+            subjectId = draft.subjectId,
+            taskType = draft.taskType,
+            priority = draft.priority,
+            scheduledDate = draft.scheduledDate,
+            scheduledStartTime = draft.scheduledTime,
+            estimatedMinutes = mins,
+            endTime = if (draft.useEndTimeRange) draft.endTimeText else null
+        )
+        when (result) {
+            is TaskValidationResult.Valid -> saveTaskFromDialog(result)
+            is TaskValidationResult.Invalid -> {
+                _taskDialogState.value = dialogState.copy(
+                    validationErrors = result.errors,
+                    persistenceError = null
+                )
+            }
+        }
     }
 
     fun saveTaskFromDialog(valid: TaskValidationResult.Valid) {
         val dialogState = _taskDialogState.value ?: return
-        val capturedGeneration = dialogState.capturedGeneration
-        _taskDialogState.value = null
-        if (capturedGeneration == null) {
-            (versionedSnapshotState.value as? VersionedSnapshotState.SuppressedImportInProgress)?.let { suppressed ->
-                publishMutationRejection(MutationResult.Rejected.ImportInProgress(suppressed.phase))
-            }
+        if (dialogState.isSaving || saveTaskJob?.isActive == true) return
+        if (dialogState.isEditingTaskMissing) {
+            _taskDialogState.value = dialogState.copy(
+                persistenceError = "This task is no longer available. Close this dialog to continue."
+            )
             return
         }
-        val currentEditing = dialogState.editingTask
+        if (dialogState.awaitingGenerationRebind) {
+            _taskDialogState.value = dialogState.copy(
+                persistenceError = "Waiting for the latest study data before saving. Please try again."
+            )
+            return
+        }
+        val capturedGeneration = dialogState.capturedGeneration
+        if (capturedGeneration == null) {
+            val suppressed = versionedSnapshotState.value as? VersionedSnapshotState.SuppressedImportInProgress
+            val activePhase = suppressed?.phase ?: repository.importPhase.value.takeIf { it != ImportPhase.IDLE }
+            if (activePhase != null) {
+                publishMutationRejection(MutationResult.Rejected.ImportInProgress(activePhase))
+            }
+            _taskDialogState.value = dialogState.copy(
+                persistenceError = if (activePhase != null) {
+                    formatTaskSaveRejectionMessage(MutationResult.Rejected.ImportInProgress(activePhase))
+                } else {
+                    "Study data is not ready yet. Your draft has been kept."
+                }
+            )
+            return
+        }
+        val isEditMode = dialogState.isEditMode
+        val editingTaskId = dialogState.editingTaskId ?: dialogState.editingTask?.id
+        val editingTaskCreatedAt = dialogState.editingTaskCreatedAt ?: dialogState.editingTask?.createdAt
+        if (isEditMode && editingTaskId == null) {
+            _taskDialogState.value = dialogState.copy(
+                isEditingTaskMissing = true,
+                persistenceError = "This task is no longer available. Close this dialog to continue."
+            )
+            return
+        }
 
-        viewModelScope.launch {
-            val result = if (currentEditing != null) {
-                repository.updateTask(
-                    TaskPlannerManager.applyTaskEdit(currentEditing, valid),
-                    expectedGeneration = capturedGeneration
-                )
-            } else {
-                repository.addTask(
-                    TaskPlannerManager.buildNewTask(valid),
-                    expectedGeneration = capturedGeneration
-                )
+        val activeSessionId = dialogState.sessionId
+        _taskDialogState.value = dialogState.copy(
+            isSaving = true,
+            validationErrors = emptyList(),
+            persistenceError = null,
+            showDiscardConfirmation = false
+        )
+
+        saveTaskJob = viewModelScope.launch {
+            val thisJob = currentCoroutineContext()[Job]
+            try {
+                if (isEditMode && editingTaskId != null) {
+                    val result = repository.applyTaskEdit(
+                        taskId = editingTaskId,
+                        valid = valid,
+                        expectedGeneration = capturedGeneration,
+                        expectedCreatedAt = editingTaskCreatedAt
+                    )
+                    when (result) {
+                        is MutationResult.Success -> {
+                            when (result.value) {
+                                is BacklogRecoveryManager.TaskEditResult.Updated -> {
+                                    _selectedDate.value = valid.scheduledDate
+                                    _selectedSlotTime.value = valid.scheduledStartTime
+                                    recordMutationOutcome(result)
+                                    if (_taskDialogState.value?.sessionId == activeSessionId) {
+                                        clearTaskDialogState(cancelActiveJob = false)
+                                    }
+                                }
+                                is BacklogRecoveryManager.TaskEditResult.TaskNotFound -> {
+                                    val current = _taskDialogState.value
+                                    if (current?.sessionId == activeSessionId) {
+                                        savedTaskDialogFingerprint = null
+                                        _taskDialogState.value = current.copy(
+                                            isSaving = false,
+                                            isEditingTaskMissing = true,
+                                            editingTask = null,
+                                            persistenceError = "This task was deleted or replaced. Your changes were not saved."
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        is MutationResult.Rejected -> {
+                            recordMutationOutcome(result)
+                            val current = _taskDialogState.value
+                            if (current?.sessionId == activeSessionId) {
+                                _taskDialogState.value = current.copy(
+                                    isSaving = false,
+                                    persistenceError = formatTaskSaveRejectionMessage(result)
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    val result = repository.addTask(
+                        TaskPlannerManager.buildNewTask(valid),
+                        expectedGeneration = capturedGeneration
+                    )
+                    when (result) {
+                        is MutationResult.Success -> {
+                            _selectedDate.value = valid.scheduledDate
+                            _selectedSlotTime.value = valid.scheduledStartTime
+                            recordMutationOutcome(result)
+                            if (_taskDialogState.value?.sessionId == activeSessionId) {
+                                clearTaskDialogState(cancelActiveJob = false)
+                            }
+                        }
+                        is MutationResult.Rejected -> {
+                            recordMutationOutcome(result)
+                            val current = _taskDialogState.value
+                            if (current?.sessionId == activeSessionId) {
+                                _taskDialogState.value = current.copy(
+                                    isSaving = false,
+                                    persistenceError = formatTaskSaveRejectionMessage(result)
+                                )
+                            }
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                val current = _taskDialogState.value
+                if (current?.sessionId == activeSessionId) {
+                    _taskDialogState.value = current.copy(isSaving = false)
+                }
+                throw ce
+            } catch (t: Throwable) {
+                if (isFatalJvmError(t)) throw t
+                val current = _taskDialogState.value
+                if (current?.sessionId == activeSessionId) {
+                    val detail = t.message?.trim()?.takeIf { it.isNotEmpty() }
+                    _taskDialogState.value = current.copy(
+                        isSaving = false,
+                        persistenceError = if (detail != null) {
+                            "Could not save task: $detail"
+                        } else {
+                            "Could not save task. Your draft has been kept."
+                        }
+                    )
+                }
+            } finally {
+                if (saveTaskJob === thisJob) {
+                    saveTaskJob = null
+                }
+                val current = _taskDialogState.value
+                if (current?.sessionId == activeSessionId && current.isSaving) {
+                    _taskDialogState.value = current.copy(isSaving = false)
+                }
             }
-            if (result is MutationResult.Success) {
-                _selectedDate.value = valid.scheduledDate
-                _selectedSlotTime.value = valid.scheduledStartTime
-            }
-            recordMutationOutcome(result)
         }
     }
+
+    private fun clearTaskDialogState(cancelActiveJob: Boolean = true) {
+        if (cancelActiveJob) {
+            saveTaskJob?.cancel()
+            saveTaskJob = null
+        }
+        savedTaskDialogFingerprint = null
+        _taskDialogState.value = null
+        removeTaskDialogSavedState()
+    }
+
+    private fun persistTaskDialogState(state: TaskDialogState) {
+        savedStateHandle[KEY_TASK_DIALOG_OPEN] = true
+        savedStateHandle[KEY_TASK_DIALOG_SESSION_ID] = state.sessionId
+        savedStateHandle[KEY_TASK_DIALOG_INITIAL_DATE] = state.initialDate
+        savedStateHandle[KEY_TASK_DIALOG_INITIAL_TIME] = state.initialTime
+        savedStateHandle[KEY_TASK_DIALOG_IS_EDIT_MODE] = state.isEditMode
+        val fingerprint = savedTaskDialogFingerprint
+        if (state.isEditMode && fingerprint != null) {
+            savedStateHandle[KEY_TASK_DIALOG_EDIT_ID] = fingerprint.id
+            savedStateHandle[KEY_TASK_DIALOG_EDIT_CREATED_AT] = fingerprint.createdAt
+            savedStateHandle[KEY_TASK_DIALOG_EDIT_INITIAL_TITLE] = fingerprint.initialTitle
+            savedStateHandle[KEY_TASK_DIALOG_EDIT_INITIAL_SUBJECT_ID] = fingerprint.initialSubjectId
+        } else {
+            savedStateHandle.remove<Long>(KEY_TASK_DIALOG_EDIT_ID)
+            savedStateHandle.remove<Long>(KEY_TASK_DIALOG_EDIT_CREATED_AT)
+            savedStateHandle.remove<String>(KEY_TASK_DIALOG_EDIT_INITIAL_TITLE)
+            savedStateHandle.remove<String>(KEY_TASK_DIALOG_EDIT_INITIAL_SUBJECT_ID)
+        }
+        savedStateHandle[KEY_TASK_DRAFT_TITLE] = state.draft.title
+        savedStateHandle[KEY_TASK_DRAFT_DESC] = state.draft.description
+        savedStateHandle[KEY_TASK_DRAFT_SUBJECT_ID] = state.draft.subjectId
+        savedStateHandle[KEY_TASK_DRAFT_TYPE] = state.draft.taskType
+        savedStateHandle[KEY_TASK_DRAFT_PRIORITY] = state.draft.priority
+        savedStateHandle[KEY_TASK_DRAFT_DATE] = state.draft.scheduledDate
+        savedStateHandle[KEY_TASK_DRAFT_TIME] = state.draft.scheduledTime
+        savedStateHandle[KEY_TASK_DRAFT_DURATION] = state.draft.durationText
+        savedStateHandle[KEY_TASK_DRAFT_USE_END_TIME] = state.draft.useEndTimeRange
+        savedStateHandle[KEY_TASK_DRAFT_END_TIME] = state.draft.endTimeText
+
+        savedStateHandle[KEY_TASK_BASE_TITLE] = state.baselineDraft.title
+        savedStateHandle[KEY_TASK_BASE_DESC] = state.baselineDraft.description
+        savedStateHandle[KEY_TASK_BASE_SUBJECT_ID] = state.baselineDraft.subjectId
+        savedStateHandle[KEY_TASK_BASE_TYPE] = state.baselineDraft.taskType
+        savedStateHandle[KEY_TASK_BASE_PRIORITY] = state.baselineDraft.priority
+        savedStateHandle[KEY_TASK_BASE_DATE] = state.baselineDraft.scheduledDate
+        savedStateHandle[KEY_TASK_BASE_TIME] = state.baselineDraft.scheduledTime
+        savedStateHandle[KEY_TASK_BASE_DURATION] = state.baselineDraft.durationText
+        savedStateHandle[KEY_TASK_BASE_USE_END_TIME] = state.baselineDraft.useEndTimeRange
+        savedStateHandle[KEY_TASK_BASE_END_TIME] = state.baselineDraft.endTimeText
+
+        savedStateHandle[KEY_TASK_SHOW_DATE_PICKER] = state.showDatePicker
+        savedStateHandle[KEY_TASK_SHOW_START_TIME_PICKER] = state.showStartTimePicker
+        savedStateHandle[KEY_TASK_SHOW_END_TIME_PICKER] = state.showEndTimePicker
+    }
+
+    private fun removeTaskDialogSavedState() {
+        TASK_DIALOG_SAVED_STATE_KEYS.forEach { key ->
+            savedStateHandle.remove<Any>(key)
+        }
+    }
+
+    private fun restoreTaskDialogFromSavedState() {
+        if (savedStateHandle.get<Boolean>(KEY_TASK_DIALOG_OPEN) != true) return
+        val sessionId = savedStateHandle.get<String>(KEY_TASK_DIALOG_SESSION_ID)
+            ?.takeIf { it.isNotBlank() }
+            ?: UUID.randomUUID().toString()
+        val initialDate = savedStateHandle.get<String>(KEY_TASK_DIALOG_INITIAL_DATE)
+            ?.takeIf { it.isNotBlank() }
+            ?: _selectedDate.value
+        val initialTime = savedStateHandle.get<String>(KEY_TASK_DIALOG_INITIAL_TIME)
+            ?.takeIf { it.isNotBlank() }
+            ?: _selectedSlotTime.value
+        val isEditMode = savedStateHandle.get<Boolean>(KEY_TASK_DIALOG_IS_EDIT_MODE) ?: false
+        val editId = savedStateHandle.get<Long>(KEY_TASK_DIALOG_EDIT_ID)
+        val editCreatedAt = savedStateHandle.get<Long>(KEY_TASK_DIALOG_EDIT_CREATED_AT)
+        val editInitialTitle = savedStateHandle.get<String>(KEY_TASK_DIALOG_EDIT_INITIAL_TITLE).orEmpty()
+        val editInitialSubject = savedStateHandle.get<String>(KEY_TASK_DIALOG_EDIT_INITIAL_SUBJECT_ID).orEmpty()
+        val restoredFingerprint = if (isEditMode && editId != null && editCreatedAt != null) {
+            TaskDialogFingerprint(
+                id = editId,
+                createdAt = editCreatedAt,
+                initialTitle = editInitialTitle,
+                initialSubjectId = editInitialSubject
+            )
+        } else {
+            null
+        }
+        val missingIdentity = isEditMode && restoredFingerprint == null
+
+        val defaultEndTime = TaskEditorDraftDefaults.defaultEndTimeFor(initialTime, 60)
+        val restoredDraft = TaskDraft(
+            title = savedStateHandle.get<String>(KEY_TASK_DRAFT_TITLE).orEmpty(),
+            description = savedStateHandle.get<String>(KEY_TASK_DRAFT_DESC).orEmpty(),
+            subjectId = savedStateHandle.get<String>(KEY_TASK_DRAFT_SUBJECT_ID)
+                ?.takeIf { it.isNotBlank() }
+                ?: "physics",
+            taskType = savedStateHandle.get<String>(KEY_TASK_DRAFT_TYPE)
+                ?.takeIf { it.isNotBlank() }
+                ?: "PROBLEM_SOLVING",
+            priority = savedStateHandle.get<String>(KEY_TASK_DRAFT_PRIORITY)
+                ?.takeIf { it.isNotBlank() }
+                ?: "MEDIUM",
+            scheduledDate = savedStateHandle.get<String>(KEY_TASK_DRAFT_DATE)
+                ?.takeIf { it.isNotBlank() }
+                ?: initialDate,
+            scheduledTime = savedStateHandle.get<String>(KEY_TASK_DRAFT_TIME)
+                ?.takeIf { it.isNotBlank() }
+                ?: initialTime,
+            durationText = savedStateHandle.get<String>(KEY_TASK_DRAFT_DURATION) ?: "60",
+            useEndTimeRange = savedStateHandle.get<Boolean>(KEY_TASK_DRAFT_USE_END_TIME) ?: false,
+            endTimeText = savedStateHandle.get<String>(KEY_TASK_DRAFT_END_TIME)
+                ?.takeIf { it.isNotBlank() }
+                ?: defaultEndTime
+        )
+        val restoredBaseline = TaskDraft(
+            title = savedStateHandle.get<String>(KEY_TASK_BASE_TITLE) ?: restoredDraft.title,
+            description = savedStateHandle.get<String>(KEY_TASK_BASE_DESC) ?: restoredDraft.description,
+            subjectId = savedStateHandle.get<String>(KEY_TASK_BASE_SUBJECT_ID)
+                ?.takeIf { it.isNotBlank() }
+                ?: restoredDraft.subjectId,
+            taskType = savedStateHandle.get<String>(KEY_TASK_BASE_TYPE)
+                ?.takeIf { it.isNotBlank() }
+                ?: restoredDraft.taskType,
+            priority = savedStateHandle.get<String>(KEY_TASK_BASE_PRIORITY)
+                ?.takeIf { it.isNotBlank() }
+                ?: restoredDraft.priority,
+            scheduledDate = savedStateHandle.get<String>(KEY_TASK_BASE_DATE)
+                ?.takeIf { it.isNotBlank() }
+                ?: restoredDraft.scheduledDate,
+            scheduledTime = savedStateHandle.get<String>(KEY_TASK_BASE_TIME)
+                ?.takeIf { it.isNotBlank() }
+                ?: restoredDraft.scheduledTime,
+            durationText = savedStateHandle.get<String>(KEY_TASK_BASE_DURATION) ?: restoredDraft.durationText,
+            useEndTimeRange = savedStateHandle.get<Boolean>(KEY_TASK_BASE_USE_END_TIME)
+                ?: restoredDraft.useEndTimeRange,
+            endTimeText = savedStateHandle.get<String>(KEY_TASK_BASE_END_TIME)
+                ?.takeIf { it.isNotBlank() }
+                ?: restoredDraft.endTimeText
+        )
+
+        savedTaskDialogFingerprint = restoredFingerprint
+        _taskDialogState.value = TaskDialogState(
+            initialDate = initialDate,
+            initialTime = initialTime,
+            editingTask = null,
+            capturedGeneration = null,
+            sessionId = sessionId,
+            isEditMode = isEditMode,
+            editingTaskId = restoredFingerprint?.id,
+            editingTaskCreatedAt = restoredFingerprint?.createdAt,
+            draft = restoredDraft,
+            baselineDraft = restoredBaseline,
+            showDatePicker = savedStateHandle.get<Boolean>(KEY_TASK_SHOW_DATE_PICKER) ?: false,
+            showStartTimePicker = savedStateHandle.get<Boolean>(KEY_TASK_SHOW_START_TIME_PICKER) ?: false,
+            showEndTimePicker = savedStateHandle.get<Boolean>(KEY_TASK_SHOW_END_TIME_PICKER) ?: false,
+            showDiscardConfirmation = false,
+            awaitingGenerationRebind = !missingIdentity,
+            isEditingTaskMissing = missingIdentity,
+            isSaving = false,
+            validationErrors = emptyList(),
+            persistenceError = if (missingIdentity) {
+                "This task is no longer available. Close this dialog to continue."
+            } else {
+                null
+            }
+        )
+    }
+
+    private fun rebindRestoredTaskDialogIfNeeded(snapshot: VersionedStudySnapshot) {
+        val current = _taskDialogState.value ?: return
+        if (!current.awaitingGenerationRebind) return
+        if (current.isEditMode) {
+            val fingerprint = savedTaskDialogFingerprint
+            val matchedTask = fingerprint?.let { fp ->
+                snapshot.tasks.firstOrNull { candidate -> fp.matches(candidate) }
+            }
+            if (matchedTask != null) {
+                _taskDialogState.value = current.copy(
+                    editingTask = matchedTask,
+                    editingTaskId = matchedTask.id,
+                    editingTaskCreatedAt = matchedTask.createdAt,
+                    capturedGeneration = snapshot.generation,
+                    awaitingGenerationRebind = false,
+                    isEditingTaskMissing = false,
+                    persistenceError = null
+                )
+            } else {
+                savedTaskDialogFingerprint = null
+                _taskDialogState.value = current.copy(
+                    editingTask = null,
+                    capturedGeneration = null,
+                    awaitingGenerationRebind = false,
+                    isEditingTaskMissing = true,
+                    persistenceError = "This task is no longer available. Close this dialog to continue."
+                )
+            }
+        } else {
+            _taskDialogState.value = current.copy(
+                capturedGeneration = snapshot.generation,
+                awaitingGenerationRebind = false,
+                persistenceError = null
+            )
+        }
+    }
+
+    private fun formatTaskSaveRejectionMessage(rejection: MutationResult.Rejected): String =
+        when (rejection) {
+            is MutationResult.Rejected.ImportInProgress ->
+                "Cannot save while a backup import is in progress. Your draft has been kept."
+            is MutationResult.Rejected.StaleGeneration ->
+                "Study data changed after this dialog opened. Your draft has been kept; please close and reopen to retry."
+        }
 
     fun saveOnboarding(
         displayName: String,
@@ -1940,7 +2483,7 @@ class StudyViewModel internal constructor(
         synchronized(chatStateLock) {
             resetAiChatStateLocked()
         }
-        _taskDialogState.value = null
+        clearTaskDialogState()
         _generatedRecoveryPlan.value = null
         _generatedRecoveryPlanGeneration = null
         _backlogCommitResult.value = null
@@ -1956,7 +2499,7 @@ class StudyViewModel internal constructor(
     fun requestImportLaunch(): Boolean {
         if (isCleared.get() || isExportBusy() || isImportExecutionOrStagingActive()) return false
         launchStagedFileCleanup(extractSessionPreview(_importUiState.value))
-        _taskDialogState.value = null
+        clearTaskDialogState()
         _importUiState.value = StudyImportUiState.SelectingFile
         return true
     }
@@ -2008,7 +2551,7 @@ class StudyViewModel internal constructor(
         }
 
         val capturedBaseline = currentReadySnapshot()?.generation
-        _taskDialogState.value = null
+        clearTaskDialogState()
         _importUiState.value = StudyImportUiState.StagingAndValidating(baselineGeneration = capturedBaseline)
 
         val cancelFlag = AtomicBoolean(false)
@@ -2601,7 +3144,8 @@ class StudyViewModel internal constructor(
             currentSelectedDate: String,
             currentSelectedTime: String,
             requestedDate: String,
-            requestedTime: String?
+            requestedTime: String?,
+            defaultSubjectId: String = "physics"
         ): TaskDialogState {
             val resolvedDate = if (runCatching { LocalDate.parse(requestedDate.trim()) }.isSuccess) {
                 requestedDate.trim()
@@ -2609,10 +3153,25 @@ class StudyViewModel internal constructor(
                 currentSelectedDate
             }
             val resolvedTime = TaskPlannerManager.normalizeTimeOrNull(requestedTime) ?: currentSelectedTime
+            val initialDraft = TaskDraft(
+                title = "",
+                description = "",
+                subjectId = defaultSubjectId.ifBlank { "physics" },
+                taskType = "PROBLEM_SOLVING",
+                priority = "MEDIUM",
+                scheduledDate = resolvedDate,
+                scheduledTime = resolvedTime,
+                durationText = "60",
+                useEndTimeRange = false,
+                endTimeText = TaskEditorDraftDefaults.defaultEndTimeFor(resolvedTime, 60)
+            )
             return TaskDialogState(
                 initialDate = resolvedDate,
                 initialTime = resolvedTime,
-                editingTask = null
+                editingTask = null,
+                isEditMode = false,
+                draft = initialDraft,
+                baselineDraft = initialDraft
             )
         }
 
@@ -2630,10 +3189,27 @@ class StudyViewModel internal constructor(
                 task.scheduledStartTime,
                 fallbackTime
             )
+            val initialDraft = TaskDraft(
+                title = task.title,
+                description = task.description,
+                subjectId = task.subjectId.ifBlank { "physics" },
+                taskType = task.taskType,
+                priority = task.priority,
+                scheduledDate = resolvedDate,
+                scheduledTime = resolvedTime,
+                durationText = task.estimatedMinutes.toString(),
+                useEndTimeRange = false,
+                endTimeText = TaskEditorDraftDefaults.defaultEndTimeFor(resolvedTime, task.estimatedMinutes)
+            )
             return TaskDialogState(
                 initialDate = resolvedDate,
                 initialTime = resolvedTime,
-                editingTask = task
+                editingTask = task,
+                isEditMode = true,
+                editingTaskId = task.id,
+                editingTaskCreatedAt = task.createdAt,
+                draft = initialDraft,
+                baselineDraft = initialDraft
             )
         }
 
@@ -2669,6 +3245,74 @@ class StudyViewModel internal constructor(
         private const val KEY_POMO_TASK_TITLE = "pomodoro_task_title"
         private const val KEY_POMO_TASK_SUBJECT_ID = "pomodoro_task_subject_id"
         private const val KEY_POMO_TASK_CREATED_AT = "pomodoro_task_created_at"
+
+        private const val KEY_TASK_DIALOG_OPEN = "task_dialog_open"
+        private const val KEY_TASK_DIALOG_SESSION_ID = "task_dialog_session_id"
+        private const val KEY_TASK_DIALOG_INITIAL_DATE = "task_dialog_initial_date"
+        private const val KEY_TASK_DIALOG_INITIAL_TIME = "task_dialog_initial_time"
+        private const val KEY_TASK_DIALOG_IS_EDIT_MODE = "task_dialog_is_edit_mode"
+        private const val KEY_TASK_DIALOG_EDIT_ID = "task_dialog_edit_id"
+        private const val KEY_TASK_DIALOG_EDIT_CREATED_AT = "task_dialog_edit_created_at"
+        private const val KEY_TASK_DIALOG_EDIT_INITIAL_TITLE = "task_dialog_edit_initial_title"
+        private const val KEY_TASK_DIALOG_EDIT_INITIAL_SUBJECT_ID = "task_dialog_edit_initial_subject_id"
+        private const val KEY_TASK_DRAFT_TITLE = "task_draft_title"
+        private const val KEY_TASK_DRAFT_DESC = "task_draft_desc"
+        private const val KEY_TASK_DRAFT_SUBJECT_ID = "task_draft_subject_id"
+        private const val KEY_TASK_DRAFT_TYPE = "task_draft_type"
+        private const val KEY_TASK_DRAFT_PRIORITY = "task_draft_priority"
+        private const val KEY_TASK_DRAFT_DATE = "task_draft_date"
+        private const val KEY_TASK_DRAFT_TIME = "task_draft_time"
+        private const val KEY_TASK_DRAFT_DURATION = "task_draft_duration"
+        private const val KEY_TASK_DRAFT_USE_END_TIME = "task_draft_use_end_time"
+        private const val KEY_TASK_DRAFT_END_TIME = "task_draft_end_time"
+        private const val KEY_TASK_BASE_TITLE = "task_base_title"
+        private const val KEY_TASK_BASE_DESC = "task_base_desc"
+        private const val KEY_TASK_BASE_SUBJECT_ID = "task_base_subject_id"
+        private const val KEY_TASK_BASE_TYPE = "task_base_type"
+        private const val KEY_TASK_BASE_PRIORITY = "task_base_priority"
+        private const val KEY_TASK_BASE_DATE = "task_base_date"
+        private const val KEY_TASK_BASE_TIME = "task_base_time"
+        private const val KEY_TASK_BASE_DURATION = "task_base_duration"
+        private const val KEY_TASK_BASE_USE_END_TIME = "task_base_use_end_time"
+        private const val KEY_TASK_BASE_END_TIME = "task_base_end_time"
+        private const val KEY_TASK_SHOW_DATE_PICKER = "task_show_date_picker"
+        private const val KEY_TASK_SHOW_START_TIME_PICKER = "task_show_start_time_picker"
+        private const val KEY_TASK_SHOW_END_TIME_PICKER = "task_show_end_time_picker"
+
+        private val TASK_DIALOG_SAVED_STATE_KEYS = listOf(
+            KEY_TASK_DIALOG_OPEN,
+            KEY_TASK_DIALOG_SESSION_ID,
+            KEY_TASK_DIALOG_INITIAL_DATE,
+            KEY_TASK_DIALOG_INITIAL_TIME,
+            KEY_TASK_DIALOG_IS_EDIT_MODE,
+            KEY_TASK_DIALOG_EDIT_ID,
+            KEY_TASK_DIALOG_EDIT_CREATED_AT,
+            KEY_TASK_DIALOG_EDIT_INITIAL_TITLE,
+            KEY_TASK_DIALOG_EDIT_INITIAL_SUBJECT_ID,
+            KEY_TASK_DRAFT_TITLE,
+            KEY_TASK_DRAFT_DESC,
+            KEY_TASK_DRAFT_SUBJECT_ID,
+            KEY_TASK_DRAFT_TYPE,
+            KEY_TASK_DRAFT_PRIORITY,
+            KEY_TASK_DRAFT_DATE,
+            KEY_TASK_DRAFT_TIME,
+            KEY_TASK_DRAFT_DURATION,
+            KEY_TASK_DRAFT_USE_END_TIME,
+            KEY_TASK_DRAFT_END_TIME,
+            KEY_TASK_BASE_TITLE,
+            KEY_TASK_BASE_DESC,
+            KEY_TASK_BASE_SUBJECT_ID,
+            KEY_TASK_BASE_TYPE,
+            KEY_TASK_BASE_PRIORITY,
+            KEY_TASK_BASE_DATE,
+            KEY_TASK_BASE_TIME,
+            KEY_TASK_BASE_DURATION,
+            KEY_TASK_BASE_USE_END_TIME,
+            KEY_TASK_BASE_END_TIME,
+            KEY_TASK_SHOW_DATE_PICKER,
+            KEY_TASK_SHOW_START_TIME_PICKER,
+            KEY_TASK_SHOW_END_TIME_PICKER
+        )
 
         internal fun ceilMillisToSeconds(remainingMs: Long): Int {
             if (remainingMs <= 0L) return 0

@@ -796,11 +796,24 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
     taskDialogState?.let { dialogState ->
         TaskEditorDialog(
             subjects = snapshot.subjects,
-            initialDate = dialogState.initialDate,
-            initialTime = dialogState.initialTime,
-            editingTask = dialogState.editingTask,
-            onDismiss = { viewModel.dismissTaskDialog() },
-            onConfirm = { valid -> viewModel.saveTaskFromDialog(valid) }
+            state = dialogState,
+            onTitleChange = viewModel::updateTaskDraftTitle,
+            onDescriptionChange = viewModel::updateTaskDraftDescription,
+            onSubjectChange = viewModel::updateTaskDraftSubject,
+            onTaskTypeChange = viewModel::updateTaskDraftType,
+            onPriorityChange = viewModel::updateTaskDraftPriority,
+            onDateChange = viewModel::updateTaskDraftDate,
+            onStartTimeChange = viewModel::updateTaskDraftStartTime,
+            onDurationChange = viewModel::updateTaskDraftDuration,
+            onToggleEndTimeRange = viewModel::toggleTaskDraftEndTimeRange,
+            onEndTimeChange = viewModel::updateTaskDraftEndTime,
+            onDatePickerVisibleChange = viewModel::setTaskDatePickerVisible,
+            onStartTimePickerVisibleChange = viewModel::setTaskStartTimePickerVisible,
+            onEndTimePickerVisibleChange = viewModel::setTaskEndTimePickerVisible,
+            onDismissRequest = viewModel::requestDismissTaskDialog,
+            onCancelDiscard = viewModel::cancelDiscardTaskDialog,
+            onConfirmDiscard = viewModel::confirmDiscardTaskDialog,
+            onSubmit = viewModel::submitTaskDialog
         )
     }
 

@@ -362,6 +362,22 @@ class StudyRepository internal constructor(
         }
     }
 
+    suspend fun applyTaskEdit(
+        taskId: Long,
+        valid: TaskValidationResult.Valid,
+        expectedGeneration: Long,
+        expectedCreatedAt: Long? = null
+    ): MutationResult<BacklogRecoveryManager.TaskEditResult> = withContext(ioDispatcher) {
+        coordinator.withMutation(database, expectedGeneration) {
+            BacklogRecoveryManager.applyTaskEditSafely(
+                store = taskSyncStore,
+                taskId = taskId,
+                valid = valid,
+                expectedCreatedAt = expectedCreatedAt
+            )
+        }
+    }
+
     private val taskSyncStore: StudyTaskSyncStore by lazy {
         object : StudyTaskSyncStore {
             override suspend fun <T> withTransaction(block: suspend () -> T): T =
