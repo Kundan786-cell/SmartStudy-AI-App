@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -22,51 +23,67 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.data.model.UserProfileEntity
 import com.example.ui.theme.CyanSecondary
 import com.example.ui.theme.IndigoPrimary
+import com.example.ui.theme.StatusCritical
+import com.example.viewmodel.OnboardingUiState
+import com.example.viewmodel.StudyViewModel
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun OnboardingScreen(
-    initialProfile: UserProfileEntity? = null,
-    onComplete: (
-        name: String,
-        grade: String,
-        stream: String,
-        targetExams: List<String>,
-        targetYear: Int,
-        dailyHours: Float,
-        coaching: String
-    ) -> Unit
+    state: OnboardingUiState,
+    onNameChange: (String) -> Unit,
+    onGradeChange: (String) -> Unit,
+    onStreamChange: (String) -> Unit,
+    onToggleExam: (String) -> Unit,
+    onYearChange: (Int) -> Unit,
+    onDailyHoursChange: (Float) -> Unit,
+    onCoachingChange: (String) -> Unit,
+    onSubmit: () -> Unit,
+    onRetry: () -> Unit = onSubmit
 ) {
-    var name by remember(initialProfile) {
-        mutableStateOf(
-            initialProfile?.displayName?.takeIf { it != "Aspirant" && it != "Student" } ?: ""
-        )
-    }
-    var selectedGrade by remember(initialProfile) { mutableStateOf(initialProfile?.grade ?: "12") }
-    var selectedStream by remember(initialProfile) { mutableStateOf(initialProfile?.stream ?: "PCM") }
-    val selectedExams = remember(initialProfile) {
-        mutableStateListOf<String>().apply {
-            val existing = initialProfile?.targetExams
-                ?.split(",")
-                ?.map { it.trim() }
-                ?.filter { it.isNotEmpty() }
-                .orEmpty()
-            if (existing.isNotEmpty()) addAll(existing) else addAll(listOf("JEE_MAIN", "CBSE"))
-        }
-    }
-    var selectedYear by remember(initialProfile) { mutableIntStateOf(initialProfile?.targetYear ?: 2026) }
-    var coachingName by remember(initialProfile) {
-        mutableStateOf(initialProfile?.schoolOrCoaching ?: "Self-Study / Coaching")
-    }
-    var dailyHours by remember(initialProfile) { mutableFloatStateOf(initialProfile?.dailyTargetHours ?: 6.5f) }
+    val draft = state.draft
+    val controlsEnabled = !state.isSaving
 
     val grades = listOf("11" to "Class 11", "12" to "Class 12", "Dropper" to "Dropper / Repeater")
     val streams = listOf("PCM" to "Physics, Chem, Maths", "PCB" to "Physics, Chem, Biology", "PCMB" to "All 4 Subjects")
-    val examOptions = listOf("JEE_MAIN" to "JEE Main", "JEE_ADVANCED" to "JEE Advanced", "NEET" to "NEET UG", "CBSE" to "CBSE Boards")
-    val years = listOf(2026, 2027, 2028)
+    val baseExamOptions = listOf(
+        "JEE_MAIN" to "JEE Main",
+        "JEE_ADVANCED" to "JEE Advanced",
+        "NEET" to "NEET UG",
+        "CBSE" to "CBSE Boards"
+    )
+    val baseExamKeys = baseExamOptions.map { it.first }.toSet()
+    val extraExams = draft.targetExams
+        .map { it.trim() }
+        .filter { it.isNotEmpty() && it !in baseExamKeys }
+        .distinct()
+        .map { it to it }
+    val examOptions = baseExamOptions + extraExams
+
+    val years = (StudyViewModel.DEFAULT_ONBOARDING_YEARS +
+        listOfNotNull(
+            draft.targetYear.takeIf {
+                it in StudyViewModel.ONBOARDING_MIN_TARGET_YEAR..StudyViewModel.ONBOARDING_MAX_TARGET_YEAR
+            }
+        ))
+        .distinct()
+        .sorted()
+
+    val displaySliderHours = if (draft.dailyHours.isFinite()) {
+        draft.dailyHours.coerceIn(
+            StudyViewModel.ONBOARDING_MIN_DAILY_HOURS,
+            StudyViewModel.ONBOARDING_MAX_DAILY_HOURS
+        )
+    } else {
+        StudyViewModel.ONBOARDING_MIN_DAILY_HOURS
+    }
+    val hoursLabel = if (draft.dailyHours.isFinite()) {
+        "${String.format("%.1f", draft.dailyHours)} Hours / day"
+    } else {
+        "Invalid value"
+    }
 
     Scaffold(
         modifier = Modifier
@@ -119,8 +136,9 @@ fun OnboardingScreen(
 
             // Step 1: Student Name & Coaching
             OutlinedTextField(
-                value = name,
-                onValueChange = { name = it },
+                value = draft.displayName,
+                onValueChange = onNameChange,
+                enabled = controlsEnabled,
                 label = { Text("Your Name or Aspirant Alias") },
                 placeholder = { Text("e.g. Aryan Sharma") },
                 leadingIcon = { Icon(Icons.Default.Person, contentDescription = null) },
@@ -134,8 +152,9 @@ fun OnboardingScreen(
             Spacer(modifier = Modifier.height(12.dp))
 
             OutlinedTextField(
-                value = coachingName,
-                onValueChange = { coachingName = it },
+                value = draft.coaching,
+                onValueChange = onCoachingChange,
+                enabled = controlsEnabled,
                 label = { Text("School / Coaching Institute") },
                 placeholder = { Text("e.g. Allen, FIITJEE, or Self-Study") },
                 leadingIcon = { Icon(Icons.Default.Apartment, contentDescription = null) },
@@ -162,10 +181,11 @@ fun OnboardingScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 grades.forEach { (gradeKey, label) ->
-                    val isSelected = selectedGrade == gradeKey
+                    val isSelected = draft.grade == gradeKey
                     Box(
                         modifier = Modifier
                             .weight(1f)
+                            .heightIn(min = 48.dp)
                             .clip(RoundedCornerShape(12.dp))
                             .background(
                                 if (isSelected) IndigoPrimary.copy(alpha = 0.2f)
@@ -176,8 +196,8 @@ fun OnboardingScreen(
                                 if (isSelected) IndigoPrimary else Color.Transparent,
                                 RoundedCornerShape(12.dp)
                             )
-                            .clickable { selectedGrade = gradeKey }
-                            .padding(vertical = 12.dp),
+                            .clickable(enabled = controlsEnabled) { onGradeChange(gradeKey) }
+                            .padding(vertical = 12.dp, horizontal = 4.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
@@ -206,9 +226,10 @@ fun OnboardingScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 streams.forEach { (streamKey, desc) ->
-                    val isSelected = selectedStream == streamKey
+                    val isSelected = draft.stream == streamKey
                     Card(
-                        onClick = { selectedStream = streamKey },
+                        onClick = { if (controlsEnabled) onStreamChange(streamKey) },
+                        enabled = controlsEnabled,
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp),
                         colors = CardDefaults.cardColors(
@@ -225,7 +246,8 @@ fun OnboardingScreen(
                         ) {
                             RadioButton(
                                 selected = isSelected,
-                                onClick = { selectedStream = streamKey }
+                                onClick = { if (controlsEnabled) onStreamChange(streamKey) },
+                                enabled = controlsEnabled
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Column {
@@ -256,28 +278,33 @@ fun OnboardingScreen(
                 modifier = Modifier.fillMaxWidth()
             )
             Spacer(modifier = Modifier.height(8.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                examOptions.forEach { (examKey, label) ->
-                    val isSelected = selectedExams.contains(examKey)
-                    FilterChip(
-                        selected = isSelected,
-                        onClick = {
-                            if (isSelected) {
-                                if (selectedExams.size > 1) selectedExams.remove(examKey)
-                            } else {
-                                selectedExams.add(examKey)
-                            }
-                        },
-                        label = { Text(label, fontSize = 12.sp) },
-                        modifier = Modifier.weight(1f)
-                    )
+            examOptions.chunked(2).forEach { rowItems ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    rowItems.forEach { (examKey, label) ->
+                        val isSelected = draft.targetExams.contains(examKey)
+                        FilterChip(
+                            selected = isSelected,
+                            onClick = { onToggleExam(examKey) },
+                            enabled = controlsEnabled,
+                            label = { Text(label, fontSize = 12.sp) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("onboarding_exam_$examKey")
+                        )
+                    }
+                    if (rowItems.size == 1) {
+                        Spacer(modifier = Modifier.weight(1f))
+                    }
                 }
             }
 
-            Spacer(modifier = Modifier.height(20.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
             // Step 5: Target Year
             Text(
@@ -293,10 +320,11 @@ fun OnboardingScreen(
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 years.forEach { year ->
-                    val isSelected = selectedYear == year
+                    val isSelected = draft.targetYear == year
                     Box(
                         modifier = Modifier
                             .weight(1f)
+                            .heightIn(min = 48.dp)
                             .clip(RoundedCornerShape(12.dp))
                             .background(
                                 if (isSelected) CyanSecondary.copy(alpha = 0.2f)
@@ -307,8 +335,9 @@ fun OnboardingScreen(
                                 if (isSelected) CyanSecondary else Color.Transparent,
                                 RoundedCornerShape(12.dp)
                             )
-                            .clickable { selectedYear = year }
-                            .padding(vertical = 12.dp),
+                            .clickable(enabled = controlsEnabled) { onYearChange(year) }
+                            .padding(vertical = 12.dp)
+                            .testTag("onboarding_year_$year"),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
@@ -335,37 +364,93 @@ fun OnboardingScreen(
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Text(
-                    text = "${String.format("%.1f", dailyHours)} Hours / day",
+                    text = hoursLabel,
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
-                    color = IndigoPrimary
+                    color = if (draft.dailyHours.isFinite()) IndigoPrimary else StatusCritical
                 )
             }
             Slider(
-                value = dailyHours,
-                onValueChange = { dailyHours = it },
-                valueRange = 4.0f..14.0f,
+                value = displaySliderHours,
+                onValueChange = onDailyHoursChange,
+                enabled = controlsEnabled,
+                valueRange = StudyViewModel.ONBOARDING_MIN_DAILY_HOURS..StudyViewModel.ONBOARDING_MAX_DAILY_HOURS,
                 steps = 19,
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("study_hours_slider")
             )
 
-            Spacer(modifier = Modifier.height(28.dp))
+            // Validation errors
+            if (state.validationErrors.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(12.dp))
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = StatusCritical.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, StatusCritical.copy(alpha = 0.5f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("onboarding_validation_errors")
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        state.validationErrors.forEach { message ->
+                            Text(
+                                text = "• $message",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = StatusCritical
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Persistence error + Retry
+            state.persistenceError?.let { errorMessage ->
+                Spacer(modifier = Modifier.height(12.dp))
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = StatusCritical.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, StatusCritical.copy(alpha = 0.5f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("onboarding_persistence_error")
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = errorMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = StatusCritical
+                        )
+                        TextButton(
+                            onClick = onRetry,
+                            enabled = controlsEnabled,
+                            modifier = Modifier
+                                .align(Alignment.End)
+                                .heightIn(min = 48.dp)
+                                .testTag("onboarding_retry_button")
+                        ) {
+                            Text("Retry", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(24.dp))
 
             // Launch CTA Button
             Button(
-                onClick = {
-                    onComplete(
-                        name,
-                        selectedGrade,
-                        selectedStream,
-                        selectedExams.toList(),
-                        selectedYear,
-                        dailyHours,
-                        coachingName
-                    )
-                },
+                onClick = onSubmit,
+                enabled = controlsEnabled,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(54.dp)
@@ -373,13 +458,29 @@ fun OnboardingScreen(
                 shape = RoundedCornerShape(16.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = IndigoPrimary)
             ) {
-                Icon(Icons.Default.RocketLaunch, contentDescription = null)
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = "Launch Study Command Center",
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold
-                )
+                if (state.isSaving) {
+                    CircularProgressIndicator(
+                        modifier = Modifier
+                            .size(18.dp)
+                            .testTag("onboarding_saving_indicator"),
+                        strokeWidth = 2.dp,
+                        color = Color.White
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Saving Profile...",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                } else {
+                    Icon(Icons.Default.RocketLaunch, contentDescription = null)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Launch Study Command Center",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
 
             Spacer(modifier = Modifier.height(24.dp))

@@ -18,6 +18,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
+import androidx.lifecycle.viewModelScope
 import androidx.room.Room
 import androidx.room.withTransaction
 import androidx.test.core.app.ApplicationProvider
@@ -49,6 +50,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.MainCoroutineDispatcher
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
@@ -4190,7 +4192,26 @@ class StartupRecoveryViewModelTest {
         val ioDispatcher = TrackingIoDispatcher()
         val repository = StudyRepository(db, ioDispatcher)
         val mainDispatcher = StandardTestDispatcher()
-        Dispatchers.setMain(mainDispatcher)
+        val mainDispatchSignal = Channel<Unit>(Channel.UNLIMITED)
+        val signalingMainDispatcher = object : MainCoroutineDispatcher() {
+            override val immediate: MainCoroutineDispatcher get() = this
+            override fun isDispatchNeeded(context: CoroutineContext): Boolean =
+                mainDispatcher.isDispatchNeeded(context)
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                mainDispatcher.dispatch(context, block)
+                mainDispatchSignal.trySend(Unit)
+            }
+        }
+        suspend fun awaitMainUntil(predicate: () -> Boolean) {
+            withTimeout(5_000L) {
+                mainDispatcher.scheduler.runCurrent()
+                while (!predicate()) {
+                    mainDispatchSignal.receive()
+                    mainDispatcher.scheduler.runCurrent()
+                }
+            }
+        }
+        Dispatchers.setMain(signalingMainDispatcher)
         val store = ViewModelStore()
         var collectJob: Job? = null
 
@@ -4277,7 +4298,7 @@ class StartupRecoveryViewModelTest {
 
             // Delete target row concurrently, then invoke markBacklogCleared -> BacklogClearResult.NotFound.
             db.backlogDao().deleteBacklog(deletedTarget)
-            pumpUntil(mainDispatcher, ioDispatcher) {
+            awaitMainUntil {
                 vm.uiSnapshotState.value.snapshot?.backlogs?.none { it.id == "bl_deleted_2" } == true
             }
             val directNotFound = repository.markBacklogCleared("bl_deleted_2", expectedGeneration = 0L)
@@ -4288,33 +4309,598 @@ class StartupRecoveryViewModelTest {
                 ),
                 directNotFound
             )
-            val notFoundStarted = CompletableDeferred<Unit>()
-            val notFoundDispatchNum = ioDispatcher.totalDispatches + 1
-            ioDispatcher.onBeforeDispatch = { num ->
-                if (num == notFoundDispatchNum) {
-                    notFoundStarted.complete(Unit)
-                }
-            }
+
+            // Synchronize directly on the Job launched by vm.markBacklogCleared(...) so assertions
+            // run only after the repository NotFound call AND the ViewModel's Main continuation
+            // (including its when-branch and finally cleanup) have completed.
+            val jobsBeforeClear = vm.viewModelScope.coroutineContext[Job]!!.children.toSet()
+            val dispatchesBeforeVmClear = ioDispatcher.totalDispatches
             vm.markBacklogCleared(deletedTarget, expectedGeneration = 0L)
-            mainDispatcher.scheduler.runCurrent()
-            withTimeout(5_000L) { notFoundStarted.await() }
-            ioDispatcher.onBeforeDispatch = null
-            // Allow the IO block and Main continuation to finish cleanly.
-            val settleResult = repository.markBacklogCleared("bl_deleted_2", expectedGeneration = 0L)
+            val launchedClearJobs = vm.viewModelScope.coroutineContext[Job]!!.children
+                .filterNot { it in jobsBeforeClear }
+                .toList()
             assertEquals(
-                MutationResult.Success(
-                    value = BacklogRecoveryManager.BacklogClearResult.NotFound,
-                    resultingGeneration = 0L
-                ),
-                settleResult
+                "Expected vm.markBacklogCleared() to launch exactly one coroutine",
+                1,
+                launchedClearJobs.size
             )
-            mainDispatcher.scheduler.advanceUntilIdle()
+            val vmClearJob = launchedClearJobs.single()
+            val vmClearCompletion = CompletableDeferred<Throwable?>()
+            vmClearJob.invokeOnCompletion { cause -> vmClearCompletion.complete(cause) }
+
+            awaitMainUntil { vmClearCompletion.isCompleted }
+            assertNull(
+                "Expected ViewModel markBacklogCleared() NotFound coroutine to complete without error",
+                vmClearCompletion.await()
+            )
+            assertTrue("Expected ViewModel markBacklogCleared() job to be completed", vmClearJob.isCompleted)
+            assertFalse("Expected ViewModel markBacklogCleared() job not to be cancelled", vmClearJob.isCancelled)
+            assertTrue(
+                "Expected ViewModel markBacklogCleared() to execute on IO dispatcher",
+                ioDispatcher.totalDispatches > dispatchesBeforeVmClear
+            )
 
             assertNull(db.backlogDao().getBacklogById("bl_deleted_2"))
             assertEquals(planBeforeDelete, vm.generatedRecoveryPlan.value)
             assertEquals(seededRejection, vm.lastMutationRejection.value)
         } finally {
             ioDispatcher.onBeforeDispatch = null
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    private fun createSignalingMain(
+        delegate: TestDispatcher = StandardTestDispatcher(),
+        signal: Channel<Unit> = Channel(Channel.UNLIMITED)
+    ): Pair<MainCoroutineDispatcher, suspend (() -> Boolean) -> Unit> {
+        val dispatcher = object : MainCoroutineDispatcher() {
+            override val immediate: MainCoroutineDispatcher get() = this
+            override fun isDispatchNeeded(context: CoroutineContext): Boolean =
+                delegate.isDispatchNeeded(context)
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                delegate.dispatch(context, block)
+                signal.trySend(Unit)
+            }
+        }
+        val awaitUntil: suspend (() -> Boolean) -> Unit = { predicate ->
+            withTimeout(5_000L) {
+                delegate.scheduler.runCurrent()
+                while (!predicate()) {
+                    signal.receive()
+                    delegate.scheduler.runCurrent()
+                }
+            }
+        }
+        return dispatcher to awaitUntil
+    }
+
+    @Test
+    fun onboarding_draftSurvivesFreshViewModelRecreationAndRebindsGeneration() = runBlocking {
+        val db = createDatabase()
+        seedUnreconciledDataset(db, tag = "OnboardRestore", today = LocalDate.now())
+        val baseProfile = db.userProfileDao().getProfile()!!
+        db.userProfileDao().insertOrUpdate(
+            baseProfile.copy(
+                displayName = "Student",
+                schoolOrCoaching = "Self-Study",
+                targetYear = 2026,
+                onboardingCompleted = false
+            )
+        )
+
+        val sharedHandle = SavedStateHandle()
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store1 = ViewModelStore()
+        val store2 = ViewModelStore()
+        var collectJob1: Job? = null
+        var collectJob2: Job? = null
+
+        try {
+            val vm1 = createViewModel(store1, repository, autoInitialize = false, savedStateHandle = sharedHandle)
+            collectJob1 = launch(start = CoroutineStart.UNDISPATCHED) { vm1.uiSnapshotState.collect {} }
+            awaitMainUntil { vm1.onboardingState.value?.capturedGeneration == 0L }
+
+            val originalSessionId = vm1.onboardingState.value!!.sessionId
+            vm1.updateOnboardingName("Riya Verma")
+            vm1.updateOnboardingCoaching("Allen Kota")
+            vm1.updateOnboardingGrade("Dropper")
+            vm1.updateOnboardingStream("PCB")
+            vm1.toggleOnboardingExam("NEET")
+            vm1.updateOnboardingTargetYear(2029)
+            vm1.updateOnboardingDailyHours(9.5f)
+            assertFalse(sharedHandle.contains("onboarding_is_saving"))
+            assertFalse(sharedHandle.contains("onboarding_captured_generation"))
+
+            collectJob1.cancelAndJoin()
+            collectJob1 = null
+            store1.clear()
+
+            // Fresh ViewModel with same SavedStateHandle simulates process recreation.
+            val vm2 = createViewModel(store2, repository, autoInitialize = false, savedStateHandle = sharedHandle)
+            val beforeReady = vm2.onboardingState.value!!
+            assertEquals(originalSessionId, beforeReady.sessionId)
+            assertNull(beforeReady.capturedGeneration)
+            assertTrue(beforeReady.awaitingGenerationRebind)
+            assertFalse(beforeReady.isSaving)
+            assertEquals("Riya Verma", beforeReady.draft.displayName)
+            assertEquals("Allen Kota", beforeReady.draft.coaching)
+            assertEquals("Dropper", beforeReady.draft.grade)
+            assertEquals("PCB", beforeReady.draft.stream)
+            assertTrue(beforeReady.draft.targetExams.contains("NEET"))
+            assertEquals(2029, beforeReady.draft.targetYear)
+            assertEquals(9.5f, beforeReady.draft.dailyHours, 0.001f)
+
+            // Submitting before first Ready snapshot keeps draft and blocks write.
+            vm2.submitOnboarding()
+            assertNotNull(vm2.onboardingState.value?.persistenceError)
+            assertNull(vm2.saveOnboardingJob)
+
+            // First Ready snapshot rebinds generation WITHOUT overwriting restored draft.
+            collectJob2 = launch(start = CoroutineStart.UNDISPATCHED) { vm2.uiSnapshotState.collect {} }
+            awaitMainUntil { vm2.onboardingState.value?.awaitingGenerationRebind == false }
+            val afterReady = vm2.onboardingState.value!!
+            assertEquals(0L, afterReady.capturedGeneration)
+            assertEquals("Riya Verma", afterReady.draft.displayName)
+            assertEquals("Allen Kota", afterReady.draft.coaching)
+            assertEquals(2029, afterReady.draft.targetYear)
+            assertEquals(9.5f, afterReady.draft.dailyHours, 0.001f)
+        } finally {
+            collectJob1?.cancelAndJoin()
+            collectJob2?.cancelAndJoin()
+            store1.clear()
+            store2.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun onboarding_unrelatedProfileEmissionDoesNotOverwriteActiveDraft() = runBlocking {
+        val db = createDatabase()
+        seedUnreconciledDataset(db, tag = "OnboardUnrelated", today = LocalDate.now())
+        val baseProfile = db.userProfileDao().getProfile()!!
+        db.userProfileDao().insertOrUpdate(
+            baseProfile.copy(
+                displayName = "Student",
+                streakCurrent = 2,
+                streakLongest = 5,
+                onboardingCompleted = false
+            )
+        )
+
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            awaitMainUntil { vm.onboardingState.value?.capturedGeneration == 0L }
+
+            vm.updateOnboardingName("Kabir In Progress")
+            vm.updateOnboardingCoaching("FIITJEE")
+            vm.updateOnboardingDailyHours(8.0f)
+
+            // Simulate unrelated background streak update emitting a new UserProfileEntity.
+            val currentDbProfile = db.userProfileDao().getProfile()!!
+            db.userProfileDao().insertOrUpdate(
+                currentDbProfile.copy(
+                    streakCurrent = 11,
+                    streakLongest = 20,
+                    lastActiveDate = "2026-12-19"
+                )
+            )
+            awaitMainUntil { vm.uiSnapshotState.value.snapshot?.userProfile?.streakCurrent == 11 }
+
+            val draft = vm.onboardingState.value!!.draft
+            assertEquals("Kabir In Progress", draft.displayName)
+            assertEquals("FIITJEE", draft.coaching)
+            assertEquals(8.0f, draft.dailyHours, 0.001f)
+        } finally {
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun onboarding_atomicSavePreservesConcurrentSameGenerationStreakAndUnrelatedFields() = runBlocking {
+        val db = createDatabase()
+        seedUnreconciledDataset(db, tag = "OnboardAtomic", today = LocalDate.now())
+        val baseProfile = db.userProfileDao().getProfile()!!
+        db.userProfileDao().insertOrUpdate(
+            baseProfile.copy(
+                displayName = "Student",
+                streakCurrent = 1,
+                streakLongest = 3,
+                productiveTimeSlots = "EARLY_MORNING",
+                breakPreferenceMinutes = 15,
+                lastActiveDate = "2026-12-10",
+                onboardingCompleted = false
+            )
+        )
+
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            awaitMainUntil { vm.onboardingState.value?.capturedGeneration == 0L }
+
+            vm.updateOnboardingName("Ananya Rao")
+            vm.updateOnboardingCoaching("Self-Study")
+            vm.updateOnboardingGrade("12")
+            vm.updateOnboardingStream("PCM")
+            vm.updateOnboardingTargetYear(2027)
+            vm.updateOnboardingDailyHours(7.5f)
+
+            val enteredSave = CompletableDeferred<Unit>()
+            val releaseSave = CompletableDeferred<Unit>()
+            val saveDispatchBaseline = ioDispatcher.totalDispatches
+            ioDispatcher.onBeforeDispatch = { num ->
+                if (num == saveDispatchBaseline + 1) {
+                    enteredSave.complete(Unit)
+                    releaseSave.await()
+                }
+            }
+
+            // First submit starts save; duplicate submit must be ignored.
+            vm.submitOnboarding()
+            awaitMainUntil { vm.onboardingState.value?.isSaving == true }
+            val firstJob = vm.saveOnboardingJob!!
+            vm.submitOnboarding()
+            assertSame(firstJob, vm.saveOnboardingJob)
+            withTimeout(5_000L) { enteredSave.await() }
+
+            // Concurrent same-generation streak & preference update commits before save finishes.
+            val latestBeforeSave = db.userProfileDao().getProfile()!!
+            db.userProfileDao().insertOrUpdate(
+                latestBeforeSave.copy(
+                    streakCurrent = 9,
+                    streakLongest = 14,
+                    productiveTimeSlots = "LATE_NIGHT",
+                    breakPreferenceMinutes = 25,
+                    lastActiveDate = "2026-12-19"
+                )
+            )
+
+            releaseSave.complete(Unit)
+            val completion = CompletableDeferred<Throwable?>()
+            firstJob.invokeOnCompletion { cause -> completion.complete(cause) }
+            awaitMainUntil { completion.isCompleted }
+            ioDispatcher.onBeforeDispatch = null
+
+            assertNull(completion.await())
+            assertEquals(1L, vm.onboardingCompletedEvent.value)
+            assertNull(vm.onboardingState.value)
+
+            val persisted = db.userProfileDao().getProfile()!!
+            assertTrue(persisted.onboardingCompleted)
+            assertEquals("Ananya Rao", persisted.displayName)
+            assertEquals(2027, persisted.targetYear)
+            assertEquals(7.5f, persisted.dailyTargetHours, 0.001f)
+            // Latest concurrent unrelated fields preserved atomically.
+            assertEquals(9, persisted.streakCurrent)
+            assertEquals(14, persisted.streakLongest)
+            assertEquals("LATE_NIGHT", persisted.productiveTimeSlots)
+            assertEquals(25, persisted.breakPreferenceMinutes)
+            assertEquals("2026-12-19", persisted.lastActiveDate)
+        } finally {
+            ioDispatcher.onBeforeDispatch = null
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun onboarding_rejectsImportInProgressStaleGenerationAndProfileNotFoundWhilePreservingDraft() = runBlocking {
+        val db = createDatabase()
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        seedUnreconciledDataset(db, tag = "OnboardReject", today = LocalDate.now())
+        val baseProfile = db.userProfileDao().getProfile()!!
+        db.userProfileDao().insertOrUpdate(
+            baseProfile.copy(displayName = "Student", onboardingCompleted = false)
+        )
+
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            awaitMainUntil { vm.onboardingState.value?.capturedGeneration == 0L }
+
+            vm.updateOnboardingName("Meera Draft")
+            vm.updateOnboardingCoaching("Aakash")
+
+            // 1. ImportInProgress rejection preserves draft and never emits completion event.
+            val importSession = coordinator.beginImport() as ImportBeginResult.Acquired
+            try {
+                vm.submitOnboarding()
+                val job = vm.saveOnboardingJob!!
+                val done = CompletableDeferred<Throwable?>()
+                job.invokeOnCompletion { done.complete(it) }
+                awaitMainUntil { done.isCompleted }
+                assertNull(done.await())
+            } finally {
+                coordinator.endImportAfterFailureOrCancellation(importSession.session)
+            }
+            assertEquals(0L, vm.onboardingCompletedEvent.value)
+            assertFalse(vm.onboardingState.value!!.isSaving)
+            assertEquals("Meera Draft", vm.onboardingState.value!!.draft.displayName)
+            assertTrue(vm.onboardingState.value!!.persistenceError!!.contains("import", ignoreCase = true))
+
+            // 2. ProfileNotFound typed result preserves draft and does not navigate.
+            db.userProfileDao().deleteAll()
+            vm.retryOnboardingSave()
+            val notFoundJob = vm.saveOnboardingJob!!
+            val notFoundDone = CompletableDeferred<Throwable?>()
+            notFoundJob.invokeOnCompletion { notFoundDone.complete(it) }
+            awaitMainUntil { notFoundDone.isCompleted }
+            assertNull(notFoundDone.await())
+            assertEquals(0L, vm.onboardingCompletedEvent.value)
+            assertEquals("Meera Draft", vm.onboardingState.value!!.draft.displayName)
+            assertTrue(vm.onboardingState.value!!.persistenceError!!.contains("could not be found", ignoreCase = true))
+
+            // Restore profile row and advance generation to trigger StaleGeneration rejection.
+            val commitSession = coordinator.beginImport() as ImportBeginResult.Acquired
+            coordinator.activateImportAndRunTransaction(db, commitSession.session) {
+                db.userProfileDao().insertOrUpdate(baseProfile.copy(displayName = "Student", onboardingCompleted = false))
+            }
+
+            vm.retryOnboardingSave()
+            val staleJob = vm.saveOnboardingJob!!
+            val staleDone = CompletableDeferred<Throwable?>()
+            staleJob.invokeOnCompletion { staleDone.complete(it) }
+            awaitMainUntil { staleDone.isCompleted }
+            assertNull(staleDone.await())
+            assertEquals(0L, vm.onboardingCompletedEvent.value)
+            assertEquals("Meera Draft", vm.onboardingState.value!!.draft.displayName)
+            assertTrue(vm.onboardingState.value!!.persistenceError!!.contains("changed", ignoreCase = true))
+        } finally {
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun onboarding_persistenceExceptionRetryAndCancellationBehaveSafely() = runBlocking {
+        val db = createDatabase()
+        seedUnreconciledDataset(db, tag = "OnboardErr", today = LocalDate.now())
+        val baseProfile = db.userProfileDao().getProfile()!!
+        db.userProfileDao().insertOrUpdate(
+            baseProfile.copy(displayName = "Student", onboardingCompleted = false)
+        )
+
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            awaitMainUntil { vm.onboardingState.value?.capturedGeneration == 0L }
+
+            vm.updateOnboardingName("Rohan Retry")
+            vm.updateOnboardingCoaching("Self-Study")
+
+            // 1. Persistence exception inside Room transaction preserves draft and exposes retry.
+            db.openHelper.writableDatabase.execSQL(
+                "CREATE TRIGGER fail_profile_insert BEFORE INSERT ON user_profile BEGIN SELECT RAISE(ABORT, 'disk_full_onboarding'); END"
+            )
+            db.openHelper.writableDatabase.execSQL(
+                "CREATE TRIGGER fail_profile_update BEFORE UPDATE ON user_profile BEGIN SELECT RAISE(ABORT, 'disk_full_onboarding'); END"
+            )
+            vm.submitOnboarding()
+            val errJob = vm.saveOnboardingJob!!
+            val errDone = CompletableDeferred<Throwable?>()
+            errJob.invokeOnCompletion { errDone.complete(it) }
+            awaitMainUntil { errDone.isCompleted }
+            db.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_profile_insert")
+            db.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_profile_update")
+
+            assertNull(errDone.await())
+            assertEquals(0L, vm.onboardingCompletedEvent.value)
+            assertFalse(vm.onboardingState.value!!.isSaving)
+            assertEquals("Rohan Retry", vm.onboardingState.value!!.draft.displayName)
+            assertTrue(vm.onboardingState.value!!.persistenceError!!.contains("disk_full_onboarding"))
+
+            // 2. CancellationException is rethrown (job cancelled) and cleans up isSaving.
+            val enteredCancel = CompletableDeferred<Unit>()
+            val releaseCancel = CompletableDeferred<Unit>()
+            val cancelBaseline = ioDispatcher.totalDispatches
+            ioDispatcher.onBeforeDispatch = { num ->
+                if (num == cancelBaseline + 1) {
+                    enteredCancel.complete(Unit)
+                    releaseCancel.await()
+                }
+            }
+            vm.retryOnboardingSave()
+            awaitMainUntil { vm.onboardingState.value?.isSaving == true }
+            val cancelJob = vm.saveOnboardingJob!!
+            val cancelDone = CompletableDeferred<Throwable?>()
+            cancelJob.invokeOnCompletion { cancelDone.complete(it) }
+            withTimeout(5_000L) { enteredCancel.await() }
+            cancelJob.cancel()
+            releaseCancel.complete(Unit)
+            awaitMainUntil { cancelDone.isCompleted }
+            ioDispatcher.onBeforeDispatch = null
+
+            assertTrue(cancelJob.isCancelled)
+            assertTrue(cancelDone.await() is kotlinx.coroutines.CancellationException)
+            assertFalse(vm.onboardingState.value!!.isSaving)
+            assertEquals(0L, vm.onboardingCompletedEvent.value)
+
+            // 3. Subsequent retry succeeds and triggers completion event.
+            vm.retryOnboardingSave()
+            val okJob = vm.saveOnboardingJob!!
+            val okDone = CompletableDeferred<Throwable?>()
+            okJob.invokeOnCompletion { okDone.complete(it) }
+            awaitMainUntil { okDone.isCompleted }
+            assertNull(okDone.await())
+            assertEquals(1L, vm.onboardingCompletedEvent.value)
+            assertNull(vm.onboardingState.value)
+            assertTrue(db.userProfileDao().getProfile()!!.onboardingCompleted)
+            assertEquals("Rohan Retry", db.userProfileDao().getProfile()!!.displayName)
+        } finally {
+            ioDispatcher.onBeforeDispatch = null
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun onboarding_importLifecycleClearsDraftAndBlocksStaleSaveCompletion() = runBlocking {
+        val db = createDatabase()
+        seedUnreconciledDataset(db, tag = "OnboardImport", today = LocalDate.now())
+        val baseProfile = db.userProfileDao().getProfile()!!
+        db.userProfileDao().insertOrUpdate(
+            baseProfile.copy(displayName = "Student", onboardingCompleted = false)
+        )
+
+        val sharedHandle = SavedStateHandle()
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false, savedStateHandle = sharedHandle)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            awaitMainUntil { vm.onboardingState.value?.capturedGeneration == 0L }
+
+            vm.updateOnboardingName("Pre-Import Draft")
+            vm.updateOnboardingCoaching("Pre-Import Coaching")
+
+            val enteredSave = CompletableDeferred<Unit>()
+            val releaseSave = CompletableDeferred<Unit>()
+            val baseline = ioDispatcher.totalDispatches
+            ioDispatcher.onBeforeDispatch = { num ->
+                if (num == baseline + 1) {
+                    enteredSave.complete(Unit)
+                    releaseSave.await()
+                }
+            }
+
+            vm.submitOnboarding()
+            awaitMainUntil { vm.onboardingState.value?.isSaving == true }
+            val staleJob = vm.saveOnboardingJob!!
+            val staleDone = CompletableDeferred<Throwable?>()
+            staleJob.invokeOnCompletion { staleDone.complete(it) }
+            withTimeout(5_000L) { enteredSave.await() }
+
+            // Import launch invalidates active onboarding draft & SavedStateHandle keys and cancels save job.
+            assertTrue(vm.requestImportLaunch())
+            assertNull(vm.onboardingState.value)
+            assertFalse(sharedHandle.contains("onboarding_draft_active"))
+            assertFalse(sharedHandle.contains("onboarding_draft_name"))
+
+            releaseSave.complete(Unit)
+            awaitMainUntil { staleDone.isCompleted }
+            ioDispatcher.onBeforeDispatch = null
+
+            // Stale completion must NOT emit onboardingCompletedEvent.
+            assertEquals(0L, vm.onboardingCompletedEvent.value)
+            assertNull(vm.onboardingState.value)
+        } finally {
+            ioDispatcher.onBeforeDispatch = null
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun onboarding_validationExplicitlyHandlesYearExamsBlankFieldsAndNonFiniteHours() = runBlocking {
+        val db = createDatabase()
+        seedUnreconciledDataset(db, tag = "OnboardValidate", today = LocalDate.now())
+        val baseProfile = db.userProfileDao().getProfile()!!
+        db.userProfileDao().insertOrUpdate(
+            baseProfile.copy(
+                displayName = "Imported Student",
+                schoolOrCoaching = "Resonance",
+                targetExams = "JEE_ADVANCED,BITSAT",
+                targetYear = 2029,
+                dailyTargetHours = 8.5f,
+                onboardingCompleted = false
+            )
+        )
+
+        val sharedHandle = SavedStateHandle(
+            mapOf(
+                "onboarding_draft_active" to true,
+                "onboarding_session_id" to "sess_invalid_1",
+                "onboarding_draft_name" to "   ",
+                "onboarding_draft_grade" to "12",
+                "onboarding_draft_stream" to "PCM",
+                "onboarding_draft_exams" to arrayListOf<String>(),
+                "onboarding_draft_year" to 2019,
+                "onboarding_draft_hours" to Float.NaN,
+                "onboarding_draft_coaching" to "   "
+            )
+        )
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false, savedStateHandle = sharedHandle)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            awaitMainUntil { vm.onboardingState.value?.capturedGeneration == 0L }
+
+            val dispatchBaseline = ioDispatcher.totalDispatches
+            vm.submitOnboarding()
+            val errors = vm.onboardingState.value!!.validationErrors
+            assertEquals(5, errors.size)
+            assertTrue(errors.any { it.contains("name", ignoreCase = true) })
+            assertTrue(errors.any { it.contains("school or coaching", ignoreCase = true) })
+            assertTrue(errors.any { it.contains("target exam", ignoreCase = true) })
+            assertTrue(errors.any { it.contains("2020 and 2100") })
+            assertTrue(errors.any { it.contains("4.0 and 14.0") })
+            assertEquals(dispatchBaseline, ioDispatcher.totalDispatches)
+            assertEquals(0L, vm.onboardingCompletedEvent.value)
+
+            // Out-of-range finite hours also rejected.
+            vm.updateOnboardingDailyHours(2.0f)
+            vm.submitOnboarding()
+            assertTrue(vm.onboardingState.value!!.validationErrors.any { it.contains("4.0 and 14.0") })
+            vm.updateOnboardingDailyHours(16.0f)
+            vm.submitOnboarding()
+            assertTrue(vm.onboardingState.value!!.validationErrors.any { it.contains("4.0 and 14.0") })
+
+            // Legitimate imported year outside 2026..2028 (e.g. 2029) is preserved and accepted.
+            val importedDraft = StudyViewModel.onboardingDraftFromProfile(db.userProfileDao().getProfile()!!)
+            assertEquals(2029, importedDraft.targetYear)
+            assertEquals(listOf("JEE_ADVANCED", "BITSAT"), importedDraft.targetExams)
+            assertTrue(StudyViewModel.validateOnboardingDraft(importedDraft).isEmpty())
+        } finally {
             collectJob?.cancelAndJoin()
             store.clear()
             Dispatchers.resetMain()

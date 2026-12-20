@@ -4181,4 +4181,162 @@ class MainActivityAtomicSnapshotTest {
             store.clear()
         }
     }
+
+    @Test
+    fun onboardingScreen_defersDashboardNavigationOnRejectionPreservesImportedYearAndIsolatesBackHandler() = runBlocking {
+        val db = createDatabase()
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        val today = LocalDate.now().toString()
+        seedDataset(db = db, tag = "OnboardUi", today = today)
+        val baseProfile = db.userProfileDao().getProfile()!!
+        db.userProfileDao().insertOrUpdate(
+            baseProfile.copy(
+                displayName = "Student",
+                schoolOrCoaching = "Resonance",
+                targetExams = "JEE_MAIN,BITSAT",
+                targetYear = 2029,
+                dailyTargetHours = 8.0f,
+                onboardingCompleted = false
+            )
+        )
+        val (vm, store) = createViewModel(repository = StudyRepository(db))
+
+        try {
+            composeTestRule.setContent {
+                MyApplicationTheme {
+                    SmartStudyApp(viewModel = vm)
+                }
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("onboarding_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            // Imported year 2029 outside 2026..2028 is rendered and selectable.
+            composeTestRule.onNodeWithTag("onboarding_year_2029")
+                .performScrollTo()
+                .assertIsDisplayed()
+            composeTestRule.onNodeWithTag("onboarding_exam_BITSAT")
+                .performScrollTo()
+                .assertIsDisplayed()
+
+            // Blank name triggers inline validation error without leaving onboarding.
+            composeTestRule.onNodeWithTag("launch_command_center_button")
+                .performScrollTo()
+                .performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("onboarding_validation_errors").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("onboarding_screen").assertIsDisplayed()
+            assertEquals(0L, vm.onboardingCompletedEvent.value)
+
+            // Fill valid name and reject save via ImportInProgress -> stays on Onboarding with Retry.
+            composeTestRule.onNodeWithTag("name_input")
+                .performScrollTo()
+                .performTextReplacement("Ishaan Verma")
+            val importSession = coordinator.beginImport() as ImportBeginResult.Acquired
+            try {
+                composeTestRule.onNodeWithTag("launch_command_center_button")
+                    .performScrollTo()
+                    .performClick()
+                composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                    Shadows.shadowOf(Looper.getMainLooper()).idle()
+                    vm.onboardingState.value?.persistenceError != null
+                }
+            } finally {
+                coordinator.endImportAfterFailureOrCancellation(importSession.session)
+            }
+            assertEquals(0L, vm.onboardingCompletedEvent.value)
+            assertEquals("Ishaan Verma", vm.onboardingState.value?.draft?.displayName)
+
+            // Wait for Ready snapshot after import release, dismiss snackbar overlay if present, then tap Retry.
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.versionedSnapshotState.value is VersionedSnapshotState.Ready
+            }
+            val dismissNodes = composeTestRule.onAllNodesWithText("Dismiss").fetchSemanticsNodes()
+            if (dismissNodes.isNotEmpty()) {
+                composeTestRule.onNodeWithText("Dismiss").performClick()
+                composeTestRule.waitForIdle()
+            }
+            composeTestRule.onNodeWithTag("onboarding_persistence_error")
+                .performScrollTo()
+                .assertIsDisplayed()
+            composeTestRule.onNodeWithTag("onboarding_retry_button")
+                .performScrollTo()
+                .assertIsDisplayed()
+                .performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("dashboard_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+            assertEquals(1L, vm.onboardingCompletedEvent.value)
+            val saved = db.userProfileDao().getProfile()!!
+            assertTrue(saved.onboardingCompleted)
+            assertEquals("Ishaan Verma", saved.displayName)
+            assertEquals(2029, saved.targetYear)
+            assertEquals("JEE_MAIN,BITSAT", saved.targetExams)
+        } finally {
+            store.clear()
+        }
+    }
+
+    @Test
+    fun onboardingScreen_backPressWhileIdleDoesNotCrashOrCorruptStateAfterReRunFromSettings() = runBlocking {
+        val db = createDatabase()
+        val today = LocalDate.now().toString()
+        seedDataset(db = db, tag = "OnboardBack", today = today)
+        val (vm, store) = createViewModel(repository = StudyRepository(db))
+
+        var backDispatcher: androidx.activity.OnBackPressedDispatcher? = null
+        var fellThroughToActivityBack = 0
+        try {
+            composeTestRule.setContent {
+                MyApplicationTheme {
+                    val owner = androidx.activity.compose.LocalOnBackPressedDispatcherOwner.current
+                    androidx.compose.runtime.DisposableEffect(owner) {
+                        backDispatcher = owner?.onBackPressedDispatcher
+                        val sentinel = object : androidx.activity.OnBackPressedCallback(true) {
+                            override fun handleOnBackPressed() {
+                                fellThroughToActivityBack++
+                            }
+                        }
+                        owner?.onBackPressedDispatcher?.addCallback(sentinel)
+                        onDispose { sentinel.remove() }
+                    }
+                    SmartStudyApp(viewModel = vm)
+                }
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("dashboard_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            // Open Settings and trigger Re-run Onboarding.
+            composeTestRule.onNodeWithTag("topbar_settings_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("settings_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("settings_screen")
+                .performScrollToNode(hasTestTag("reset_onboarding_button"))
+            composeTestRule.onNodeWithTag("reset_onboarding_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("onboarding_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            // BackHandler from main shell must NOT be registered while behind the Onboarding gate.
+            composeTestRule.runOnUiThread {
+                backDispatcher!!.onBackPressed()
+            }
+            composeTestRule.waitForIdle()
+            assertEquals(1, fellThroughToActivityBack)
+            assertFalse(db.userProfileDao().getProfile()!!.onboardingCompleted)
+            assertNotNull(vm.onboardingState.value)
+        } finally {
+            store.clear()
+        }
+    }
 }

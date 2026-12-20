@@ -301,6 +301,11 @@ class StudyRepository internal constructor(
 
     fun getProfileFlow(): Flow<UserProfileEntity?> = userProfileDao.getProfileFlow()
 
+    sealed class ProfileMutationResult {
+        data class Updated(val profile: UserProfileEntity) : ProfileMutationResult()
+        object ProfileNotFound : ProfileMutationResult()
+    }
+
     suspend fun updateProfile(
         profile: UserProfileEntity,
         expectedGeneration: Long
@@ -308,6 +313,23 @@ class StudyRepository internal constructor(
         coordinator.withMutation(database, expectedGeneration) {
             database.withTransaction {
                 userProfileDao.insertOrUpdate(profile)
+            }
+        }
+    }
+
+    suspend fun mutateProfileAtomically(
+        expectedGeneration: Long,
+        transform: (UserProfileEntity) -> UserProfileEntity
+    ): MutationResult<ProfileMutationResult> = withContext(ioDispatcher) {
+        coordinator.withMutation(database, expectedGeneration) {
+            database.withTransaction {
+                val latest = userProfileDao.getProfile()
+                    ?: return@withTransaction ProfileMutationResult.ProfileNotFound
+                val updated = transform(latest)
+                if (updated != latest) {
+                    userProfileDao.insertOrUpdate(updated)
+                }
+                ProfileMutationResult.Updated(updated)
             }
         }
     }

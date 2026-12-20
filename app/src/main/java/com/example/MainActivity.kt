@@ -133,6 +133,8 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
     val pomodoroCloseDialogEvent by viewModel.pomodoroCloseDialogEvent.collectAsStateWithLifecycle()
     val taskDialogState by viewModel.taskDialogState.collectAsStateWithLifecycle()
     val backlogDialogState by viewModel.backlogDialogState.collectAsStateWithLifecycle()
+    val onboardingState by viewModel.onboardingState.collectAsStateWithLifecycle()
+    val onboardingCompletedEvent by viewModel.onboardingCompletedEvent.collectAsStateWithLifecycle()
     val isExportingData by viewModel.isExportingData.collectAsStateWithLifecycle()
     val isExportPickerPending by viewModel.isExportPickerPending.collectAsStateWithLifecycle()
     val exportResult by viewModel.exportResult.collectAsStateWithLifecycle()
@@ -257,9 +259,13 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
         }
     }
 
-    // Android Hardware / Gesture Back Handling
-    BackHandler(enabled = currentScreen != ScreenTab.DASHBOARD) {
-        currentScreen = ScreenTab.DASHBOARD
+    // Navigate to Dashboard only after ViewModel confirms onboarding persistence succeeded.
+    var lastHandledOnboardingCompletedEvent by remember(viewModel) { mutableStateOf(onboardingCompletedEvent) }
+    LaunchedEffect(onboardingCompletedEvent) {
+        if (onboardingCompletedEvent > lastHandledOnboardingCompletedEvent) {
+            lastHandledOnboardingCompletedEvent = onboardingCompletedEvent
+            currentScreen = ScreenTab.DASHBOARD
+        }
     }
 
     // Loading Gate while initial Room profile seeds/loads
@@ -277,24 +283,37 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
 
     // Onboarding Gate: Show Onboarding until completed
     if (!profile.onboardingCompleted) {
+        // Block back press only while a save is actively committing; never mutate hidden tab state.
+        BackHandler(enabled = onboardingState?.isSaving == true) {}
+
+        val activeOnboardingState = onboardingState
+        if (activeOnboardingState == null) {
+            LaunchedEffect(profile.id, profile.onboardingCompleted) {
+                viewModel.ensureOnboardingDraftInitialized()
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .testTag("loading_profile_indicator"),
+                contentAlignment = Alignment.Center
+            ) {
+                CircularProgressIndicator(color = IndigoPrimary)
+            }
+            return
+        }
+
         Box(modifier = Modifier.fillMaxSize()) {
             OnboardingScreen(
-                initialProfile = profile,
-                onComplete = { name, grade, stream, exams, year, hours, coaching ->
-                    dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
-                        viewModel.saveOnboarding(
-                            displayName = name,
-                            grade = grade,
-                            stream = stream,
-                            targetExams = exams,
-                            targetYear = year,
-                            dailyHours = hours,
-                            coaching = coaching,
-                            expectedGeneration = gen
-                        )
-                        currentScreen = ScreenTab.DASHBOARD
-                    }
-                }
+                state = activeOnboardingState,
+                onNameChange = viewModel::updateOnboardingName,
+                onGradeChange = viewModel::updateOnboardingGrade,
+                onStreamChange = viewModel::updateOnboardingStream,
+                onToggleExam = viewModel::toggleOnboardingExam,
+                onYearChange = viewModel::updateOnboardingTargetYear,
+                onDailyHoursChange = viewModel::updateOnboardingDailyHours,
+                onCoachingChange = viewModel::updateOnboardingCoaching,
+                onSubmit = viewModel::submitOnboarding,
+                onRetry = viewModel::retryOnboardingSave
             )
             SnackbarHost(
                 hostState = snackbarHostState,
@@ -306,6 +325,11 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
             )
         }
         return
+    }
+
+    // Android Hardware / Gesture Back Handling (only active outside the Onboarding gate)
+    BackHandler(enabled = currentScreen != ScreenTab.DASHBOARD) {
+        currentScreen = ScreenTab.DASHBOARD
     }
 
     val activeBacklogsCount = uiState.activeBacklogsCount

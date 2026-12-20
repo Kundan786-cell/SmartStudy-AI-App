@@ -195,6 +195,26 @@ data class BacklogDialogState(
     }
 }
 
+data class OnboardingDraft(
+    val displayName: String = "",
+    val grade: String = "12",
+    val stream: String = "PCM",
+    val targetExams: List<String> = listOf("JEE_MAIN", "CBSE"),
+    val targetYear: Int = 2026,
+    val dailyHours: Float = 6.5f,
+    val coaching: String = "Self-Study"
+)
+
+data class OnboardingUiState(
+    val sessionId: String = UUID.randomUUID().toString(),
+    val capturedGeneration: Long? = null,
+    val awaitingGenerationRebind: Boolean = false,
+    val draft: OnboardingDraft = OnboardingDraft(),
+    val isSaving: Boolean = false,
+    val validationErrors: List<String> = emptyList(),
+    val persistenceError: String? = null
+)
+
 private object TaskEditorDraftDefaults {
     fun defaultEndTimeFor(startTime: String, durationMinutes: Int): String {
         val baseComponents = TaskPlannerManager.parseTimeComponents(startTime) ?: (8 to 0)
@@ -303,6 +323,7 @@ class StudyViewModel internal constructor(
                         rebindRestoredPomodoroIfNeeded(state.snapshot)
                         rebindRestoredTaskDialogIfNeeded(state.snapshot)
                         rebindRestoredBacklogDialogIfNeeded(state.snapshot)
+                        syncOnboardingStateWithReadySnapshot(state.snapshot)
                         if (previous != null && state.snapshot.generation > previous.generation) {
                             clearObsoletePreImportFailedChatState(state.snapshot.generation)
                         }
@@ -400,6 +421,12 @@ class StudyViewModel internal constructor(
 
     private val _backlogDialogState = MutableStateFlow<BacklogDialogState?>(null)
     val backlogDialogState: StateFlow<BacklogDialogState?> = _backlogDialogState.asStateFlow()
+
+    private val _onboardingState = MutableStateFlow<OnboardingUiState?>(null)
+    val onboardingState: StateFlow<OnboardingUiState?> = _onboardingState.asStateFlow()
+
+    private val _onboardingCompletedEvent = MutableStateFlow(0L)
+    val onboardingCompletedEvent: StateFlow<Long> = _onboardingCompletedEvent.asStateFlow()
 
     val tasksForSelectedDate: StateFlow<List<TaskEntity>> = combine(
         activeOrPreservedSnapshot,
@@ -521,6 +548,8 @@ class StudyViewModel internal constructor(
         private set
     internal var saveBacklogJob: Job? = null
         private set
+    internal var saveOnboardingJob: Job? = null
+        private set
     private val clearBacklogLock = Any()
     private val inFlightClearBacklogIds = mutableSetOf<String>()
     private var awaitingPomodoroGenerationRebind: Boolean = false
@@ -558,6 +587,7 @@ class StudyViewModel internal constructor(
         restorePomodoroFromSavedState()
         restoreTaskDialogFromSavedState()
         restoreBacklogDialogFromSavedState()
+        restoreOnboardingFromSavedState()
         if (autoInitialize) {
             ensureStartupInitialized()
         }
@@ -1287,6 +1317,307 @@ class StudyViewModel internal constructor(
                 "Study data changed after this dialog opened. Your draft has been kept; please close and reopen to retry."
         }
 
+    fun ensureOnboardingDraftInitialized() {
+        val readySnapshot = currentReadySnapshot() ?: return
+        syncOnboardingStateWithReadySnapshot(readySnapshot)
+    }
+
+    private fun syncOnboardingStateWithReadySnapshot(snapshot: VersionedStudySnapshot) {
+        val profile = snapshot.userProfile ?: return
+        val current = _onboardingState.value
+        if (current != null) {
+            if (current.awaitingGenerationRebind) {
+                val rebound = current.copy(
+                    capturedGeneration = snapshot.generation,
+                    awaitingGenerationRebind = false
+                )
+                _onboardingState.value = rebound
+            }
+            return
+        }
+        if (!profile.onboardingCompleted) {
+            val initial = OnboardingUiState(
+                capturedGeneration = snapshot.generation,
+                awaitingGenerationRebind = false,
+                draft = onboardingDraftFromProfile(profile)
+            )
+            _onboardingState.value = initial
+            persistOnboardingState(initial)
+        }
+    }
+
+    fun updateOnboardingName(displayName: String) {
+        updateOnboardingDraft { it.copy(displayName = displayName) }
+    }
+
+    fun updateOnboardingGrade(grade: String) {
+        updateOnboardingDraft { it.copy(grade = grade) }
+    }
+
+    fun updateOnboardingStream(stream: String) {
+        updateOnboardingDraft { it.copy(stream = stream) }
+    }
+
+    fun toggleOnboardingExam(examKey: String) {
+        val trimmed = examKey.trim()
+        if (trimmed.isEmpty()) return
+        updateOnboardingDraft { draft ->
+            val nextExams = if (draft.targetExams.contains(trimmed)) {
+                if (draft.targetExams.size > 1) draft.targetExams.filterNot { it == trimmed }
+                else draft.targetExams
+            } else {
+                draft.targetExams + trimmed
+            }
+            draft.copy(targetExams = nextExams)
+        }
+    }
+
+    fun updateOnboardingTargetYear(year: Int) {
+        updateOnboardingDraft { it.copy(targetYear = year) }
+    }
+
+    fun updateOnboardingDailyHours(hours: Float) {
+        updateOnboardingDraft { it.copy(dailyHours = hours) }
+    }
+
+    fun updateOnboardingCoaching(coaching: String) {
+        updateOnboardingDraft { it.copy(coaching = coaching) }
+    }
+
+    private fun updateOnboardingDraft(transform: (OnboardingDraft) -> OnboardingDraft) {
+        val current = _onboardingState.value ?: return
+        if (current.isSaving) return
+        val next = current.copy(
+            draft = transform(current.draft),
+            validationErrors = emptyList(),
+            persistenceError = null
+        )
+        _onboardingState.value = next
+        persistOnboardingState(next)
+    }
+
+    fun retryOnboardingSave() {
+        submitOnboarding()
+    }
+
+    fun submitOnboarding() {
+        val state = _onboardingState.value ?: return
+        if (state.isSaving || saveOnboardingJob?.isActive == true) return
+        if (state.awaitingGenerationRebind) {
+            val next = state.copy(
+                persistenceError = "Waiting for the latest study data before saving. Your draft has been kept — please try again."
+            )
+            _onboardingState.value = next
+            persistOnboardingState(next)
+            return
+        }
+        val capturedGeneration = state.capturedGeneration
+        if (capturedGeneration == null) {
+            val suppressed = versionedSnapshotState.value as? VersionedSnapshotState.SuppressedImportInProgress
+            val activePhase = suppressed?.phase ?: repository.importPhase.value.takeIf { it != ImportPhase.IDLE }
+            if (activePhase != null) {
+                publishMutationRejection(MutationResult.Rejected.ImportInProgress(activePhase))
+            }
+            val next = state.copy(
+                persistenceError = if (activePhase != null) {
+                    formatOnboardingSaveRejectionMessage(MutationResult.Rejected.ImportInProgress(activePhase))
+                } else {
+                    "Study data is not ready yet. Your draft has been kept."
+                }
+            )
+            _onboardingState.value = next
+            persistOnboardingState(next)
+            return
+        }
+
+        val validationErrors = validateOnboardingDraft(state.draft)
+        if (validationErrors.isNotEmpty()) {
+            val next = state.copy(
+                validationErrors = validationErrors,
+                persistenceError = null
+            )
+            _onboardingState.value = next
+            persistOnboardingState(next)
+            return
+        }
+
+        val draft = state.draft
+        val normalizedExams = draft.targetExams.map { it.trim() }.filter { it.isNotEmpty() }
+        val activeSessionId = state.sessionId
+        _onboardingState.value = state.copy(
+            isSaving = true,
+            validationErrors = emptyList(),
+            persistenceError = null
+        )
+
+        saveOnboardingJob = viewModelScope.launch {
+            val thisJob = currentCoroutineContext()[Job]
+            try {
+                val result = repository.mutateProfileAtomically(
+                    expectedGeneration = capturedGeneration
+                ) { latest ->
+                    applyOnboarding(
+                        current = latest,
+                        displayName = draft.displayName,
+                        grade = draft.grade,
+                        stream = draft.stream,
+                        targetExams = normalizedExams,
+                        targetYear = draft.targetYear,
+                        dailyHours = draft.dailyHours,
+                        coaching = draft.coaching
+                    )
+                }
+                when (result) {
+                    is MutationResult.Success -> {
+                        val current = _onboardingState.value
+                        if (current?.sessionId == activeSessionId) {
+                            when (result.value) {
+                                is StudyRepository.ProfileMutationResult.Updated -> {
+                                    recordMutationOutcome(result)
+                                    clearOnboardingDraftState(cancelActiveJob = false)
+                                    _onboardingCompletedEvent.update { it + 1L }
+                                }
+                                StudyRepository.ProfileMutationResult.ProfileNotFound -> {
+                                    val updated = current.copy(
+                                        isSaving = false,
+                                        persistenceError = "Your profile could not be found. Your draft has been kept — please try again."
+                                    )
+                                    _onboardingState.value = updated
+                                    persistOnboardingState(updated)
+                                }
+                            }
+                        }
+                    }
+                    is MutationResult.Rejected -> {
+                        val current = _onboardingState.value
+                        if (current?.sessionId == activeSessionId) {
+                            recordMutationOutcome(result)
+                            val updated = current.copy(
+                                isSaving = false,
+                                persistenceError = formatOnboardingSaveRejectionMessage(result)
+                            )
+                            _onboardingState.value = updated
+                            persistOnboardingState(updated)
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                val current = _onboardingState.value
+                if (current?.sessionId == activeSessionId) {
+                    _onboardingState.value = current.copy(isSaving = false)
+                }
+                throw ce
+            } catch (t: Throwable) {
+                if (isFatalJvmError(t)) throw t
+                val current = _onboardingState.value
+                if (current?.sessionId == activeSessionId) {
+                    val detail = t.message?.trim()?.takeIf { it.isNotEmpty() }
+                    val updated = current.copy(
+                        isSaving = false,
+                        persistenceError = if (detail != null) {
+                            "Could not save profile: $detail"
+                        } else {
+                            "Could not save profile. Your draft has been kept."
+                        }
+                    )
+                    _onboardingState.value = updated
+                    persistOnboardingState(updated)
+                }
+            } finally {
+                if (saveOnboardingJob === thisJob) {
+                    saveOnboardingJob = null
+                }
+                val current = _onboardingState.value
+                if (current?.sessionId == activeSessionId && current.isSaving) {
+                    _onboardingState.value = current.copy(isSaving = false)
+                }
+            }
+        }
+    }
+
+    private fun clearOnboardingDraftState(cancelActiveJob: Boolean = true) {
+        if (cancelActiveJob) {
+            saveOnboardingJob?.cancel()
+            saveOnboardingJob = null
+        }
+        _onboardingState.value = null
+        removeOnboardingSavedState()
+    }
+
+    private fun persistOnboardingState(state: OnboardingUiState) {
+        savedStateHandle[KEY_ONBOARDING_DRAFT_ACTIVE] = true
+        savedStateHandle[KEY_ONBOARDING_SESSION_ID] = state.sessionId
+        savedStateHandle[KEY_ONBOARDING_DRAFT_NAME] = state.draft.displayName
+        savedStateHandle[KEY_ONBOARDING_DRAFT_GRADE] = state.draft.grade
+        savedStateHandle[KEY_ONBOARDING_DRAFT_STREAM] = state.draft.stream
+        savedStateHandle[KEY_ONBOARDING_DRAFT_EXAMS] = ArrayList(state.draft.targetExams)
+        savedStateHandle[KEY_ONBOARDING_DRAFT_YEAR] = state.draft.targetYear
+        savedStateHandle[KEY_ONBOARDING_DRAFT_HOURS] = state.draft.dailyHours
+        savedStateHandle[KEY_ONBOARDING_DRAFT_COACHING] = state.draft.coaching
+        if (state.validationErrors.isEmpty()) {
+            savedStateHandle.remove<ArrayList<String>>(KEY_ONBOARDING_VALIDATION_ERRORS)
+        } else {
+            savedStateHandle[KEY_ONBOARDING_VALIDATION_ERRORS] = ArrayList(state.validationErrors)
+        }
+        val persistenceErr = state.persistenceError
+        if (persistenceErr == null) {
+            savedStateHandle.remove<String>(KEY_ONBOARDING_PERSISTENCE_ERROR)
+        } else {
+            savedStateHandle[KEY_ONBOARDING_PERSISTENCE_ERROR] = persistenceErr
+        }
+    }
+
+    private fun removeOnboardingSavedState() {
+        ONBOARDING_SAVED_STATE_KEYS.forEach { key ->
+            savedStateHandle.remove<Any>(key)
+        }
+    }
+
+    private fun restoreOnboardingFromSavedState() {
+        if (savedStateHandle.get<Boolean>(KEY_ONBOARDING_DRAFT_ACTIVE) != true) return
+        val sessionId = savedStateHandle.get<String>(KEY_ONBOARDING_SESSION_ID)
+            ?.takeIf { it.isNotBlank() }
+            ?: UUID.randomUUID().toString()
+        val restoredExams = savedStateHandle.get<ArrayList<String>>(KEY_ONBOARDING_DRAFT_EXAMS)
+            ?.toList()
+            ?: listOf("JEE_MAIN", "CBSE")
+        val restoredDraft = OnboardingDraft(
+            displayName = savedStateHandle.get<String>(KEY_ONBOARDING_DRAFT_NAME).orEmpty(),
+            grade = savedStateHandle.get<String>(KEY_ONBOARDING_DRAFT_GRADE)
+                ?.takeIf { it.isNotBlank() }
+                ?: "12",
+            stream = savedStateHandle.get<String>(KEY_ONBOARDING_DRAFT_STREAM)
+                ?.takeIf { it.isNotBlank() }
+                ?: "PCM",
+            targetExams = restoredExams,
+            targetYear = savedStateHandle.get<Int>(KEY_ONBOARDING_DRAFT_YEAR) ?: 2026,
+            dailyHours = savedStateHandle.get<Float>(KEY_ONBOARDING_DRAFT_HOURS) ?: 6.5f,
+            coaching = savedStateHandle.get<String>(KEY_ONBOARDING_DRAFT_COACHING).orEmpty()
+        )
+        val restoredValidationErrors = savedStateHandle.get<ArrayList<String>>(KEY_ONBOARDING_VALIDATION_ERRORS)
+            ?.toList()
+            ?: emptyList()
+        val restoredPersistenceError = savedStateHandle.get<String>(KEY_ONBOARDING_PERSISTENCE_ERROR)
+
+        _onboardingState.value = OnboardingUiState(
+            sessionId = sessionId,
+            capturedGeneration = null,
+            awaitingGenerationRebind = true,
+            draft = restoredDraft,
+            isSaving = false,
+            validationErrors = restoredValidationErrors,
+            persistenceError = restoredPersistenceError
+        )
+    }
+
+    private fun formatOnboardingSaveRejectionMessage(rejection: MutationResult.Rejected): String =
+        when (rejection) {
+            is MutationResult.Rejected.ImportInProgress ->
+                "Cannot save onboarding while a backup import is in progress. Your draft has been kept."
+            is MutationResult.Rejected.StaleGeneration ->
+                "Study data changed while onboarding was open. Your draft has been kept — please retry."
+        }
+
     fun saveOnboarding(
         displayName: String,
         grade: String,
@@ -1298,20 +1629,39 @@ class StudyViewModel internal constructor(
         expectedGeneration: Long
     ) {
         val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
-        val sourceProfile = readySnapshot.userProfile
         val capturedGeneration = readySnapshot.generation
         viewModelScope.launch {
-            val updated = applyOnboarding(
-                current = sourceProfile,
-                displayName = displayName,
-                grade = grade,
-                stream = stream,
-                targetExams = targetExams,
-                targetYear = targetYear,
-                dailyHours = dailyHours,
-                coaching = coaching
-            )
-            recordMutationOutcome(repository.updateProfile(updated, expectedGeneration = capturedGeneration))
+            try {
+                val result = repository.mutateProfileAtomically(
+                    expectedGeneration = capturedGeneration
+                ) { latest ->
+                    applyOnboarding(
+                        current = latest,
+                        displayName = displayName,
+                        grade = grade,
+                        stream = stream,
+                        targetExams = targetExams,
+                        targetYear = targetYear,
+                        dailyHours = dailyHours,
+                        coaching = coaching
+                    )
+                }
+                when (result) {
+                    is MutationResult.Success -> {
+                        if (result.value is StudyRepository.ProfileMutationResult.Updated) {
+                            recordMutationOutcome(result)
+                            _onboardingCompletedEvent.update { it + 1L }
+                        }
+                    }
+                    is MutationResult.Rejected -> {
+                        recordMutationOutcome(result)
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (isFatalJvmError(t)) throw t
+            }
         }
     }
 
@@ -2911,6 +3261,7 @@ class StudyViewModel internal constructor(
         }
         clearTaskDialogState()
         clearBacklogDialogState()
+        clearOnboardingDraftState()
         _generatedRecoveryPlan.value = null
         _generatedRecoveryPlanGeneration = null
         _backlogCommitResult.value = null
@@ -2928,6 +3279,7 @@ class StudyViewModel internal constructor(
         launchStagedFileCleanup(extractSessionPreview(_importUiState.value))
         clearTaskDialogState()
         clearBacklogDialogState()
+        clearOnboardingDraftState()
         _importUiState.value = StudyImportUiState.SelectingFile
         return true
     }
@@ -3525,6 +3877,51 @@ class StudyViewModel internal constructor(
             "application/octet-stream",
             "text/plain"
         )
+        const val ONBOARDING_MIN_TARGET_YEAR = 2020
+        const val ONBOARDING_MAX_TARGET_YEAR = 2100
+        const val ONBOARDING_MIN_DAILY_HOURS = 4.0f
+        const val ONBOARDING_MAX_DAILY_HOURS = 14.0f
+        val DEFAULT_ONBOARDING_YEARS: List<Int> = listOf(2026, 2027, 2028)
+
+        fun onboardingDraftFromProfile(profile: UserProfileEntity): OnboardingDraft {
+            val existingExams = profile.targetExams
+                .split(",")
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+            return OnboardingDraft(
+                displayName = profile.displayName.takeIf { it != "Aspirant" && it != "Student" } ?: "",
+                grade = profile.grade.ifBlank { "12" },
+                stream = profile.stream.ifBlank { "PCM" },
+                targetExams = existingExams.ifEmpty { listOf("JEE_MAIN", "CBSE") },
+                targetYear = profile.targetYear,
+                dailyHours = profile.dailyTargetHours,
+                coaching = profile.schoolOrCoaching.ifBlank { "Self-Study" }
+            )
+        }
+
+        fun validateOnboardingDraft(draft: OnboardingDraft): List<String> {
+            val errors = mutableListOf<String>()
+            if (draft.displayName.trim().isEmpty()) {
+                errors.add("Please enter your name or aspirant alias.")
+            }
+            if (draft.coaching.trim().isEmpty()) {
+                errors.add("Please enter your school or coaching institute (e.g., Self-Study).")
+            }
+            if (draft.targetExams.map { it.trim() }.none { it.isNotEmpty() }) {
+                errors.add("Please select at least one target exam.")
+            }
+            if (draft.targetYear !in ONBOARDING_MIN_TARGET_YEAR..ONBOARDING_MAX_TARGET_YEAR) {
+                errors.add("Target exam year must be between $ONBOARDING_MIN_TARGET_YEAR and $ONBOARDING_MAX_TARGET_YEAR.")
+            }
+            if (!draft.dailyHours.isFinite() ||
+                draft.dailyHours < ONBOARDING_MIN_DAILY_HOURS ||
+                draft.dailyHours > ONBOARDING_MAX_DAILY_HOURS
+            ) {
+                errors.add("Daily self-study target must be a valid number between 4.0 and 14.0 hours.")
+            }
+            return errors
+        }
+
         fun applyOnboarding(
             current: UserProfileEntity?,
             displayName: String,
@@ -3785,6 +4182,32 @@ class StudyViewModel internal constructor(
             KEY_BACKLOG_SHOW_DISCARD_CONFIRMATION,
             KEY_BACKLOG_VALIDATION_ERRORS,
             KEY_BACKLOG_PERSISTENCE_ERROR
+        )
+
+        private const val KEY_ONBOARDING_DRAFT_ACTIVE = "onboarding_draft_active"
+        private const val KEY_ONBOARDING_SESSION_ID = "onboarding_session_id"
+        private const val KEY_ONBOARDING_DRAFT_NAME = "onboarding_draft_name"
+        private const val KEY_ONBOARDING_DRAFT_GRADE = "onboarding_draft_grade"
+        private const val KEY_ONBOARDING_DRAFT_STREAM = "onboarding_draft_stream"
+        private const val KEY_ONBOARDING_DRAFT_EXAMS = "onboarding_draft_exams"
+        private const val KEY_ONBOARDING_DRAFT_YEAR = "onboarding_draft_year"
+        private const val KEY_ONBOARDING_DRAFT_HOURS = "onboarding_draft_hours"
+        private const val KEY_ONBOARDING_DRAFT_COACHING = "onboarding_draft_coaching"
+        private const val KEY_ONBOARDING_VALIDATION_ERRORS = "onboarding_validation_errors"
+        private const val KEY_ONBOARDING_PERSISTENCE_ERROR = "onboarding_persistence_error"
+
+        private val ONBOARDING_SAVED_STATE_KEYS = listOf(
+            KEY_ONBOARDING_DRAFT_ACTIVE,
+            KEY_ONBOARDING_SESSION_ID,
+            KEY_ONBOARDING_DRAFT_NAME,
+            KEY_ONBOARDING_DRAFT_GRADE,
+            KEY_ONBOARDING_DRAFT_STREAM,
+            KEY_ONBOARDING_DRAFT_EXAMS,
+            KEY_ONBOARDING_DRAFT_YEAR,
+            KEY_ONBOARDING_DRAFT_HOURS,
+            KEY_ONBOARDING_DRAFT_COACHING,
+            KEY_ONBOARDING_VALIDATION_ERRORS,
+            KEY_ONBOARDING_PERSISTENCE_ERROR
         )
 
         internal fun ceilMillisToSeconds(remainingMs: Long): Int {
