@@ -5,12 +5,15 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -27,6 +30,8 @@ import com.example.ui.components.PriorityBadge
 import com.example.ui.components.SubjectBadge
 import com.example.ui.theme.IndigoPrimary
 import com.example.ui.theme.StatusSuccess
+import com.example.viewmodel.StudyViewModel
+import com.example.viewmodel.TasksFilterState
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -38,20 +43,61 @@ fun TasksScreen(
     onDeleteTask: (TaskEntity) -> Unit,
     onStartPomodoro: (TaskEntity?) -> Unit,
     onOpenCreateTask: () -> Unit,
-    onEditTask: (TaskEntity) -> Unit
+    onEditTask: (TaskEntity) -> Unit,
+    selectedCategory: String = "ALL",
+    selectedSubjectId: String? = null,
+    onSelectCategory: ((String) -> Unit)? = null,
+    onSelectSubject: ((String?) -> Unit)? = null,
+    onClearFilters: (() -> Unit)? = null
 ) {
-    var selectedCategory by remember { mutableStateOf("ALL") }
-    var selectedSubjectId by remember { mutableStateOf<String?>(null) }
+    var localSelectedCategory by rememberSaveable { mutableStateOf("ALL") }
+    var localSelectedSubjectId by rememberSaveable { mutableStateOf<String?>(null) }
 
-    val categories = listOf("ALL", "THEORY", "PROBLEM_SOLVING", "REVISION", "MOCK_TEST")
+    val rawCategory = if (onSelectCategory != null) selectedCategory else localSelectedCategory
+    val rawSubjectId = if (onSelectSubject != null) selectedSubjectId else localSelectedSubjectId
+    val resolvedFilter = remember(rawCategory, rawSubjectId, subjects) {
+        StudyViewModel.resolveTasksFilterWithSubjects(
+            TasksFilterState(selectedCategory = rawCategory, selectedSubjectId = rawSubjectId),
+            subjects
+        )
+    }
+    val activeCategory = resolvedFilter.selectedCategory
+    val activeSubjectId = resolvedFilter.selectedSubjectId
+    val hasActiveFilters = resolvedFilter.hasActiveFilters
 
-    val filteredTasks = remember(tasks, selectedCategory, selectedSubjectId) {
+    val handleSelectCategory: (String) -> Unit = { category ->
+        if (onSelectCategory != null) onSelectCategory(category) else localSelectedCategory = category
+    }
+    val handleSelectSubject: (String?) -> Unit = { subjectId ->
+        if (onSelectSubject != null) onSelectSubject(subjectId) else localSelectedSubjectId = subjectId
+    }
+    val handleClearFilters: () -> Unit = {
+        if (onClearFilters != null) {
+            onClearFilters()
+        } else {
+            if (onSelectCategory != null) onSelectCategory("ALL") else localSelectedCategory = "ALL"
+            if (onSelectSubject != null) onSelectSubject(null) else localSelectedSubjectId = null
+        }
+    }
+
+    val categories = remember { listOf("ALL") + TaskPlannerManager.ALLOWED_TASK_TYPES }
+
+    val filteredTasks = remember(tasks, activeCategory, activeSubjectId) {
         val filtered = tasks.filter { task ->
-            val matchesCategory = if (selectedCategory == "ALL") true else task.taskType == selectedCategory
-            val matchesSubject = if (selectedSubjectId == null) true else task.subjectId == selectedSubjectId
+            val matchesCategory = if (activeCategory == "ALL") true else task.taskType == activeCategory
+            val matchesSubject = if (activeSubjectId == null) true else task.subjectId == activeSubjectId
             matchesCategory && matchesSubject
         }
         TaskPlannerManager.sortTasksChronologically(filtered)
+    }
+    val countLabel = remember(filteredTasks.size, tasks.size, hasActiveFilters) {
+        if (hasActiveFilters) {
+            val noun = if (tasks.size == 1) "task" else "tasks"
+            "Showing ${filteredTasks.size} of ${tasks.size} $noun"
+        } else {
+            val noun = if (filteredTasks.size == 1) "task" else "tasks"
+            "${filteredTasks.size} $noun"
+        }
     }
 
     Scaffold(
@@ -83,17 +129,28 @@ fun TasksScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "Task Management Matrix",
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "${filteredTasks.size} tasks active",
+                        text = countLabel,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.testTag("tasks_count_label")
                     )
+                }
+                if (hasActiveFilters) {
+                    TextButton(
+                        onClick = handleClearFilters,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("tasks_clear_filters_button")
+                    ) {
+                        Text("Clear Filters", fontWeight = FontWeight.SemiBold)
+                    }
                 }
             }
 
@@ -103,18 +160,19 @@ fun TasksScreen(
                 contentPadding = PaddingValues(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(categories) { category ->
-                    val isSelected = selectedCategory == category
+                items(categories, key = { it }) { category ->
+                    val isSelected = activeCategory == category
                     FilterChip(
                         selected = isSelected,
-                        onClick = { selectedCategory = category },
+                        onClick = { handleSelectCategory(category) },
                         label = {
                             Text(
                                 text = category.replace("_", " "),
                                 fontSize = 12.sp,
                                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
                             )
-                        }
+                        },
+                        modifier = Modifier.testTag("tasks_category_chip_$category")
                     )
                 }
             }
@@ -127,20 +185,22 @@ fun TasksScreen(
                 contentPadding = PaddingValues(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                item {
-                    val isAll = selectedSubjectId == null
+                item(key = "subject_all") {
+                    val isAll = activeSubjectId == null
                     FilterChip(
                         selected = isAll,
-                        onClick = { selectedSubjectId = null },
-                        label = { Text("All Subjects", fontSize = 11.sp) }
+                        onClick = { handleSelectSubject(null) },
+                        label = { Text("All Subjects", fontSize = 11.sp) },
+                        modifier = Modifier.testTag("tasks_subject_chip_all")
                     )
                 }
-                items(subjects) { subject ->
-                    val isSelected = selectedSubjectId == subject.id
+                items(subjects, key = { it.id }) { subject ->
+                    val isSelected = activeSubjectId == subject.id
                     FilterChip(
                         selected = isSelected,
-                        onClick = { selectedSubjectId = if (isSelected) null else subject.id },
-                        label = { Text(subject.name, fontSize = 11.sp) }
+                        onClick = { handleSelectSubject(if (isSelected) null else subject.id) },
+                        label = { Text(subject.name, fontSize = 11.sp) },
+                        modifier = Modifier.testTag("tasks_subject_chip_${subject.id}")
                     )
                 }
             }
@@ -149,30 +209,48 @@ fun TasksScreen(
 
             // Tasks List
             if (filteredTasks.isEmpty()) {
+                val isFilteredEmpty = tasks.isNotEmpty() && hasActiveFilters
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(24.dp),
+                        .verticalScroll(rememberScrollState())
+                        .padding(24.dp)
+                        .testTag(if (isFilteredEmpty) "tasks_empty_filtered" else "tasks_empty_all"),
                     contentAlignment = Alignment.Center
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Icon(
-                            imageVector = Icons.Default.TaskAlt,
+                            imageVector = if (isFilteredEmpty) Icons.Default.FilterAltOff else Icons.Default.TaskAlt,
                             contentDescription = null,
                             tint = IndigoPrimary,
                             modifier = Modifier.size(48.dp)
                         )
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
-                            text = "No tasks found in this view",
+                            text = if (isFilteredEmpty) "No tasks match your filters" else "No tasks yet",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "Tap + to create a study or problem-solving target.",
+                            text = if (isFilteredEmpty) {
+                                "Adjust or clear filters to see your scheduled tasks."
+                            } else {
+                                "Tap + to create a study or problem-solving target."
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        if (isFilteredEmpty) {
+                            Spacer(modifier = Modifier.height(12.dp))
+                            TextButton(
+                                onClick = handleClearFilters,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("tasks_empty_clear_filters_button")
+                            ) {
+                                Text("Clear Filters", fontWeight = FontWeight.Bold)
+                            }
+                        }
                     }
                 }
             } else {
@@ -213,11 +291,19 @@ fun TasksScreen(
                                     ) {
                                         SubjectBadge(subjectId = task.subjectId)
                                         PriorityBadge(priority = task.priority)
-                                        AssistChip(
-                                            onClick = {},
-                                            label = { Text(task.taskType.replace("_", " "), fontSize = 9.sp) },
-                                            modifier = Modifier.height(24.dp)
-                                        )
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = MaterialTheme.colorScheme.surfaceVariant,
+                                            modifier = Modifier.testTag("task_type_badge_${task.id}")
+                                        ) {
+                                            Text(
+                                                text = task.taskType.replace("_", " "),
+                                                fontSize = 9.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
                                     }
                                     Spacer(modifier = Modifier.height(4.dp))
                                     Text(

@@ -264,6 +264,14 @@ data class StudyUiSnapshotState(
     val activeBacklogsCount: Int = 0
 )
 
+data class TasksFilterState(
+    val selectedCategory: String = "ALL",
+    val selectedSubjectId: String? = null
+) {
+    val hasActiveFilters: Boolean
+        get() = selectedCategory != "ALL" || selectedSubjectId != null
+}
+
 sealed class StudyImportUiState {
     data object Idle : StudyImportUiState()
 
@@ -349,6 +357,7 @@ class StudyViewModel internal constructor(
                         rebindRestoredBacklogDialogIfNeeded(state.snapshot)
                         syncOnboardingStateWithReadySnapshot(state.snapshot)
                         syncSettingsStateWithReadySnapshot(state.snapshot)
+                        pruneStaleTasksSubjectFilter(state.snapshot.subjects)
                         if (previous != null && state.snapshot.generation > previous.generation) {
                             clearObsoletePreImportFailedChatState(state.snapshot.generation)
                         }
@@ -440,6 +449,9 @@ class StudyViewModel internal constructor(
 
     private val _selectedSlotTime = MutableStateFlow(TaskPlannerManager.defaultDynamicTime())
     val selectedSlotTime: StateFlow<String> = _selectedSlotTime.asStateFlow()
+
+    private val _tasksFilterState = MutableStateFlow(TasksFilterState())
+    val tasksFilterState: StateFlow<TasksFilterState> = _tasksFilterState.asStateFlow()
 
     private val _taskDialogState = MutableStateFlow<TaskDialogState?>(null)
     val taskDialogState: StateFlow<TaskDialogState?> = _taskDialogState.asStateFlow()
@@ -624,6 +636,8 @@ class StudyViewModel internal constructor(
         restoreBacklogDialogFromSavedState()
         restoreOnboardingFromSavedState()
         restoreSettingsFromSavedState()
+        restoreSelectedDateFromSavedState()
+        restoreTasksFilterFromSavedState()
         if (autoInitialize) {
             ensureStartupInitialized()
         }
@@ -795,16 +809,110 @@ class StudyViewModel internal constructor(
         }
     }
 
+    private fun updateSelectedDateState(validIsoDate: String) {
+        _selectedDate.value = validIsoDate
+        savedStateHandle[KEY_SELECTED_DATE] = validIsoDate
+    }
+
     fun setSelectedDate(date: String) {
-        if (runCatching { LocalDate.parse(date.trim()) }.isSuccess) {
-            _selectedDate.value = date.trim()
-        }
+        val trimmed = date.trim()
+        val parsed = runCatching { LocalDate.parse(trimmed) }.getOrNull() ?: return
+        updateSelectedDateState(parsed.toString())
     }
 
     fun setSelectedSlotTime(time: String) {
         TaskPlannerManager.normalizeTimeOrNull(time)?.let { normalized ->
             _selectedSlotTime.value = normalized
         }
+    }
+
+    fun setTasksCategoryFilter(category: String) {
+        val normalized = category.trim().uppercase()
+        val safeCategory = if (normalized in ALLOWED_TASKS_FILTER_CATEGORIES) normalized else "ALL"
+        val next = _tasksFilterState.value.copy(selectedCategory = safeCategory)
+        _tasksFilterState.value = next
+        persistTasksFilterState(next)
+    }
+
+    fun setTasksSubjectFilter(subjectId: String?) {
+        val trimmed = subjectId?.trim()?.takeIf { it.isNotEmpty() }
+        val knownSubjects = _lastValidSnapshot.value?.subjects
+        val safeSubjectId = if (trimmed != null && knownSubjects != null && knownSubjects.none { it.id == trimmed }) {
+            null
+        } else {
+            trimmed
+        }
+        val next = _tasksFilterState.value.copy(selectedSubjectId = safeSubjectId)
+        _tasksFilterState.value = next
+        persistTasksFilterState(next)
+    }
+
+    fun clearTasksFilters() {
+        val cleared = TasksFilterState()
+        _tasksFilterState.value = cleared
+        persistTasksFilterState(cleared)
+    }
+
+    private fun pruneStaleTasksSubjectFilter(subjects: List<SubjectEntity>) {
+        val current = _tasksFilterState.value
+        val resolved = resolveTasksFilterWithSubjects(current, subjects)
+        if (resolved != current) {
+            _tasksFilterState.value = resolved
+            persistTasksFilterState(resolved)
+        }
+    }
+
+    private fun persistTasksFilterState(state: TasksFilterState) {
+        if (state.selectedCategory == "ALL") {
+            savedStateHandle.remove<String>(KEY_TASKS_FILTER_CATEGORY)
+        } else {
+            savedStateHandle[KEY_TASKS_FILTER_CATEGORY] = state.selectedCategory
+        }
+        val subjectId = state.selectedSubjectId
+        if (subjectId == null) {
+            savedStateHandle.remove<String>(KEY_TASKS_FILTER_SUBJECT_ID)
+        } else {
+            savedStateHandle[KEY_TASKS_FILTER_SUBJECT_ID] = subjectId
+        }
+    }
+
+    private fun restoreSelectedDateFromSavedState() {
+        val raw = savedStateHandle.get<String>(KEY_SELECTED_DATE)?.trim() ?: return
+        val parsed = runCatching { LocalDate.parse(raw) }.getOrNull()
+        if (parsed != null) {
+            val canonical = parsed.toString()
+            _selectedDate.value = canonical
+            if (raw != canonical) {
+                savedStateHandle[KEY_SELECTED_DATE] = canonical
+            }
+        } else {
+            savedStateHandle.remove<String>(KEY_SELECTED_DATE)
+        }
+    }
+
+    private fun restoreTasksFilterFromSavedState() {
+        val rawCategory = savedStateHandle.get<String>(KEY_TASKS_FILTER_CATEGORY)?.trim()?.uppercase()
+        val safeCategory = if (rawCategory != null && rawCategory in ALLOWED_TASKS_FILTER_CATEGORIES) {
+            rawCategory
+        } else {
+            if (rawCategory != null) {
+                savedStateHandle.remove<String>(KEY_TASKS_FILTER_CATEGORY)
+            }
+            "ALL"
+        }
+        val rawSubject = savedStateHandle.get<String>(KEY_TASKS_FILTER_SUBJECT_ID)?.trim()
+        val safeSubject = if (!rawSubject.isNullOrEmpty()) {
+            rawSubject
+        } else {
+            if (rawSubject != null) {
+                savedStateHandle.remove<String>(KEY_TASKS_FILTER_SUBJECT_ID)
+            }
+            null
+        }
+        _tasksFilterState.value = TasksFilterState(
+            selectedCategory = safeCategory,
+            selectedSubjectId = safeSubject
+        )
     }
 
     fun openCreateTaskDialog(
@@ -836,7 +944,7 @@ class StudyViewModel internal constructor(
         savedTaskDialogFingerprint = null
         saveTaskJob?.cancel()
         saveTaskJob = null
-        _selectedDate.value = state.initialDate
+        updateSelectedDateState(state.initialDate)
         _selectedSlotTime.value = state.initialTime
         _taskDialogState.value = state
         persistTaskDialogState(state)
@@ -1051,7 +1159,7 @@ class StudyViewModel internal constructor(
                             when (result.value) {
                                 is BacklogRecoveryManager.TaskEditResult.Updated -> {
                                     if (_taskDialogState.value?.sessionId == activeSessionId) {
-                                        _selectedDate.value = valid.scheduledDate
+                                        updateSelectedDateState(valid.scheduledDate)
                                         _selectedSlotTime.value = valid.scheduledStartTime
                                         recordMutationOutcome(result)
                                         clearTaskDialogState(cancelActiveJob = false)
@@ -1090,7 +1198,7 @@ class StudyViewModel internal constructor(
                     when (result) {
                         is MutationResult.Success -> {
                             if (_taskDialogState.value?.sessionId == activeSessionId) {
-                                _selectedDate.value = valid.scheduledDate
+                                updateSelectedDateState(valid.scheduledDate)
                                 _selectedSlotTime.value = valid.scheduledStartTime
                                 recordMutationOutcome(result)
                                 clearTaskDialogState(cancelActiveJob = false)
@@ -4161,7 +4269,8 @@ class StudyViewModel internal constructor(
         _mutationRejectionNotice.value = null
         val today = LocalDate.now().toString()
         _todayDate.value = today
-        _selectedDate.value = today
+        updateSelectedDateState(today)
+        clearTasksFilters()
         _selectedSlotTime.value = TaskPlannerManager.defaultDynamicTime()
     }
 
@@ -4973,6 +5082,18 @@ class StudyViewModel internal constructor(
             return ChronoUnit.MILLIS.between(nowInstant, nextInstant).coerceAtLeast(1L)
         }
 
+        internal fun millisUntilNextHour(
+            now: LocalDateTime = LocalDateTime.now(),
+            zoneId: ZoneId = ZoneId.systemDefault()
+        ): Long {
+            val nowZoned = now.atZone(zoneId)
+            val nextHourInstant = nowZoned
+                .truncatedTo(ChronoUnit.HOURS)
+                .plusHours(1)
+                .toInstant()
+            return ChronoUnit.MILLIS.between(nowZoned.toInstant(), nextHourInstant).coerceAtLeast(1L)
+        }
+
         private const val KEY_POMO_SESSION_ID = "pomodoro_session_id"
         private const val KEY_POMO_LAST_COMMITTED_SESSION_ID = "pomodoro_last_committed_session_id"
         private const val KEY_POMO_HAS_ACTIVE = "pomodoro_has_active_session"
@@ -5160,6 +5281,12 @@ class StudyViewModel internal constructor(
             KEY_SETTINGS_PERSISTENCE_ERROR
         )
 
+        private const val KEY_SELECTED_DATE = "planner_selected_date"
+        private const val KEY_TASKS_FILTER_CATEGORY = "tasks_filter_category"
+        private const val KEY_TASKS_FILTER_SUBJECT_ID = "tasks_filter_subject_id"
+        private val ALLOWED_TASKS_FILTER_CATEGORIES =
+            setOf("ALL") + TaskPlannerManager.ALLOWED_TASK_TYPES
+
         internal fun ceilMillisToSeconds(remainingMs: Long): Int {
             if (remainingMs <= 0L) return 0
             return ((remainingMs + 999L) / 1000L).toInt()
@@ -5191,17 +5318,44 @@ class StudyViewModel internal constructor(
                 is MutationResult.Success -> false
             }
 
-        private fun filterAndSortTasksForDate(
+        internal fun resolveTasksFilterWithSubjects(
+            state: TasksFilterState,
+            subjects: List<SubjectEntity>
+        ): TasksFilterState {
+            val subjectId = state.selectedSubjectId
+            return if (subjectId != null && subjects.none { it.id == subjectId }) {
+                state.copy(selectedSubjectId = null)
+            } else {
+                state
+            }
+        }
+
+        internal fun filterAndSortTasksForDate(
             tasks: List<TaskEntity>,
             date: String
-        ): List<TaskEntity> = tasks
-            .filter { it.scheduledDate == date }
-            .sortedWith(
-                compareBy<TaskEntity>(
-                    { it.scheduledStartTime },
-                    { it.id }
+        ): List<TaskEntity> {
+            val normalizedDate = date.trim()
+            val targetParsed = runCatching { LocalDate.parse(normalizedDate) }.getOrNull()
+            return tasks
+                .filter { task ->
+                    val taskDate = task.scheduledDate.trim()
+                    if (targetParsed != null) {
+                        runCatching { LocalDate.parse(taskDate) }.getOrNull() == targetParsed
+                    } else {
+                        taskDate == normalizedDate
+                    }
+                }
+                .sortedWith(
+                    compareBy<TaskEntity>(
+                        {
+                            TaskPlannerManager.parseTimeComponents(it.scheduledStartTime)
+                                ?.let { (h, m) -> h * 60 + m }
+                                ?: Int.MAX_VALUE
+                        },
+                        { it.id }
+                    )
                 )
-            )
+        }
 
         internal fun buildUiSnapshotState(
             snapshotState: VersionedSnapshotState,

@@ -6780,4 +6780,189 @@ class StartupRecoveryViewModelTest {
             Dispatchers.resetMain()
         }
     }
+
+    // ---- Phase 3B.4: Planner selectedDate & Tasks Filter Persistence Tests ----
+
+    @Test
+    fun planner_selectedDateValidatesPersistsRestoresAndHandlesCorruptedSavedState(): Unit = runBlocking {
+        val db = createDatabase()
+        seedUnreconciledDataset(db, tag = "PlannerDateRestore", today = LocalDate.now())
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val sharedHandle = SavedStateHandle()
+        val store1 = ViewModelStore()
+        val store2 = ViewModelStore()
+        val store3 = ViewModelStore()
+        var collectJob: Job? = null
+
+        try {
+            val vm1 = createViewModel(store1, repository, autoInitialize = false, savedStateHandle = sharedHandle)
+            val initialToday = vm1.todayDate.value
+            val validTarget = "2027-01-15"
+
+            // Accepts trimmed valid ISO date and persists it.
+            vm1.setSelectedDate("  $validTarget  ")
+            assertEquals(validTarget, vm1.selectedDate.value)
+            assertEquals(validTarget, sharedHandle.get<String>("planner_selected_date"))
+
+            // Rejects blank, malformed, and impossible calendar dates without changing state.
+            vm1.setSelectedDate("")
+            vm1.setSelectedDate("not-a-date")
+            vm1.setSelectedDate("2026-02-30")
+            assertEquals(validTarget, vm1.selectedDate.value)
+            assertEquals(validTarget, sharedHandle.get<String>("planner_selected_date"))
+
+            // Recreate ViewModel -> selectedDate survives.
+            val vm2 = createViewModel(store2, repository, autoInitialize = false, savedStateHandle = sharedHandle)
+            assertEquals(validTarget, vm2.selectedDate.value)
+
+            // Corrupted SavedStateHandle value falls back cleanly to todayDate and cleans key.
+            val corruptHandle = SavedStateHandle(mapOf("planner_selected_date" to "2026-13-99"))
+            val vm3 = createViewModel(store3, repository, autoInitialize = false, savedStateHandle = corruptHandle)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm3.uiSnapshotState.collect {} }
+            awaitMainUntil { vm3.uiSnapshotState.value.snapshot?.generation == 0L }
+            assertEquals(initialToday, vm3.selectedDate.value)
+            assertNull(corruptHandle.get<String>("planner_selected_date"))
+        } finally {
+            collectJob?.cancelAndJoin()
+            store1.clear()
+            store2.clear()
+            store3.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun tasksFilter_persistsRestoresClearsPrunesStaleSubjectAndResetsOnImport(): Unit = runBlocking {
+        val db = createDatabase()
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        seedUnreconciledDataset(db, tag = "TasksFilterPersist", today = LocalDate.now())
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val sharedHandle = SavedStateHandle()
+        val store1 = ViewModelStore()
+        val store2 = ViewModelStore()
+        val store3 = ViewModelStore()
+        var collectJob1: Job? = null
+        var collectJob2: Job? = null
+        var collectJob3: Job? = null
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        CleanupTestSafDocumentsProvider.reset()
+        val providerInfo = ProviderInfo().apply {
+            authority = CLEANUP_TEST_SAF_AUTHORITY
+            packageName = context.packageName
+            name = CleanupTestSafDocumentsProvider::class.java.name
+            exported = true
+            grantUriPermissions = true
+            readPermission = android.Manifest.permission.MANAGE_DOCUMENTS
+            writePermission = android.Manifest.permission.MANAGE_DOCUMENTS
+        }
+        Robolectric.buildContentProvider(CleanupTestSafDocumentsProvider::class.java).create(providerInfo)
+        Shadows.shadowOf(context.packageManager).addResolveInfoForIntent(
+            Intent(DocumentsContract.PROVIDER_INTERFACE),
+            ResolveInfo().apply { this.providerInfo = providerInfo }
+        )
+
+        try {
+            val vm1 = createViewModel(store1, repository, autoInitialize = false, savedStateHandle = sharedHandle)
+            collectJob1 = launch(start = CoroutineStart.UNDISPATCHED) { vm1.uiSnapshotState.collect {} }
+            awaitMainUntil { vm1.uiSnapshotState.value.snapshot?.generation == 0L }
+
+            val firstSubjectId = vm1.uiSnapshotState.value.snapshot!!.subjects.first().id
+            vm1.setSelectedDate("2027-02-20")
+            vm1.setTasksCategoryFilter("THEORY")
+            vm1.setTasksSubjectFilter(firstSubjectId)
+            assertEquals("THEORY", vm1.tasksFilterState.value.selectedCategory)
+            assertEquals(firstSubjectId, vm1.tasksFilterState.value.selectedSubjectId)
+            assertEquals("THEORY", sharedHandle.get<String>("tasks_filter_category"))
+            assertEquals(firstSubjectId, sharedHandle.get<String>("tasks_filter_subject_id"))
+
+            // Unknown subject ID is ignored safely.
+            vm1.setTasksSubjectFilter("does_not_exist")
+            assertNull(vm1.tasksFilterState.value.selectedSubjectId)
+            assertNull(sharedHandle.get<String>("tasks_filter_subject_id"))
+
+            // Re-apply valid subject and recreate ViewModel -> both category & subject survive.
+            vm1.setTasksSubjectFilter(firstSubjectId)
+            collectJob1.cancelAndJoin()
+            collectJob1 = null
+
+            val vm2 = createViewModel(store2, repository, autoInitialize = false, savedStateHandle = sharedHandle)
+            collectJob2 = launch(start = CoroutineStart.UNDISPATCHED) { vm2.uiSnapshotState.collect {} }
+            awaitMainUntil { vm2.uiSnapshotState.value.snapshot?.generation == 0L }
+            assertEquals("THEORY", vm2.tasksFilterState.value.selectedCategory)
+            assertEquals(firstSubjectId, vm2.tasksFilterState.value.selectedSubjectId)
+            assertEquals("2027-02-20", vm2.selectedDate.value)
+
+            // Real backup import resets both selectedDate and tasksFilterState (+ SavedStateHandle keys).
+            val backupUri = CleanupTestSafDocumentsProvider.putImmediateDocument(
+                docId = "phase3b4_import_reset",
+                displayName = "phase3b4_reset.json",
+                content = buildMinimalBackupJson("Phase3B4 Import").toByteArray(Charsets.UTF_8)
+            )
+            assertTrue(vm2.requestImportLaunch())
+            vm2.stageImportFromUri(backupUri)
+            awaitMainUntil { vm2.importUiState.value is StudyImportUiState.PreviewReady }
+            vm2.confirmStagedImport(expectedGeneration = 0L)
+            awaitMainUntil { vm2.importUiState.value is StudyImportUiState.Succeeded }
+
+            val todayStr = LocalDate.now().toString()
+            assertEquals(todayStr, vm2.todayDate.value)
+            assertEquals(todayStr, vm2.selectedDate.value)
+            assertEquals(todayStr, sharedHandle.get<String>("planner_selected_date"))
+            assertEquals("ALL", vm2.tasksFilterState.value.selectedCategory)
+            assertNull(vm2.tasksFilterState.value.selectedSubjectId)
+            assertNull(sharedHandle.get<String>("tasks_filter_category"))
+            assertNull(sharedHandle.get<String>("tasks_filter_subject_id"))
+            collectJob2.cancelAndJoin()
+            collectJob2 = null
+
+            // Corrupted category and removed subject restored from SavedStateHandle are cleaned safely.
+            val staleHandle = SavedStateHandle(
+                mapOf(
+                    "tasks_filter_category" to "BOGUS_TYPE",
+                    "tasks_filter_subject_id" to "removed_subject"
+                )
+            )
+            val commitSession = coordinator.beginImport() as ImportBeginResult.Acquired
+            coordinator.activateImportAndRunTransaction(db, commitSession.session) {
+                db.subjectDao().deleteAll()
+                db.subjectDao().insertAll(
+                    listOf(
+                        SubjectEntity(
+                            id = "only_remaining",
+                            name = "Remaining",
+                            colorHex = "#123456",
+                            iconName = "book",
+                            totalChapters = 5,
+                            completedChapters = 0,
+                            priorityScore = 3
+                        )
+                    )
+                )
+            }
+            val vm3 = createViewModel(store3, repository, autoInitialize = false, savedStateHandle = staleHandle)
+            collectJob3 = launch(start = CoroutineStart.UNDISPATCHED) { vm3.uiSnapshotState.collect {} }
+            awaitMainUntil {
+                vm3.uiSnapshotState.value.snapshot?.subjects?.singleOrNull()?.id == "only_remaining"
+            }
+            assertEquals("ALL", vm3.tasksFilterState.value.selectedCategory)
+            assertNull(vm3.tasksFilterState.value.selectedSubjectId)
+            assertNull(staleHandle.get<String>("tasks_filter_category"))
+            assertNull(staleHandle.get<String>("tasks_filter_subject_id"))
+        } finally {
+            collectJob1?.cancelAndJoin()
+            collectJob2?.cancelAndJoin()
+            collectJob3?.cancelAndJoin()
+            store1.clear()
+            store2.clear()
+            store3.clear()
+            Dispatchers.resetMain()
+        }
+    }
 }

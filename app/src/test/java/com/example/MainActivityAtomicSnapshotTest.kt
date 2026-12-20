@@ -20,8 +20,10 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.StateRestorationTester
@@ -69,6 +71,7 @@ import com.example.data.model.VersionedSnapshotState
 import com.example.data.repository.StudyRepository
 import com.example.data.repository.TaskValidationResult
 import com.example.ui.screens.AiMentorScreen
+import com.example.ui.screens.PlannerScreen
 import com.example.ui.theme.MyApplicationTheme
 import com.example.viewmodel.PomodoroClock
 import com.example.viewmodel.StudyUiSnapshotState
@@ -4893,6 +4896,231 @@ class MainActivityAtomicSnapshotTest {
             assertTrue(vm.settingsState.value!!.isSessionInvalidated)
             composeTestRule.onNodeWithTag("settings_screen").assertIsDisplayed()
             composeTestRule.onAllNodesWithTag("onboarding_screen").assertCountEquals(0)
+        } finally {
+            store.clear()
+        }
+    }
+
+    // ---- Phase 3B.4: Planner Date & TasksScreen Filter Polish UI Tests ----
+
+    @Test
+    fun plannerScreen_liveTodayDatePrevNextBoundariesDistantDateHourIndicatorAndEmptyBanner(): Unit = runBlocking {
+        var selectedDate by mutableStateOf("2026-12-31")
+        var todayDate by mutableStateOf("2026-12-31")
+        var currentHour by mutableStateOf(9)
+        var tasks by mutableStateOf<List<TaskEntity>>(emptyList())
+        var clickedSlot: Pair<String, String>? = null
+
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                PlannerScreen(
+                    selectedDate = selectedDate,
+                    todayDate = todayDate,
+                    currentHourOverride = currentHour,
+                    onSelectDate = { selectedDate = it },
+                    tasks = tasks,
+                    onToggleTask = {},
+                    onStartPomodoro = {},
+                    onAddTaskClick = {},
+                    onAddTaskAtSlot = { d, t -> clickedSlot = d to t }
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        // Viewing today: Today button disabled, current-hour indicator on 09, empty-day banner visible, slot tappable.
+        composeTestRule.onNodeWithTag("planner_today_button").assertIsNotEnabled()
+        composeTestRule.onNodeWithTag("date_chip_2026-12-31").assertIsSelected()
+        composeTestRule.onNodeWithTag("planner_empty_day_banner").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("planner_timeline_list")
+            .performScrollToNode(hasTestTag("planner_current_hour_indicator_09"))
+        composeTestRule.onNodeWithTag("planner_current_hour_indicator_09").assertIsDisplayed()
+
+        // Advancing live hour moves indicator to 14 without reopening Planner.
+        composeTestRule.runOnIdle { currentHour = 14 }
+        composeTestRule.waitForIdle()
+        composeTestRule.onAllNodesWithTag("planner_current_hour_indicator_09").assertCountEquals(0)
+        composeTestRule.onNodeWithTag("planner_timeline_list")
+            .performScrollToNode(hasTestTag("planner_current_hour_indicator_14"))
+        composeTestRule.onNodeWithTag("planner_current_hour_indicator_14").assertIsDisplayed()
+
+        // Empty slot remains tappable even with empty-day banner shown.
+        composeTestRule.onNodeWithTag("planner_timeline_list")
+            .performScrollToNode(hasTestTag("empty_slot_08"))
+        composeTestRule.onNodeWithTag("empty_slot_08").performClick()
+        assertEquals("2026-12-31" to "08:00", clickedSlot)
+
+        // Next day crosses year boundary (2026-12-31 -> 2027-01-01), header shows year, Today button enables.
+        composeTestRule.onNodeWithTag("planner_next_day_button").performClick()
+        composeTestRule.waitForIdle()
+        assertEquals("2027-01-01", selectedDate)
+        composeTestRule.onNodeWithTag("planner_header_date").assertTextContains("2027", substring = true)
+        composeTestRule.onNodeWithTag("planner_today_button").assertIsEnabled()
+
+        // Previous day crosses back to 2026-12-31.
+        composeTestRule.onNodeWithTag("planner_prev_day_button").performClick()
+        composeTestRule.waitForIdle()
+        assertEquals("2026-12-31", selectedDate)
+
+        // Leap day boundary: 2024-02-28 -> 2024-02-29 -> 2024-03-01.
+        composeTestRule.runOnIdle { selectedDate = "2024-02-28" }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("planner_next_day_button").performClick()
+        composeTestRule.waitForIdle()
+        assertEquals("2024-02-29", selectedDate)
+        composeTestRule.onNodeWithTag("date_chip_2024-02-29").assertIsDisplayed().assertIsSelected()
+        composeTestRule.onNodeWithTag("planner_header_date").assertTextContains("2024", substring = true)
+        composeTestRule.onNodeWithTag("planner_next_day_button").performClick()
+        composeTestRule.waitForIdle()
+        assertEquals("2024-03-01", selectedDate)
+
+        // Advancing todayDate past midnight updates Today button target to the new day.
+        composeTestRule.runOnIdle { todayDate = "2027-01-01" }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("planner_today_button").assertIsEnabled().performClick()
+        composeTestRule.waitForIdle()
+        assertEquals("2027-01-01", selectedDate)
+
+        // Adding a task hides the empty-day banner.
+        composeTestRule.runOnIdle {
+            tasks = listOf(
+                TaskEntity(
+                    id = 701L,
+                    subjectId = "physics",
+                    title = "Optics Review",
+                    scheduledDate = "2027-01-01",
+                    scheduledStartTime = "08:00"
+                )
+            )
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onAllNodesWithTag("planner_empty_day_banner").assertCountEquals(0)
+        composeTestRule.onNodeWithTag("planner_timeline_list")
+            .performScrollToNode(hasTestTag("timeline_task_701"))
+        composeTestRule.onNodeWithTag("timeline_task_701").assertIsDisplayed()
+    }
+
+    @Test
+    fun plannerScreen_datePickerDialogSurvivesStateRestoration() {
+        val restorationTester = StateRestorationTester(composeTestRule)
+        restorationTester.setContent {
+            MyApplicationTheme {
+                PlannerScreen(
+                    selectedDate = "2026-06-15",
+                    todayDate = "2026-06-15",
+                    currentHourOverride = 10,
+                    onSelectDate = {},
+                    tasks = emptyList(),
+                    onToggleTask = {},
+                    onStartPomodoro = {},
+                    onAddTaskClick = {}
+                )
+            }
+        }
+        composeTestRule.onNodeWithTag("planner_date_picker_button").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Cancel").assertIsDisplayed()
+
+        restorationTester.emulateSavedInstanceStateRestore()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Cancel").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Cancel").performClick()
+    }
+
+    @Test
+    fun tasksScreen_filtersPersistAcrossTabsClearEmptyStatesCountWordingAndNonClickableBadge(): Unit = runBlocking {
+        val db = createDatabase()
+        val today = LocalDate.now().toString()
+        seedDataset(db = db, tag = "TasksFilterUi", today = today)
+        val seededTasks = db.taskDao().getAllTasksSync()
+        val firstTask = seededTasks.first()
+        db.taskDao().updateTask(
+            firstTask.copy(
+                title = "Physics Theory Completed",
+                subjectId = "physics",
+                taskType = "THEORY",
+                status = "COMPLETED"
+            )
+        )
+        db.taskDao().insertTask(
+            TaskEntity(
+                subjectId = "chemistry",
+                title = "Chem Revision Task",
+                taskType = "REVISION",
+                priority = "HIGH",
+                status = "PENDING",
+                scheduledDate = today,
+                scheduledStartTime = "11:00"
+            )
+        )
+        val (vm, store) = createViewModel(repository = StudyRepository(db))
+
+        try {
+            composeTestRule.setContent {
+                MyApplicationTheme {
+                    SmartStudyApp(viewModel = vm)
+                }
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("dashboard_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            // Navigate to Tasks tab.
+            composeTestRule.onNodeWithTag("nav_tasks").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("tasks_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+            // Count label says "2 tasks", never "active".
+            composeTestRule.onNodeWithTag("tasks_count_label").assertTextContains("2 tasks", substring = false)
+            composeTestRule.onAllNodesWithTag("tasks_clear_filters_button").assertCountEquals(0)
+
+            // Task-type badge is NOT clickable.
+            composeTestRule.onAllNodes(
+                hasTestTag("task_type_badge_${firstTask.id}") and hasClickAction()
+            ).assertCountEquals(0)
+
+            // Combined filter: THEORY + Physics -> 1 matching task ("Showing 1 of 2 tasks").
+            composeTestRule.onNodeWithTag("tasks_category_chip_THEORY").performClick()
+            composeTestRule.onNodeWithTag("tasks_subject_chip_physics").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("tasks_count_label").assertTextContains("Showing 1 of 2 tasks")
+            composeTestRule.onNodeWithTag("tasks_clear_filters_button").assertIsDisplayed()
+
+            // Switch to Planner and back -> filters persist.
+            composeTestRule.onNodeWithTag("nav_planner").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("planner_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+            // Confirm PlannerScreen has NO filter controls introduced.
+            composeTestRule.onAllNodesWithTag("tasks_category_chip_THEORY").assertCountEquals(0)
+            composeTestRule.onAllNodesWithTag("tasks_clear_filters_button").assertCountEquals(0)
+
+            composeTestRule.onNodeWithTag("nav_tasks").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("tasks_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+            assertEquals("THEORY", vm.tasksFilterState.value.selectedCategory)
+            assertEquals("physics", vm.tasksFilterState.value.selectedSubjectId)
+            composeTestRule.onNodeWithTag("tasks_count_label").assertTextContains("Showing 1 of 2 tasks")
+
+            // Combined filter with zero matches (MOCK_TEST + Physics) -> filtered empty state + Clear Filters.
+            composeTestRule.onNodeWithTag("tasks_category_chip_MOCK_TEST").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("tasks_empty_filtered").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("tasks_empty_clear_filters_button")
+                .performScrollTo()
+                .assertIsDisplayed()
+                .performClick()
+            composeTestRule.waitForIdle()
+            assertEquals("ALL", vm.tasksFilterState.value.selectedCategory)
+            assertNull(vm.tasksFilterState.value.selectedSubjectId)
+            composeTestRule.onNodeWithTag("tasks_count_label").assertTextContains("2 tasks", substring = false)
+            composeTestRule.onAllNodesWithTag("tasks_empty_filtered").assertCountEquals(0)
+            composeTestRule.onAllNodesWithTag("tasks_clear_filters_button").assertCountEquals(0)
         } finally {
             store.clear()
         }

@@ -137,6 +137,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
     val onboardingCompletedEvent by viewModel.onboardingCompletedEvent.collectAsStateWithLifecycle()
     val settingsState by viewModel.settingsState.collectAsStateWithLifecycle()
     val settingsSavedEvent by viewModel.settingsSavedEvent.collectAsStateWithLifecycle()
+    val tasksFilterState by viewModel.tasksFilterState.collectAsStateWithLifecycle()
     val isExportingData by viewModel.isExportingData.collectAsStateWithLifecycle()
     val isExportPickerPending by viewModel.isExportPickerPending.collectAsStateWithLifecycle()
     val exportResult by viewModel.exportResult.collectAsStateWithLifecycle()
@@ -636,6 +637,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
 
                 ScreenTab.PLANNER -> PlannerScreen(
                     selectedDate = selectedDate,
+                    todayDate = todayDate,
                     onSelectDate = { viewModel.setSelectedDate(it) },
                     tasks = uiState.tasksForSelectedDate,
                     loggedMinutesByTaskId = uiState.loggedMinutesByTaskId,
@@ -678,6 +680,11 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                     tasks = uiState.allTasks,
                     subjects = snapshot.subjects,
                     loggedMinutesByTaskId = uiState.loggedMinutesByTaskId,
+                    selectedCategory = tasksFilterState.selectedCategory,
+                    selectedSubjectId = tasksFilterState.selectedSubjectId,
+                    onSelectCategory = { viewModel.setTasksCategoryFilter(it) },
+                    onSelectSubject = { viewModel.setTasksSubjectFilter(it) },
+                    onClearFilters = { viewModel.clearTasksFilters() },
                     onToggleTask = { task ->
                         dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
                             viewModel.toggleTask(task, expectedGeneration = gen)

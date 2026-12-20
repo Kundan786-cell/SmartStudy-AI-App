@@ -4,6 +4,7 @@ import androidx.lifecycle.Lifecycle
 import com.example.data.model.BacklogEntity
 import com.example.data.model.ChapterEntity
 import com.example.data.model.StudyLogEntity
+import com.example.data.model.SubjectEntity
 import com.example.data.model.TaskEntity
 import com.example.data.model.UserProfileEntity
 import com.example.data.repository.BacklogCommitStore
@@ -18,6 +19,7 @@ import com.example.data.repository.TaskPlannerManager
 import com.example.data.repository.TaskValidationResult
 import com.example.ui.screens.formatPlannerTaskDurationLabel
 import com.example.viewmodel.StudyViewModel
+import com.example.viewmodel.TasksFilterState
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -3477,6 +3479,80 @@ class SmartStudyLogicTest {
         BacklogRecoveryManager.toggleTaskCompletion(store, completed, day2.plusDays(1))
         assertEquals(2, store.logsList.size)
         assertEquals(listOf(30, 60), store.logsList.map { it.sessionMinutes }.sorted())
+    }
+
+    // ==================== PHASE 3B.4: PLANNER DATE, SORTING & FILTER LOGIC ====================
+
+    @Test
+    fun testFilterAndSortTasksForDateUsesNumericTimeAndTrimmedIsoDates() {
+        val targetDate = "2026-03-15"
+        val tasks = listOf(
+            TaskEntity(id = 10L, subjectId = "physics", title = "10:00", scheduledDate = targetDate, scheduledStartTime = "10:00"),
+            TaskEntity(id = 2L, subjectId = "chemistry", title = "NULL time", scheduledDate = " $targetDate ", scheduledStartTime = null),
+            TaskEntity(id = 5L, subjectId = "mathematics", title = "8:00 unpadded", scheduledDate = targetDate, scheduledStartTime = "8:00"),
+            TaskEntity(id = 3L, subjectId = "biology", title = "05:30 early", scheduledDate = targetDate, scheduledStartTime = "05:30"),
+            TaskEntity(id = 1L, subjectId = "physics", title = "Flexible", scheduledDate = targetDate, scheduledStartTime = "Flexible"),
+            TaskEntity(id = 4L, subjectId = "chemistry", title = "08:00 tie", scheduledDate = targetDate, scheduledStartTime = "08:00"),
+            TaskEntity(id = 99L, subjectId = "physics", title = "Other day", scheduledDate = "2026-03-16", scheduledStartTime = "06:00")
+        )
+
+        val result = StudyViewModel.filterAndSortTasksForDate(tasks, "  $targetDate  ")
+        // 05:30 (3) -> 08:00 (4) -> 8:00 (5) -> 10:00 (10) -> Flexible (1) -> null (2)
+        assertEquals(listOf(3L, 4L, 5L, 10L, 1L, 2L), result.map { it.id })
+    }
+
+    @Test
+    fun testMillisUntilNextHourHandlesNormalMidnightAndDstTransitions() {
+        val utc = ZoneId.of("UTC")
+        assertEquals(
+            15 * 60_000L,
+            StudyViewModel.millisUntilNextHour(LocalDateTime.of(2026, 3, 15, 10, 45, 0), utc)
+        )
+        assertEquals(
+            60 * 60_000L,
+            StudyViewModel.millisUntilNextHour(LocalDateTime.of(2026, 3, 15, 10, 0, 0), utc)
+        )
+        assertEquals(
+            1_000L,
+            StudyViewModel.millisUntilNextHour(LocalDateTime.of(2026, 3, 15, 23, 59, 59), utc)
+        )
+
+        // US Eastern spring forward: 2026-03-08 01:30 EST -> next real hour is 03:00 EDT (30 min away)
+        val ny = ZoneId.of("America/New_York")
+        assertEquals(
+            30 * 60_000L,
+            StudyViewModel.millisUntilNextHour(LocalDateTime.of(2026, 3, 8, 1, 30, 0), ny)
+        )
+        // US Eastern fall back: 2026-11-01 01:30 EDT -> next real hour is 01:00 EST (30 min away)
+        assertEquals(
+            30 * 60_000L,
+            StudyViewModel.millisUntilNextHour(LocalDateTime.of(2026, 11, 1, 1, 30, 0), ny)
+        )
+    }
+
+    @Test
+    fun testTasksFilterStateHasActiveFiltersAndPrunesStaleSubjects() {
+        val subjects = listOf(
+            SubjectEntity(id = "physics", name = "Physics", colorHex = "#000000", iconName = "atom", totalChapters = 10, completedChapters = 0, priorityScore = 5),
+            SubjectEntity(id = "chemistry", name = "Chemistry", colorHex = "#000000", iconName = "flask", totalChapters = 10, completedChapters = 0, priorityScore = 4)
+        )
+
+        val defaultState = TasksFilterState()
+        assertFalse(defaultState.hasActiveFilters)
+
+        val categoryOnly = TasksFilterState(selectedCategory = "THEORY", selectedSubjectId = null)
+        assertTrue(categoryOnly.hasActiveFilters)
+        assertEquals(categoryOnly, StudyViewModel.resolveTasksFilterWithSubjects(categoryOnly, subjects))
+
+        val validSubject = TasksFilterState(selectedCategory = "ALL", selectedSubjectId = "physics")
+        assertTrue(validSubject.hasActiveFilters)
+        assertEquals(validSubject, StudyViewModel.resolveTasksFilterWithSubjects(validSubject, subjects))
+
+        val staleSubject = TasksFilterState(selectedCategory = "REVISION", selectedSubjectId = "removed_subject")
+        val pruned = StudyViewModel.resolveTasksFilterWithSubjects(staleSubject, subjects)
+        assertEquals("REVISION", pruned.selectedCategory)
+        assertNull(pruned.selectedSubjectId)
+        assertTrue(pruned.hasActiveFilters)
     }
 }
 
