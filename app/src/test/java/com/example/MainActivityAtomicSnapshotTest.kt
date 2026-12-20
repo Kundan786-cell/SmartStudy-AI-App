@@ -4803,4 +4803,98 @@ class MainActivityAtomicSnapshotTest {
             store.clear()
         }
     }
+
+    @Test
+    fun settingsScreen_invalidatedSessionDisablesResetOnboardingButtonWhileReloadRemainsAvailable(): Unit = runBlocking {
+        val db = createDatabase()
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        val today = LocalDate.now().toString()
+        seedDataset(db = db, tag = "SettingsUiStaleResetBtn", today = today)
+        val baseProfile = db.userProfileDao().getProfile()!!
+        db.userProfileDao().insertOrUpdate(
+            baseProfile.copy(
+                displayName = "Original Student",
+                schoolOrCoaching = "Original Coaching",
+                dailyTargetHours = 6.5f,
+                onboardingCompleted = true
+            )
+        )
+        val (vm, store) = createViewModel(repository = StudyRepository(db))
+
+        try {
+            composeTestRule.setContent {
+                MyApplicationTheme {
+                    SmartStudyApp(viewModel = vm)
+                }
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("dashboard_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            composeTestRule.onNodeWithTag("topbar_settings_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("settings_screen").fetchSemanticsNodes().isNotEmpty() &&
+                    vm.settingsState.value != null
+            }
+
+            composeTestRule.onNodeWithTag("settings_screen")
+                .performScrollToNode(hasTestTag("settings_name_input"))
+            composeTestRule.onNodeWithTag("settings_name_input").performTextReplacement("Stale Draft")
+
+            // Advance dataset generation to 1 so saving triggers StaleGeneration invalidation.
+            val commitSession = coordinator.beginImport() as ImportBeginResult.Acquired
+            coordinator.activateImportAndRunTransaction(db, commitSession.session) {
+                db.userProfileDao().insertOrUpdate(
+                    baseProfile.copy(
+                        displayName = "Post-Import Student",
+                        schoolOrCoaching = "Post-Import Coaching",
+                        dailyTargetHours = 8.0f,
+                        onboardingCompleted = true
+                    )
+                )
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.uiSnapshotState.value.snapshot?.generation == 1L
+            }
+
+            composeTestRule.onNodeWithTag("settings_screen")
+                .performScrollToNode(hasTestTag("save_profile_button"))
+            composeTestRule.onNodeWithTag("save_profile_button")
+                .performScrollTo()
+                .assertIsDisplayed()
+                .performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.settingsState.value?.isSessionInvalidated == true &&
+                    composeTestRule.onAllNodesWithTag("settings_reload_latest_button").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            // Reload Latest remains visible and enabled.
+            composeTestRule.onNodeWithTag("settings_reload_latest_button")
+                .performScrollTo()
+                .assertIsDisplayed()
+                .assertIsEnabled()
+
+            // Re-run Onboarding button must be disabled and clicking it cannot trigger reset or navigate.
+            composeTestRule.onNodeWithTag("settings_screen")
+                .performScrollToNode(hasTestTag("reset_onboarding_button"))
+            composeTestRule.onNodeWithTag("reset_onboarding_button")
+                .performScrollTo()
+                .assertIsDisplayed()
+                .assertIsNotEnabled()
+                .performClick()
+            composeTestRule.waitForIdle()
+
+            assertNull(vm.resetOnboardingJob)
+            assertTrue(db.userProfileDao().getProfile()!!.onboardingCompleted)
+            assertTrue(vm.settingsState.value!!.isSessionInvalidated)
+            composeTestRule.onNodeWithTag("settings_screen").assertIsDisplayed()
+            composeTestRule.onAllNodesWithTag("onboarding_screen").assertCountEquals(0)
+        } finally {
+            store.clear()
+        }
+    }
 }

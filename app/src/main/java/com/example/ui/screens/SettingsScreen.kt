@@ -777,7 +777,7 @@ fun SettingsScreen(
                     )
                     OutlinedButton(
                         onClick = onResetOnboarding,
-                        enabled = !isImportBusy && !isSaving && !isResetting,
+                        enabled = controlsEnabled,
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .heightIn(min = 48.dp)

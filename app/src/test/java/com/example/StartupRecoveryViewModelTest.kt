@@ -6330,4 +6330,454 @@ class StartupRecoveryViewModelTest {
             Dispatchers.resetMain()
         }
     }
+
+    // ---- Phase 3B.3.8: Settings P2 Remediation Regression Tests ----
+
+    @Test
+    fun settings_resetStartedWithNoSessionDoesNotClearOrMutateLaterSession() = runBlocking {
+        val db = createDatabase()
+        seedUnreconciledDataset(db, tag = "ResetNoSessionIso", today = LocalDate.now())
+        val baseProfile = db.userProfileDao().getProfile()!!
+        db.userProfileDao().insertOrUpdate(
+            baseProfile.copy(
+                displayName = "Base Student",
+                schoolOrCoaching = "Base Coaching",
+                onboardingCompleted = true
+            )
+        )
+
+        val sharedHandle = SavedStateHandle()
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false, savedStateHandle = sharedHandle)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            awaitMainUntil { vm.uiSnapshotState.value.snapshot?.generation == 0L }
+            assertNull(vm.settingsState.value)
+
+            // 1. requestResetOnboardingFromSettings() started with _settingsState.value == null
+            val entered1 = CompletableDeferred<Unit>()
+            val release1 = CompletableDeferred<Unit>()
+            val baseline1 = ioDispatcher.totalDispatches
+            ioDispatcher.onBeforeDispatch = { num ->
+                if (num == baseline1 + 1) {
+                    entered1.complete(Unit)
+                    release1.await()
+                }
+            }
+
+            assertTrue(vm.requestResetOnboardingFromSettings())
+            val job1 = vm.resetOnboardingJob!!
+            val done1 = CompletableDeferred<Throwable?>()
+            job1.invokeOnCompletion { done1.complete(it) }
+            awaitMainUntil { entered1.isCompleted }
+            withTimeout(5_000L) { entered1.await() }
+
+            // Open a new Settings session while the no-session reset is in flight.
+            vm.ensureSettingsDraftInitialized()
+            vm.updateSettingsName("New Session Draft")
+            val session1 = vm.settingsState.value!!
+            val keys1 = sharedHandle.keys().filter { it.startsWith("settings_") }.associateWith { sharedHandle.get<Any>(it) }
+            assertTrue(keys1.isNotEmpty())
+
+            release1.complete(Unit)
+            awaitMainUntil { done1.isCompleted }
+            ioDispatcher.onBeforeDispatch = null
+            assertNull(done1.await())
+
+            // DB reset committed, yet the newer Settings session and its SavedStateHandle keys remain untouched.
+            assertFalse(db.userProfileDao().getProfile()!!.onboardingCompleted)
+            assertEquals(session1, vm.settingsState.value)
+            assertEquals(session1.sessionId, vm.settingsState.value!!.sessionId)
+            assertEquals("New Session Draft", vm.settingsState.value!!.draft.displayName)
+            assertEquals("Base Student", vm.settingsState.value!!.baselineDraft.displayName)
+            assertEquals(keys1, sharedHandle.keys().filter { it.startsWith("settings_") }.associateWith { sharedHandle.get<Any>(it) })
+            assertNull(vm.lastMutationRejection.value)
+
+            // 2. Legacy resetOnboarding() started with _settingsState.value == null
+            vm.discardSettingsDraft()
+            assertNull(vm.settingsState.value)
+            db.userProfileDao().insertOrUpdate(db.userProfileDao().getProfile()!!.copy(onboardingCompleted = true))
+            awaitMainUntil { vm.uiSnapshotState.value.snapshot?.userProfile?.onboardingCompleted == true }
+
+            val entered2 = CompletableDeferred<Unit>()
+            val release2 = CompletableDeferred<Unit>()
+            val baseline2 = ioDispatcher.totalDispatches
+            ioDispatcher.onBeforeDispatch = { num ->
+                if (num == baseline2 + 1) {
+                    entered2.complete(Unit)
+                    release2.await()
+                }
+            }
+
+            vm.resetOnboarding(expectedGeneration = 0L)
+            val job2 = vm.resetOnboardingJob!!
+            val done2 = CompletableDeferred<Throwable?>()
+            job2.invokeOnCompletion { done2.complete(it) }
+            awaitMainUntil { entered2.isCompleted }
+            withTimeout(5_000L) { entered2.await() }
+
+            vm.ensureSettingsDraftInitialized()
+            vm.updateSettingsName("Legacy Later Session")
+            val session2 = vm.settingsState.value!!
+            val keys2 = sharedHandle.keys().filter { it.startsWith("settings_") }.associateWith { sharedHandle.get<Any>(it) }
+
+            release2.complete(Unit)
+            awaitMainUntil { done2.isCompleted }
+            ioDispatcher.onBeforeDispatch = null
+            assertNull(done2.await())
+
+            assertFalse(db.userProfileDao().getProfile()!!.onboardingCompleted)
+            assertEquals(session2, vm.settingsState.value)
+            assertEquals(session2.sessionId, vm.settingsState.value!!.sessionId)
+            assertEquals("Legacy Later Session", vm.settingsState.value!!.draft.displayName)
+            assertEquals(keys2, sharedHandle.keys().filter { it.startsWith("settings_") }.associateWith { sharedHandle.get<Any>(it) })
+            assertNull(vm.lastMutationRejection.value)
+        } finally {
+            ioDispatcher.onBeforeDispatch = null
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun settings_resetRejectionStartedWithNoSessionDoesNotMutateLaterSession() = runBlocking {
+        val db = createDatabase()
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        seedUnreconciledDataset(db, tag = "ResetNoSessionRej", today = LocalDate.now())
+        val baseProfile = db.userProfileDao().getProfile()!!
+        db.userProfileDao().insertOrUpdate(
+            baseProfile.copy(
+                displayName = "Original Student",
+                schoolOrCoaching = "Original Coaching",
+                onboardingCompleted = true
+            )
+        )
+
+        val sharedHandle = SavedStateHandle()
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false, savedStateHandle = sharedHandle)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            awaitMainUntil { vm.uiSnapshotState.value.snapshot?.generation == 0L }
+            assertNull(vm.settingsState.value)
+
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val baseline = ioDispatcher.totalDispatches
+            ioDispatcher.onBeforeDispatch = { num ->
+                if (num == baseline + 1) {
+                    entered.complete(Unit)
+                    release.await()
+                }
+            }
+
+            assertTrue(vm.requestResetOnboardingFromSettings())
+            val resetJob = vm.resetOnboardingJob!!
+            val resetDone = CompletableDeferred<Throwable?>()
+            resetJob.invokeOnCompletion { resetDone.complete(it) }
+            awaitMainUntil { entered.isCompleted }
+            withTimeout(5_000L) { entered.await() }
+
+            // Advance generation so the paused reset will be rejected with StaleGeneration.
+            val commitSession = coordinator.beginImport() as ImportBeginResult.Acquired
+            coordinator.activateImportAndRunTransaction(db, commitSession.session) {
+                db.userProfileDao().insertOrUpdate(
+                    baseProfile.copy(
+                        displayName = "Post-Import Student",
+                        schoolOrCoaching = "Post-Import Coaching",
+                        onboardingCompleted = true
+                    )
+                )
+            }
+            awaitMainUntil { vm.uiSnapshotState.value.snapshot?.generation == 1L }
+
+            // Open a fresh Settings session at generation 1 while the old no-session reset is still paused.
+            vm.ensureSettingsDraftInitialized()
+            vm.updateSettingsName("Fresh Gen1 Draft")
+            val newSession = vm.settingsState.value!!
+            assertEquals(1L, newSession.capturedGeneration)
+
+            release.complete(Unit)
+            awaitMainUntil { resetDone.isCompleted }
+            ioDispatcher.onBeforeDispatch = null
+            assertNull(resetDone.await())
+
+            // Rejection outcome is recorded, yet the new session is NOT invalidated or given a persistenceError.
+            assertTrue(vm.lastMutationRejection.value is MutationResult.Rejected.StaleGeneration)
+            assertEquals(newSession, vm.settingsState.value)
+            assertFalse(vm.settingsState.value!!.isSessionInvalidated)
+            assertNull(vm.settingsState.value!!.persistenceError)
+            assertEquals("Fresh Gen1 Draft", vm.settingsState.value!!.draft.displayName)
+            assertTrue(db.userProfileDao().getProfile()!!.onboardingCompleted)
+        } finally {
+            ioDispatcher.onBeforeDispatch = null
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun settings_legacyUpdateProfileSettingsEnforcesSessionIsolationEventScopingInvalidationAndErrors() = runBlocking {
+        val db = createDatabase()
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        seedUnreconciledDataset(db, tag = "LegacySettingsSafe", today = LocalDate.now())
+        val baseProfile = db.userProfileDao().getProfile()!!
+        db.userProfileDao().insertOrUpdate(
+            baseProfile.copy(
+                displayName = "Initial Name",
+                schoolOrCoaching = "Initial Coaching",
+                dailyTargetHours = 6.5f,
+                onboardingCompleted = true
+            )
+        )
+
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            awaitMainUntil { vm.uiSnapshotState.value.snapshot?.generation == 0L }
+
+            // 1. No-session legacy call with no session opened later emits event and persists.
+            vm.updateProfileSettings("NoSession Saved", "Allen", 7.5f, expectedGeneration = 0L)
+            val noSessionJob = vm.saveSettingsJob!!
+            val noSessionDone = CompletableDeferred<Throwable?>()
+            noSessionJob.invokeOnCompletion { noSessionDone.complete(it) }
+            awaitMainUntil { noSessionDone.isCompleted }
+            assertNull(noSessionDone.await())
+            assertEquals(1L, vm.settingsSavedEvent.value)
+            assertEquals("NoSession Saved", db.userProfileDao().getProfile()!!.displayName)
+
+            // 2. No-session legacy call where a new session opens mid-flight does NOT mutate it or emit event.
+            val enteredIso = CompletableDeferred<Unit>()
+            val releaseIso = CompletableDeferred<Unit>()
+            val isoBaseline = ioDispatcher.totalDispatches
+            ioDispatcher.onBeforeDispatch = { num ->
+                if (num == isoBaseline + 1) {
+                    enteredIso.complete(Unit)
+                    releaseIso.await()
+                }
+            }
+            vm.updateProfileSettings("NoSession Concurrent", "FIITJEE", 8.0f, expectedGeneration = 0L)
+            val isoJob = vm.saveSettingsJob!!
+            val isoDone = CompletableDeferred<Throwable?>()
+            isoJob.invokeOnCompletion { isoDone.complete(it) }
+            awaitMainUntil { enteredIso.isCompleted }
+            withTimeout(5_000L) { enteredIso.await() }
+
+            vm.ensureSettingsDraftInitialized()
+            vm.updateSettingsName("Active New Draft")
+            val openedSession = vm.settingsState.value!!
+
+            releaseIso.complete(Unit)
+            awaitMainUntil { isoDone.isCompleted }
+            ioDispatcher.onBeforeDispatch = null
+            assertNull(isoDone.await())
+            assertEquals(1L, vm.settingsSavedEvent.value)
+            assertEquals(openedSession, vm.settingsState.value)
+            assertEquals("Active New Draft", vm.settingsState.value!!.draft.displayName)
+            assertEquals("NoSession Concurrent", db.userProfileDao().getProfile()!!.displayName)
+
+            // 3. Active-session legacy call marks isSaving, blocks duplicates, surfaces SQLite error, and cleans up cancellation.
+            db.openHelper.writableDatabase.execSQL(
+                "CREATE TRIGGER fail_legacy_insert BEFORE INSERT ON user_profile BEGIN SELECT RAISE(ABORT, 'legacy_disk_full'); END"
+            )
+            db.openHelper.writableDatabase.execSQL(
+                "CREATE TRIGGER fail_legacy_update BEFORE UPDATE ON user_profile BEGIN SELECT RAISE(ABORT, 'legacy_disk_full'); END"
+            )
+            vm.updateProfileSettings("Will Fail", "Coaching", 7.0f, expectedGeneration = 0L)
+            assertTrue(vm.settingsState.value!!.isSaving)
+            val errJob = vm.saveSettingsJob!!
+            val errDone = CompletableDeferred<Throwable?>()
+            errJob.invokeOnCompletion { errDone.complete(it) }
+            // Duplicate call while active is ignored.
+            vm.updateProfileSettings("Duplicate", "Coaching", 9.0f, expectedGeneration = 0L)
+            assertSame(errJob, vm.saveSettingsJob)
+            awaitMainUntil { errDone.isCompleted }
+            db.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_legacy_insert")
+            db.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_legacy_update")
+
+            assertNull(errDone.await())
+            assertFalse(vm.settingsState.value!!.isSaving)
+            assertEquals("Active New Draft", vm.settingsState.value!!.draft.displayName)
+            assertTrue(vm.settingsState.value!!.persistenceError!!.contains("legacy_disk_full"))
+            assertEquals(1L, vm.settingsSavedEvent.value)
+
+            // CancellationException rethrown and isSaving cleared.
+            val enteredCancel = CompletableDeferred<Unit>()
+            val releaseCancel = CompletableDeferred<Unit>()
+            val cancelBaseline = ioDispatcher.totalDispatches
+            ioDispatcher.onBeforeDispatch = { num ->
+                if (num == cancelBaseline + 1) {
+                    enteredCancel.complete(Unit)
+                    releaseCancel.await()
+                }
+            }
+            vm.updateProfileSettings("Cancel Me", "Coaching", 7.0f, expectedGeneration = 0L)
+            assertTrue(vm.settingsState.value!!.isSaving)
+            val cancelJob = vm.saveSettingsJob!!
+            val cancelDone = CompletableDeferred<Throwable?>()
+            cancelJob.invokeOnCompletion { cancelDone.complete(it) }
+            awaitMainUntil { enteredCancel.isCompleted }
+            withTimeout(5_000L) { enteredCancel.await() }
+            cancelJob.cancel()
+            releaseCancel.complete(Unit)
+            awaitMainUntil { cancelDone.isCompleted }
+            ioDispatcher.onBeforeDispatch = null
+            assertTrue(cancelDone.await() is kotlinx.coroutines.CancellationException)
+            assertFalse(vm.settingsState.value!!.isSaving)
+
+            // 4. Legacy call against an invalidated session is rejected without saving.
+            val commitSession = coordinator.beginImport() as ImportBeginResult.Acquired
+            coordinator.activateImportAndRunTransaction(db, commitSession.session) {
+                db.userProfileDao().insertOrUpdate(
+                    baseProfile.copy(displayName = "Post-Import", schoolOrCoaching = "New", onboardingCompleted = true)
+                )
+            }
+            awaitMainUntil { vm.uiSnapshotState.value.snapshot?.generation == 1L }
+            vm.submitSettingsProfile()
+            val staleJob = vm.saveSettingsJob!!
+            val staleDone = CompletableDeferred<Throwable?>()
+            staleJob.invokeOnCompletion { staleDone.complete(it) }
+            awaitMainUntil { staleDone.isCompleted }
+            assertTrue(vm.settingsState.value!!.isSessionInvalidated)
+
+            val dispatchBeforeBlocked = ioDispatcher.totalDispatches
+            vm.updateProfileSettings("Should Not Save", "Old", 8.0f, expectedGeneration = 1L)
+            assertNull(vm.saveSettingsJob)
+            assertEquals(dispatchBeforeBlocked, ioDispatcher.totalDispatches)
+            assertEquals("Post-Import", db.userProfileDao().getProfile()!!.displayName)
+            assertEquals(1L, vm.settingsSavedEvent.value)
+        } finally {
+            ioDispatcher.onBeforeDispatch = null
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun settings_legacyResetOnboardingBlocksInvalidatedSessionMarksBusyAndSurfacesErrors() = runBlocking {
+        val db = createDatabase()
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        seedUnreconciledDataset(db, tag = "LegacyResetSafe", today = LocalDate.now())
+        val baseProfile = db.userProfileDao().getProfile()!!
+        db.userProfileDao().insertOrUpdate(
+            baseProfile.copy(
+                displayName = "Initial Name",
+                schoolOrCoaching = "Initial Coaching",
+                onboardingCompleted = true
+            )
+        )
+
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            awaitMainUntil { vm.uiSnapshotState.value.snapshot?.generation == 0L }
+
+            vm.ensureSettingsDraftInitialized()
+            vm.updateSettingsName("Keep Draft On Error")
+
+            // 1. SQLite error marks busy while running, surfaces error, preserves draft, clears busy.
+            db.openHelper.writableDatabase.execSQL(
+                "CREATE TRIGGER fail_legacy_reset_insert BEFORE INSERT ON user_profile BEGIN SELECT RAISE(ABORT, 'reset_disk_full'); END"
+            )
+            db.openHelper.writableDatabase.execSQL(
+                "CREATE TRIGGER fail_legacy_reset_update BEFORE UPDATE ON user_profile BEGIN SELECT RAISE(ABORT, 'reset_disk_full'); END"
+            )
+            vm.resetOnboarding(expectedGeneration = 0L)
+            assertTrue(vm.settingsState.value!!.isResettingOnboarding)
+            val errJob = vm.resetOnboardingJob!!
+            val errDone = CompletableDeferred<Throwable?>()
+            errJob.invokeOnCompletion { errDone.complete(it) }
+            // Duplicate reset while in flight is ignored.
+            vm.resetOnboarding(expectedGeneration = 0L)
+            assertSame(errJob, vm.resetOnboardingJob)
+            awaitMainUntil { errDone.isCompleted }
+            db.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_legacy_reset_insert")
+            db.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_legacy_reset_update")
+
+            assertNull(errDone.await())
+            assertFalse(vm.settingsState.value!!.isResettingOnboarding)
+            assertEquals("Keep Draft On Error", vm.settingsState.value!!.draft.displayName)
+            assertTrue(vm.settingsState.value!!.persistenceError!!.contains("reset_disk_full"))
+            assertTrue(db.userProfileDao().getProfile()!!.onboardingCompleted)
+
+            // 2. CancellationException rethrown and isResettingOnboarding cleared.
+            val enteredCancel = CompletableDeferred<Unit>()
+            val releaseCancel = CompletableDeferred<Unit>()
+            val cancelBaseline = ioDispatcher.totalDispatches
+            ioDispatcher.onBeforeDispatch = { num ->
+                if (num == cancelBaseline + 1) {
+                    enteredCancel.complete(Unit)
+                    releaseCancel.await()
+                }
+            }
+            vm.resetOnboarding(expectedGeneration = 0L)
+            assertTrue(vm.settingsState.value!!.isResettingOnboarding)
+            val cancelJob = vm.resetOnboardingJob!!
+            val cancelDone = CompletableDeferred<Throwable?>()
+            cancelJob.invokeOnCompletion { cancelDone.complete(it) }
+            awaitMainUntil { enteredCancel.isCompleted }
+            withTimeout(5_000L) { enteredCancel.await() }
+            cancelJob.cancel()
+            releaseCancel.complete(Unit)
+            awaitMainUntil { cancelDone.isCompleted }
+            ioDispatcher.onBeforeDispatch = null
+            assertTrue(cancelDone.await() is kotlinx.coroutines.CancellationException)
+            assertFalse(vm.settingsState.value!!.isResettingOnboarding)
+
+            // 3. Invalidated session blocks legacy resetOnboarding().
+            val commitSession = coordinator.beginImport() as ImportBeginResult.Acquired
+            coordinator.activateImportAndRunTransaction(db, commitSession.session) {
+                db.userProfileDao().insertOrUpdate(
+                    baseProfile.copy(displayName = "Post-Import", onboardingCompleted = true)
+                )
+            }
+            awaitMainUntil { vm.uiSnapshotState.value.snapshot?.generation == 1L }
+            vm.submitSettingsProfile()
+            val staleJob = vm.saveSettingsJob!!
+            val staleDone = CompletableDeferred<Throwable?>()
+            staleJob.invokeOnCompletion { staleDone.complete(it) }
+            awaitMainUntil { staleDone.isCompleted }
+            assertTrue(vm.settingsState.value!!.isSessionInvalidated)
+
+            val dispatchBeforeBlocked = ioDispatcher.totalDispatches
+            vm.resetOnboarding(expectedGeneration = 1L)
+            assertNull(vm.resetOnboardingJob)
+            assertEquals(dispatchBeforeBlocked, ioDispatcher.totalDispatches)
+            assertTrue(db.userProfileDao().getProfile()!!.onboardingCompleted)
+        } finally {
+            ioDispatcher.onBeforeDispatch = null
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
 }
