@@ -6,6 +6,7 @@ import com.example.data.model.TaskEntity
 import com.example.data.model.UserProfileEntity
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
+import java.util.UUID
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.math.roundToInt
 
@@ -212,7 +213,7 @@ object BacklogRecoveryManager {
 
     fun buildBacklogEntity(
         valid: BacklogValidationResult.Valid,
-        id: String = "bl_${System.currentTimeMillis()}",
+        id: String = "bl_${UUID.randomUUID()}",
         createdAt: Long = System.currentTimeMillis()
     ): BacklogEntity {
         return BacklogEntity(
@@ -1083,6 +1084,11 @@ object BacklogRecoveryManager {
         data object TaskNotFound : TaskEditResult()
     }
 
+    sealed class BacklogClearResult {
+        data class Cleared(val backlog: BacklogEntity) : BacklogClearResult()
+        data object NotFound : BacklogClearResult()
+    }
+
     private suspend fun reconcileAffectedBacklogsAfterTaskUpdate(
         store: StudyTaskSyncStore,
         previousTask: TaskEntity?,
@@ -1173,6 +1179,30 @@ object BacklogRecoveryManager {
                 updatedTask = mergedTask
             )
             TaskEditResult.Updated(mergedTask)
+        }
+    }
+
+    /**
+     * Atomically marks the latest persisted [BacklogEntity] row as `"CLEARED"` inside the same
+     * transaction, setting `recoveredHours` to the latest `estimatedHoursToClear` while preserving
+     * all other concurrent database fields.
+     *
+     * Returns [BacklogClearResult.NotFound] without inserting or reporting success if the backlog
+     * row was deleted before this transaction executed.
+     */
+    suspend fun markBacklogClearedSafely(
+        store: StudyTaskSyncStore,
+        backlogId: String
+    ): BacklogClearResult {
+        return store.withTransaction {
+            val latestBacklog = store.getBacklogById(backlogId)
+                ?: return@withTransaction BacklogClearResult.NotFound
+            val updated = latestBacklog.copy(
+                status = "CLEARED",
+                recoveredHours = latestBacklog.estimatedHoursToClear
+            )
+            store.updateBacklog(updated)
+            BacklogClearResult.Cleared(updated)
         }
     }
 

@@ -472,6 +472,18 @@ class StudyRepository internal constructor(
         }
     }
 
+    suspend fun markBacklogCleared(
+        backlogId: String,
+        expectedGeneration: Long
+    ): MutationResult<BacklogRecoveryManager.BacklogClearResult> = withContext(ioDispatcher) {
+        coordinator.withMutation(database, expectedGeneration) {
+            BacklogRecoveryManager.markBacklogClearedSafely(
+                store = taskSyncStore,
+                backlogId = backlogId
+            )
+        }
+    }
+
     suspend fun deleteBacklog(
         backlog: BacklogEntity,
         expectedGeneration: Long

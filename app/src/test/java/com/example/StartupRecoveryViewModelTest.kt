@@ -36,6 +36,8 @@ import com.example.data.model.SubjectEntity
 import com.example.data.model.TaskEntity
 import com.example.data.model.UserProfileEntity
 import com.example.data.model.VersionedSnapshotState
+import com.example.data.repository.BacklogRecoveryManager
+import com.example.data.repository.BacklogValidationResult
 import com.example.data.repository.StudyRepository
 import com.example.ui.theme.MyApplicationTheme
 import com.example.viewmodel.PomodoroClock
@@ -3531,6 +3533,790 @@ class StartupRecoveryViewModelTest {
         } finally {
             collectJob4?.cancelAndJoin()
             store4.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun backlogDialog_saveStaysOpenWhilePendingPreventsDuplicatesAndClosesOnlyOnConfirmedSuccess(): Unit = runBlocking {
+        val db = createDatabase()
+        val today = LocalDate.now()
+        seedUnreconciledDataset(db, tag = "BacklogSaveGate", today = today)
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            pumpUntil(mainDispatcher, ioDispatcher) { vm.uiSnapshotState.value.displayedGeneration == 0L }
+
+            vm.openAddBacklogDialog(expectedGeneration = 0L)
+            vm.updateBacklogDraftSubject("physics")
+            vm.updateBacklogDraftChapter("Electromagnetism")
+            vm.updateBacklogDraftTopic("Faraday Law")
+            vm.updateBacklogDraftUrgency("CRITICAL")
+            vm.updateBacklogDraftDifficulty("HARD")
+            vm.updateBacklogDraftEstimatedHours(4.5f)
+            vm.updateBacklogDraftReason("UNATTENDED_COACHING")
+
+            val enteredSave = CompletableDeferred<Unit>()
+            val releaseSave = CompletableDeferred<Unit>()
+            val saveDispatches = AtomicInteger(0)
+            val dispatchBaseline = ioDispatcher.totalDispatches
+            ioDispatcher.onBeforeDispatch = { num ->
+                if (num == dispatchBaseline + 1) {
+                    saveDispatches.incrementAndGet()
+                    enteredSave.complete(Unit)
+                    releaseSave.await()
+                }
+            }
+
+            vm.submitBacklogDialog()
+            mainDispatcher.scheduler.runCurrent()
+
+            val pendingState = vm.backlogDialogState.value
+            assertNotNull(pendingState)
+            assertTrue(pendingState!!.isSaving)
+            assertEquals("Electromagnetism", pendingState.draft.chapter)
+            assertEquals("Faraday Law", pendingState.draft.topic)
+            withTimeout(5_000L) { enteredSave.await() }
+
+            // Duplicate taps and dismiss/discard requests while saving must be ignored.
+            vm.submitBacklogDialog()
+            vm.submitBacklogDialog()
+            vm.requestDismissBacklogDialog()
+            vm.confirmDiscardBacklogDialog()
+            mainDispatcher.scheduler.runCurrent()
+            assertEquals(1, saveDispatches.get())
+            assertNotNull(vm.backlogDialogState.value)
+            assertTrue(vm.backlogDialogState.value!!.isSaving)
+
+            releaseSave.complete(Unit)
+            pumpUntil(mainDispatcher, ioDispatcher) { vm.backlogDialogState.value == null }
+            ioDispatcher.onBeforeDispatch = null
+
+            val inserted = db.backlogDao().getAllBacklogsSync().filter { it.topicTitle == "Faraday Law" }
+            assertEquals(1, inserted.size)
+            val row = inserted.single()
+            assertTrue(row.id.startsWith("bl_"))
+            assertEquals("physics", row.subjectId)
+            assertEquals("Electromagnetism", row.chapterName)
+            assertEquals("CRITICAL", row.urgency)
+            assertEquals("HARD", row.difficulty)
+            assertEquals(4.5f, row.estimatedHoursToClear)
+            assertEquals("UNATTENDED_COACHING", row.createdReason)
+        } finally {
+            ioDispatcher.onBeforeDispatch = null
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun backlogRecoveryManager_buildBacklogEntityGeneratesCollisionResistantUuidsAndHonorsExplicitId(): Unit {
+        val valid = BacklogRecoveryManager.validateBacklogInput(
+            subjectId = "physics",
+            chapterName = "Optics",
+            topicTitle = "Snell Law",
+            urgency = "HIGH",
+            difficulty = "MODERATE",
+            estimatedHours = 2.0f,
+            createdReason = "MISSED_DEADLINE"
+        ) as BacklogValidationResult.Valid
+
+        val ids = (1..25).map {
+            BacklogRecoveryManager.buildBacklogEntity(valid).id
+        }
+        assertEquals("Expected 25 distinct UUID-backed backlog IDs", 25, ids.toSet().size)
+        val uuidPattern = Regex("^bl_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+        ids.forEach { id ->
+            assertTrue("Expected UUID backlog ID, got $id", uuidPattern.matches(id))
+        }
+
+        val explicit = BacklogRecoveryManager.buildBacklogEntity(
+            valid = valid,
+            id = "custom_bl_42",
+            createdAt = 999L
+        )
+        assertEquals("custom_bl_42", explicit.id)
+        assertEquals(999L, explicit.createdAt)
+    }
+
+    @Test
+    fun backlogDialog_rejectedStaleGenerationAndImportKeepDialogAndAllDraftFields(): Unit = runBlocking {
+        val db = createDatabase()
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        val today = LocalDate.now()
+        seedUnreconciledDataset(db, tag = "BacklogReject", today = today)
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val savedState = SavedStateHandle()
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false, savedStateHandle = savedState)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            pumpUntil(mainDispatcher, ioDispatcher) { vm.uiSnapshotState.value.displayedGeneration == 0L }
+
+            vm.openAddBacklogDialog(expectedGeneration = 0L)
+            vm.updateBacklogDraftChapter("Kinetic Theory")
+            vm.updateBacklogDraftTopic("Maxwell Distribution")
+            vm.updateBacklogDraftUrgency("HIGH")
+            vm.updateBacklogDraftDifficulty("HARD")
+            vm.updateBacklogDraftEstimatedHours(3.5f)
+            val expectedDraft = vm.backlogDialogState.value!!.draft
+
+            // A) Stale generation after import commits (gen 0 -> 1) MUST NOT auto-rebind live dialog.
+            val acquired = coordinator.beginImport() as ImportBeginResult.Acquired
+            coordinator.activateImportAndRunTransaction(db, acquired.session) {
+                db.userProfileDao().insertOrUpdate(
+                    UserProfileEntity(
+                        id = 1L,
+                        displayName = "Imported Gen1",
+                        onboardingCompleted = true,
+                        lastActiveDate = today.toString()
+                    )
+                )
+            }
+            pumpUntil(mainDispatcher, ioDispatcher) { vm.uiSnapshotState.value.displayedGeneration == 1L }
+            assertEquals(0L, vm.backlogDialogState.value?.capturedGeneration)
+
+            vm.submitBacklogDialog()
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                val s = vm.backlogDialogState.value
+                s != null && !s.isSaving && s.persistenceError != null
+            }
+            val staleState = vm.backlogDialogState.value!!
+            assertFalse(staleState.isSaving)
+            assertEquals(expectedDraft, staleState.draft)
+            assertEquals(
+                MutationResult.Rejected.StaleGeneration(expected = 0L, actual = 1L),
+                vm.lastMutationRejection.value
+            )
+            assertTrue(staleState.persistenceError!!.contains("changed", ignoreCase = true))
+            assertEquals(staleState.persistenceError, savedState.get<String>("backlog_persistence_error"))
+            assertFalse(db.backlogDao().getAllBacklogsSync().any { it.topicTitle == "Maxwell Distribution" })
+
+            // B) ImportInProgress while dialog is open rejects and keeps draft intact.
+            vm.confirmDiscardBacklogDialog()
+            vm.openAddBacklogDialog(expectedGeneration = 1L)
+            vm.updateBacklogDraftChapter("Semiconductors")
+            vm.updateBacklogDraftTopic("Zener Diode")
+            val draftDuringImport = vm.backlogDialogState.value!!.draft
+            val activeImport = coordinator.beginImport() as ImportBeginResult.Acquired
+            try {
+                vm.submitBacklogDialog()
+                pumpUntil(mainDispatcher, ioDispatcher) {
+                    val s = vm.backlogDialogState.value
+                    s != null && !s.isSaving && s.persistenceError != null
+                }
+                val importRejectedState = vm.backlogDialogState.value!!
+                assertEquals(draftDuringImport, importRejectedState.draft)
+                assertEquals(
+                    MutationResult.Rejected.ImportInProgress(ImportPhase.PENDING),
+                    vm.lastMutationRejection.value
+                )
+                assertTrue(importRejectedState.persistenceError!!.contains("import", ignoreCase = true))
+                assertEquals(importRejectedState.persistenceError, savedState.get<String>("backlog_persistence_error"))
+            } finally {
+                coordinator.endImportAfterFailureOrCancellation(activeImport.session)
+            }
+        } finally {
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun backlogDialog_repositoryExceptionKeepsDraftAndShowsInlineError(): Unit = runBlocking {
+        val db = createDatabase()
+        val today = LocalDate.now()
+        seedUnreconciledDataset(db, tag = "BacklogRepoErr", today = today)
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val savedState = SavedStateHandle()
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false, savedStateHandle = savedState)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            pumpUntil(mainDispatcher, ioDispatcher) { vm.uiSnapshotState.value.displayedGeneration == 0L }
+
+            db.openHelper.writableDatabase.execSQL(
+                "CREATE TRIGGER fail_backlog_insert BEFORE INSERT ON backlogs BEGIN SELECT RAISE(ABORT, 'disk_full'); END"
+            )
+
+            vm.openAddBacklogDialog(expectedGeneration = 0L)
+            vm.updateBacklogDraftChapter("Gravitation")
+            vm.updateBacklogDraftTopic("Escape Velocity")
+            val draftBeforeSave = vm.backlogDialogState.value!!.draft
+
+            vm.submitBacklogDialog()
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                val s = vm.backlogDialogState.value
+                s != null && !s.isSaving && s.persistenceError != null
+            }
+            val afterError = vm.backlogDialogState.value!!
+            assertFalse(afterError.isSaving)
+            assertEquals(draftBeforeSave, afterError.draft)
+            assertTrue(afterError.persistenceError!!.contains("disk_full"))
+            assertEquals(afterError.persistenceError, savedState.get<String>("backlog_persistence_error"))
+
+            db.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_backlog_insert")
+            vm.submitBacklogDialog()
+            pumpUntil(mainDispatcher, ioDispatcher) { vm.backlogDialogState.value == null }
+            val inserted = db.backlogDao().getAllBacklogsSync().filter { it.topicTitle == "Escape Velocity" }
+            assertEquals(1, inserted.size)
+        } finally {
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun backlogDialog_cancellationIsRethrownAndLeavesNoFalseError(): Unit = runBlocking {
+        val db = createDatabase(queryExecutorThreads = 1)
+        val today = LocalDate.now()
+        seedUnreconciledDataset(db, tag = "BacklogCancel", today = today)
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+        var blockerJob: Job? = null
+        val lockAcquired = CompletableDeferred<Unit>()
+        val releaseLock = CompletableDeferred<Unit>()
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            pumpUntil(mainDispatcher, ioDispatcher) { vm.uiSnapshotState.value.displayedGeneration == 0L }
+
+            vm.openAddBacklogDialog(expectedGeneration = 0L)
+            vm.updateBacklogDraftChapter("SHM")
+            vm.updateBacklogDraftTopic("Damped Oscillations")
+            val draftBefore = vm.backlogDialogState.value!!.draft
+
+            blockerJob = launch(Dispatchers.IO) {
+                db.withTransaction {
+                    lockAcquired.complete(Unit)
+                    releaseLock.await()
+                }
+            }
+            withTimeout(5_000L) { lockAcquired.await() }
+
+            val enteredSave = CompletableDeferred<Unit>()
+            val saveDispatchNum = ioDispatcher.totalDispatches + 1
+            ioDispatcher.onBeforeDispatch = { num ->
+                if (num == saveDispatchNum) {
+                    enteredSave.complete(Unit)
+                }
+            }
+
+            vm.submitBacklogDialog()
+            mainDispatcher.scheduler.runCurrent()
+
+            val saveJob = vm.saveBacklogJob
+            assertNotNull("Expected active saveBacklogJob after submitBacklogDialog()", saveJob)
+            assertTrue("Expected saveBacklogJob to be active while suspended in repository", saveJob!!.isActive)
+            assertTrue("Expected dialog isSaving while save is in flight", vm.backlogDialogState.value!!.isSaving)
+
+            withTimeout(5_000L) { enteredSave.await() }
+            ioDispatcher.awaitNextDispatchCompleted()
+            assertTrue("saveBacklogJob must still be active suspended at Room transaction lock", saveJob.isActive)
+
+            val completionCause = CompletableDeferred<Throwable?>()
+            saveJob.invokeOnCompletion { cause -> completionCause.complete(cause) }
+
+            val cancelException = kotlinx.coroutines.CancellationException("in_flight_backlog_cancel")
+            saveJob.cancel(cancelException)
+
+            withTimeout(5_000L) {
+                mainDispatcher.scheduler.runCurrent()
+                while (!completionCause.isCompleted) {
+                    mainDispatcher.scheduler.advanceUntilIdle()
+                    Thread.yield()
+                }
+            }
+            val actualCause = completionCause.await()
+            assertTrue("saveBacklogJob must be cancelled", saveJob.isCancelled)
+            assertTrue(
+                "Expected CancellationException to propagate through saveBacklogJob, got $actualCause",
+                actualCause is kotlinx.coroutines.CancellationException
+            )
+            assertEquals("in_flight_backlog_cancel", actualCause?.message)
+
+            releaseLock.complete(Unit)
+            blockerJob.join()
+            mainDispatcher.scheduler.runCurrent()
+
+            val afterCancel = vm.backlogDialogState.value!!
+            assertFalse(afterCancel.isSaving)
+            assertNull("Cancellation must never produce a false persistence error", afterCancel.persistenceError)
+            assertEquals(draftBefore, afterCancel.draft)
+            assertNull(vm.saveBacklogJob)
+            assertFalse(db.backlogDao().getAllBacklogsSync().any { it.topicTitle == "Damped Oscillations" })
+        } finally {
+            ioDispatcher.onBeforeDispatch = null
+            releaseLock.complete(Unit)
+            blockerJob?.cancelAndJoin()
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun backlogDialog_freshViewModelRestoresDraftErrorsAndDiscardStateWaitsForReadyAndRebindsAcrossGenBump(): Unit = runBlocking {
+        val db = createDatabase()
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        val today = LocalDate.now()
+        seedUnreconciledDataset(db, tag = "BacklogRestore", today = today)
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+
+        // Part A: Full draft + baseline + discard confirmation restored across gen 0 -> 1 bump.
+        val savedState1 = SavedStateHandle()
+        val store1 = ViewModelStore()
+        var collectJob1: Job? = null
+        val savedBundle = try {
+            val vm1 = createViewModel(store1, repository, autoInitialize = false, savedStateHandle = savedState1)
+            collectJob1 = launch(start = CoroutineStart.UNDISPATCHED) { vm1.uiSnapshotState.collect {} }
+            pumpUntil(mainDispatcher, ioDispatcher) { vm1.uiSnapshotState.value.displayedGeneration == 0L }
+
+            vm1.openAddBacklogDialog(expectedGeneration = 0L)
+            vm1.updateBacklogDraftSubject("physics")
+            vm1.updateBacklogDraftChapter("Fluid Mechanics")
+            vm1.updateBacklogDraftTopic("Bernoulli Principle")
+            vm1.updateBacklogDraftUrgency("CRITICAL")
+            vm1.updateBacklogDraftDifficulty("HARD")
+            vm1.updateBacklogDraftEstimatedHours(5.0f)
+            vm1.updateBacklogDraftReason("UNATTENDED_COACHING")
+            vm1.requestDismissBacklogDialog()
+            assertTrue(vm1.backlogDialogState.value!!.showDiscardConfirmation)
+            assertNull(savedState1.get<Long>("backlog_dialog_captured_generation"))
+            assertNull(savedState1.get<Boolean>("backlog_dialog_is_saving"))
+            savedState1.savedStateProvider().saveState()
+        } finally {
+            collectJob1?.cancelAndJoin()
+            store1.clear()
+        }
+
+        val acquired = coordinator.beginImport() as ImportBeginResult.Acquired
+        coordinator.activateImportAndRunTransaction(db, acquired.session) {
+            db.userProfileDao().insertOrUpdate(
+                UserProfileEntity(id = 1L, displayName = "Fresh Gen1", onboardingCompleted = true, lastActiveDate = today.toString())
+            )
+            db.subjectDao().insertAll(
+                listOf(
+                    SubjectEntity(
+                        id = "physics",
+                        name = "Physics",
+                        colorHex = "#6366F1",
+                        iconName = "atom",
+                        totalChapters = 10,
+                        completedChapters = 0,
+                        priorityScore = 5
+                    )
+                )
+            )
+        }
+
+        val savedState2 = SavedStateHandle.createHandle(savedBundle, null)
+        val store2 = ViewModelStore()
+        var collectJob2: Job? = null
+        try {
+            val vm2 = createViewModel(store2, repository, autoInitialize = false, savedStateHandle = savedState2)
+            val restored = vm2.backlogDialogState.value!!
+            assertFalse(restored.isSaving)
+            assertNull("Restored dialog must never trust pre-death generation", restored.capturedGeneration)
+            assertTrue(restored.awaitingGenerationRebind)
+            assertTrue(restored.isDirty)
+            assertTrue(restored.showDiscardConfirmation)
+            assertEquals("physics", restored.draft.subjectId)
+            assertEquals("Fluid Mechanics", restored.draft.chapter)
+            assertEquals("Bernoulli Principle", restored.draft.topic)
+            assertEquals("CRITICAL", restored.draft.urgency)
+            assertEquals("HARD", restored.draft.difficulty)
+            assertEquals(5.0f, restored.draft.estimatedHours)
+            assertEquals("UNATTENDED_COACHING", restored.draft.reason)
+
+            // Saving before Ready snapshot must be blocked and preserve draft.
+            vm2.submitBacklogDialog()
+            assertNotNull(vm2.backlogDialogState.value?.persistenceError)
+
+            collectJob2 = launch(start = CoroutineStart.UNDISPATCHED) { vm2.uiSnapshotState.collect {} }
+            pumpUntil(mainDispatcher, ioDispatcher) { vm2.backlogDialogState.value?.awaitingGenerationRebind == false }
+            val rebound = vm2.backlogDialogState.value!!
+            assertEquals(1L, rebound.capturedGeneration)
+            assertEquals("Bernoulli Principle", rebound.draft.topic)
+
+            vm2.cancelDiscardBacklogDialog()
+            vm2.submitBacklogDialog()
+            pumpUntil(mainDispatcher, ioDispatcher) { vm2.backlogDialogState.value == null }
+            assertEquals(1, db.backlogDao().getAllBacklogsSync().count { it.topicTitle == "Bernoulli Principle" })
+        } finally {
+            collectJob2?.cancelAndJoin()
+            store2.clear()
+        }
+
+        // Part B: Validation errors and persistence error survive process recreation.
+        val errState1 = SavedStateHandle()
+        val errStore1 = ViewModelStore()
+        var errCollect1: Job? = null
+        val errBundle = try {
+            val vm = createViewModel(errStore1, repository, autoInitialize = false, savedStateHandle = errState1)
+            errCollect1 = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            pumpUntil(mainDispatcher, ioDispatcher) { vm.uiSnapshotState.value.displayedGeneration == 1L }
+            vm.openAddBacklogDialog(expectedGeneration = 1L)
+            vm.submitBacklogDialog()
+            val withValidation = vm.backlogDialogState.value!!
+            assertTrue(withValidation.validationErrors.isNotEmpty())
+            errState1.set("backlog_persistence_error", "Transient DB error")
+            errState1.savedStateProvider().saveState()
+        } finally {
+            errCollect1?.cancelAndJoin()
+            errStore1.clear()
+        }
+
+        val errState2 = SavedStateHandle.createHandle(errBundle, null)
+        val errStore2 = ViewModelStore()
+        try {
+            val vm = createViewModel(errStore2, repository, autoInitialize = false, savedStateHandle = errState2)
+            val restored = vm.backlogDialogState.value!!
+            assertTrue(restored.validationErrors.isNotEmpty())
+            assertEquals("Transient DB error", restored.persistenceError)
+            assertTrue(restored.awaitingGenerationRebind)
+            assertNull(restored.capturedGeneration)
+            assertFalse(restored.isSaving)
+        } finally {
+            errStore2.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun backlogDialog_staleInFlightSaveCannotClearReplacementOrClobberRejectionState(): Unit = runBlocking {
+        val db = createDatabase()
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        val today = LocalDate.now()
+        seedUnreconciledDataset(db, tag = "BacklogSessionGuard", today = today)
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            pumpUntil(mainDispatcher, ioDispatcher) { vm.uiSnapshotState.value.displayedGeneration == 0L }
+
+            // Seed a non-null lastMutationRejection via an import-in-progress rejection.
+            vm.openAddBacklogDialog(expectedGeneration = 0L)
+            vm.updateBacklogDraftChapter("Waves")
+            vm.updateBacklogDraftTopic("Seed Rejection")
+            val seedImport = coordinator.beginImport() as ImportBeginResult.Acquired
+            try {
+                vm.submitBacklogDialog()
+                pumpUntil(mainDispatcher, ioDispatcher) { vm.lastMutationRejection.value != null }
+            } finally {
+                coordinator.endImportAfterFailureOrCancellation(seedImport.session)
+            }
+            val seededRejection = vm.lastMutationRejection.value
+            assertEquals(MutationResult.Rejected.ImportInProgress(ImportPhase.PENDING), seededRejection)
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                vm.versionedSnapshotState.value is VersionedSnapshotState.Ready
+            }
+
+            // A) Old save completes after requestImportLaunch() cleared the dialog.
+            vm.openAddBacklogDialog(expectedGeneration = 0L)
+            vm.updateBacklogDraftChapter("Modern Physics")
+            vm.updateBacklogDraftTopic("Old Cleared Save")
+
+            val enteredFirst = CompletableDeferred<Unit>()
+            val releaseFirst = CompletableDeferred<Unit>()
+            val firstDispatchNum = ioDispatcher.totalDispatches + 1
+            ioDispatcher.onBeforeDispatch = { num ->
+                if (num == firstDispatchNum) {
+                    enteredFirst.complete(Unit)
+                    releaseFirst.await()
+                }
+            }
+
+            try {
+                vm.submitBacklogDialog()
+                val oldJob = vm.saveBacklogJob
+                assertNotNull(oldJob)
+                mainDispatcher.scheduler.runCurrent()
+                withTimeout(5_000L) { enteredFirst.await() }
+
+                val firstDone = CompletableDeferred<Unit>()
+                oldJob!!.invokeOnCompletion { firstDone.complete(Unit) }
+
+                assertTrue(vm.requestImportLaunch())
+                assertNull(vm.backlogDialogState.value)
+
+                releaseFirst.complete(Unit)
+                withTimeout(5_000L) {
+                    mainDispatcher.scheduler.runCurrent()
+                    while (!firstDone.isCompleted) {
+                        mainDispatcher.scheduler.advanceUntilIdle()
+                        Thread.yield()
+                    }
+                }
+                mainDispatcher.scheduler.runCurrent()
+            } finally {
+                releaseFirst.complete(Unit)
+                ioDispatcher.onBeforeDispatch = null
+            }
+
+            assertNull(vm.backlogDialogState.value)
+            assertEquals(seededRejection, vm.lastMutationRejection.value)
+            vm.onImportPickerCancelled()
+
+            // B) Old save completes after dialog was replaced by a brand-new session.
+            vm.openAddBacklogDialog(expectedGeneration = 0L)
+            vm.updateBacklogDraftChapter("Nuclear Physics")
+            vm.updateBacklogDraftTopic("Old Replaced Save")
+
+            val enteredSecond = CompletableDeferred<Unit>()
+            val releaseSecond = CompletableDeferred<Unit>()
+            val secondDispatchNum = ioDispatcher.totalDispatches + 1
+            ioDispatcher.onBeforeDispatch = { num ->
+                if (num == secondDispatchNum) {
+                    enteredSecond.complete(Unit)
+                    releaseSecond.await()
+                }
+            }
+
+            val replacementSessionId: String
+            try {
+                vm.submitBacklogDialog()
+                val oldJob = vm.saveBacklogJob
+                assertNotNull(oldJob)
+                mainDispatcher.scheduler.runCurrent()
+                withTimeout(5_000L) { enteredSecond.await() }
+
+                val secondDone = CompletableDeferred<Unit>()
+                oldJob!!.invokeOnCompletion { secondDone.complete(Unit) }
+
+                vm.openAddBacklogDialog(expectedGeneration = 0L)
+                replacementSessionId = vm.backlogDialogState.value!!.sessionId
+                vm.updateBacklogDraftChapter("Atoms")
+                vm.updateBacklogDraftTopic("Replacement Session Draft")
+
+                releaseSecond.complete(Unit)
+                withTimeout(5_000L) {
+                    mainDispatcher.scheduler.runCurrent()
+                    while (!secondDone.isCompleted) {
+                        mainDispatcher.scheduler.advanceUntilIdle()
+                        Thread.yield()
+                    }
+                }
+                mainDispatcher.scheduler.runCurrent()
+            } finally {
+                releaseSecond.complete(Unit)
+                ioDispatcher.onBeforeDispatch = null
+            }
+
+            val afterOld = vm.backlogDialogState.value!!
+            assertEquals(replacementSessionId, afterOld.sessionId)
+            assertEquals("Atoms", afterOld.draft.chapter)
+            assertEquals("Replacement Session Draft", afterOld.draft.topic)
+            assertEquals(seededRejection, vm.lastMutationRejection.value)
+        } finally {
+            ioDispatcher.onBeforeDispatch = null
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun markBacklogCleared_atomicPreservesConcurrentUpdatesHandlesNotFoundAndPreventsDuplicates(): Unit = runBlocking {
+        val db = createDatabase()
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        val today = LocalDate.now()
+        seedUnreconciledDataset(db, tag = "BacklogClearAtomic", today = today)
+
+        val initialBacklog = BacklogEntity(
+            id = "bl_atomic_1",
+            subjectId = "physics",
+            chapterName = "Mechanics",
+            topicTitle = "Initial Topic",
+            urgency = "LOW",
+            difficulty = "EASY",
+            estimatedHoursToClear = 2.0f,
+            recoveredHours = 0f,
+            status = "UNRESOLVED",
+            scheduledRecoveryDate = null,
+            createdReason = "MISSED_DEADLINE",
+            createdAt = 1000L
+        )
+        val deletedTarget = BacklogEntity(
+            id = "bl_deleted_2",
+            subjectId = "physics",
+            chapterName = "Optics",
+            topicTitle = "Deleted Target",
+            urgency = "HIGH",
+            difficulty = "HARD",
+            estimatedHoursToClear = 3.0f,
+            recoveredHours = 0f,
+            status = "UNRESOLVED",
+            scheduledRecoveryDate = null,
+            createdReason = "MANUAL_ENTRY",
+            createdAt = 2000L
+        )
+        db.backlogDao().insertAll(listOf(initialBacklog, deletedTarget))
+
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val mainDispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                val backlogs = vm.uiSnapshotState.value.snapshot?.backlogs.orEmpty()
+                vm.uiSnapshotState.value.displayedGeneration == 0L &&
+                    backlogs.any { it.id == "bl_atomic_1" } &&
+                    backlogs.any { it.id == "bl_deleted_2" }
+            }
+
+            // Generate a recovery plan referencing bl_atomic_1 and bl_deleted_2.
+            vm.generateBacklogRecoveryPlan(expectedGeneration = 0L)
+            pumpUntil(mainDispatcher, ioDispatcher) { vm.generatedRecoveryPlan.value != null }
+            assertTrue(vm.generatedRecoveryPlan.value!!.scheduledItems.any { it.backlogId == "bl_atomic_1" })
+
+            // Part A: Hold clear in flight, update backlog concurrently, fire duplicate clear taps.
+            val enteredClear = CompletableDeferred<Unit>()
+            val releaseClear = CompletableDeferred<Unit>()
+            val clearDispatches = AtomicInteger(0)
+            val dispatchBaseline = ioDispatcher.totalDispatches
+            ioDispatcher.onBeforeDispatch = { num ->
+                if (num == dispatchBaseline + 1) {
+                    clearDispatches.incrementAndGet()
+                    enteredClear.complete(Unit)
+                    releaseClear.await()
+                }
+            }
+
+            vm.markBacklogCleared(initialBacklog, expectedGeneration = 0L)
+            mainDispatcher.scheduler.runCurrent()
+            withTimeout(5_000L) { enteredClear.await() }
+
+            // Duplicate tap while clear is in flight must be ignored.
+            vm.markBacklogCleared(initialBacklog, expectedGeneration = 0L)
+            vm.markBacklogCleared(initialBacklog, expectedGeneration = 0L)
+            mainDispatcher.scheduler.runCurrent()
+            assertEquals(1, clearDispatches.get())
+
+            // Concurrent same-generation update modifies topic, urgency, and estimated hours.
+            db.backlogDao().updateBacklog(
+                initialBacklog.copy(
+                    topicTitle = "Concurrent Updated Topic",
+                    urgency = "CRITICAL",
+                    estimatedHoursToClear = 5.5f
+                )
+            )
+
+            releaseClear.complete(Unit)
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                db.backlogDao().getBacklogById("bl_atomic_1")?.status == "CLEARED"
+            }
+            ioDispatcher.onBeforeDispatch = null
+
+            val cleared = db.backlogDao().getBacklogById("bl_atomic_1")!!
+            assertEquals("CLEARED", cleared.status)
+            assertEquals(5.5f, cleared.recoveredHours)
+            assertEquals(5.5f, cleared.estimatedHoursToClear)
+            assertEquals("Concurrent Updated Topic", cleared.topicTitle)
+            assertEquals("CRITICAL", cleared.urgency)
+            pumpUntil(mainDispatcher, ioDispatcher) { vm.generatedRecoveryPlan.value == null }
+
+            // Part B: Re-generate plan for bl_deleted_2, seed lastMutationRejection, delete bl_deleted_2, then clear.
+            vm.generateBacklogRecoveryPlan(expectedGeneration = 0L)
+            pumpUntil(mainDispatcher, ioDispatcher) { vm.generatedRecoveryPlan.value != null }
+            val planBeforeDelete = vm.generatedRecoveryPlan.value!!
+            assertTrue(planBeforeDelete.scheduledItems.any { it.backlogId == "bl_deleted_2" })
+
+            // Seed a rejection state so we can prove NotFound does NOT clear it.
+            val seedImport = coordinator.beginImport() as ImportBeginResult.Acquired
+            try {
+                vm.markBacklogCleared(deletedTarget, expectedGeneration = 0L)
+                pumpUntil(mainDispatcher, ioDispatcher) { vm.lastMutationRejection.value != null }
+            } finally {
+                coordinator.endImportAfterFailureOrCancellation(seedImport.session)
+            }
+            val seededRejection = vm.lastMutationRejection.value
+            assertEquals(MutationResult.Rejected.ImportInProgress(ImportPhase.PENDING), seededRejection)
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                vm.versionedSnapshotState.value is VersionedSnapshotState.Ready
+            }
+
+            // Delete target row concurrently, then invoke markBacklogCleared -> BacklogClearResult.NotFound.
+            db.backlogDao().deleteBacklog(deletedTarget)
+            pumpUntil(mainDispatcher, ioDispatcher) {
+                vm.uiSnapshotState.value.snapshot?.backlogs?.none { it.id == "bl_deleted_2" } == true
+            }
+            val directNotFound = repository.markBacklogCleared("bl_deleted_2", expectedGeneration = 0L)
+            assertEquals(
+                MutationResult.Success(
+                    value = BacklogRecoveryManager.BacklogClearResult.NotFound,
+                    resultingGeneration = 0L
+                ),
+                directNotFound
+            )
+            val notFoundStarted = CompletableDeferred<Unit>()
+            val notFoundDispatchNum = ioDispatcher.totalDispatches + 1
+            ioDispatcher.onBeforeDispatch = { num ->
+                if (num == notFoundDispatchNum) {
+                    notFoundStarted.complete(Unit)
+                }
+            }
+            vm.markBacklogCleared(deletedTarget, expectedGeneration = 0L)
+            mainDispatcher.scheduler.runCurrent()
+            withTimeout(5_000L) { notFoundStarted.await() }
+            ioDispatcher.onBeforeDispatch = null
+            // Allow the IO block and Main continuation to finish cleanly.
+            val settleResult = repository.markBacklogCleared("bl_deleted_2", expectedGeneration = 0L)
+            assertEquals(
+                MutationResult.Success(
+                    value = BacklogRecoveryManager.BacklogClearResult.NotFound,
+                    resultingGeneration = 0L
+                ),
+                settleResult
+            )
+            mainDispatcher.scheduler.advanceUntilIdle()
+
+            assertNull(db.backlogDao().getBacklogById("bl_deleted_2"))
+            assertEquals(planBeforeDelete, vm.generatedRecoveryPlan.value)
+            assertEquals(seededRejection, vm.lastMutationRejection.value)
+        } finally {
+            ioDispatcher.onBeforeDispatch = null
+            collectJob?.cancelAndJoin()
+            store.clear()
             Dispatchers.resetMain()
         }
     }

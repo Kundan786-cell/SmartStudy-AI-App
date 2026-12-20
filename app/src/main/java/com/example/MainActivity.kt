@@ -132,6 +132,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
     val pomodoroSaveError by viewModel.pomodoroSaveError.collectAsStateWithLifecycle()
     val pomodoroCloseDialogEvent by viewModel.pomodoroCloseDialogEvent.collectAsStateWithLifecycle()
     val taskDialogState by viewModel.taskDialogState.collectAsStateWithLifecycle()
+    val backlogDialogState by viewModel.backlogDialogState.collectAsStateWithLifecycle()
     val isExportingData by viewModel.isExportingData.collectAsStateWithLifecycle()
     val isExportPickerPending by viewModel.isExportPickerPending.collectAsStateWithLifecycle()
     val exportResult by viewModel.exportResult.collectAsStateWithLifecycle()
@@ -679,18 +680,9 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                             viewModel.markBacklogCleared(backlog, expectedGeneration = gen)
                         }
                     },
-                    onAddBacklog = { sub, ch, topic, urg, diff, hrs, reason ->
+                    onOpenAddBacklogDialog = {
                         dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
-                            viewModel.addBacklog(
-                                subjectId = sub,
-                                chapterName = ch,
-                                topicTitle = topic,
-                                urgency = urg,
-                                difficulty = diff,
-                                estimatedHours = hrs,
-                                reason = reason,
-                                expectedGeneration = gen
-                            )
+                            viewModel.openAddBacklogDialog(expectedGeneration = gen)
                         }
                     }
                 )
@@ -817,6 +809,25 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
         )
     }
 
+    // Backlog Create Dialog
+    backlogDialogState?.let { dialogState ->
+        AddBacklogDialog(
+            subjects = snapshot.subjects,
+            state = dialogState,
+            onSubjectChange = viewModel::updateBacklogDraftSubject,
+            onChapterChange = viewModel::updateBacklogDraftChapter,
+            onTopicChange = viewModel::updateBacklogDraftTopic,
+            onUrgencyChange = viewModel::updateBacklogDraftUrgency,
+            onDifficultyChange = viewModel::updateBacklogDraftDifficulty,
+            onHoursChange = viewModel::updateBacklogDraftEstimatedHours,
+            onReasonChange = viewModel::updateBacklogDraftReason,
+            onDismissRequest = viewModel::requestDismissBacklogDialog,
+            onCancelDiscard = viewModel::cancelDiscardBacklogDialog,
+            onConfirmDiscard = viewModel::confirmDiscardBacklogDialog,
+            onSubmit = viewModel::submitBacklogDialog
+        )
+    }
+
     // Pomodoro Session Dialog (suppressed while Import owns modal or transition UI, or when no active session exists)
     if (showPomodoroDialog && !isImportModalOrTransitionActive && hasInProgressPomodoroSession) {
         PomodoroDialog(
@@ -848,7 +859,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
 
     // Backup Import Preview Confirmation Dialog (isolated from TaskEditorDialog & PomodoroDialog)
     val previewReadyState = importUiState as? StudyImportUiState.PreviewReady
-    if (previewReadyState != null && taskDialogState == null && !uiState.isImportInProgress) {
+    if (previewReadyState != null && taskDialogState == null && backlogDialogState == null && !uiState.isImportInProgress) {
         ImportPreviewDialog(
             sessionPreview = previewReadyState.sessionPreview,
             isPomodoroActive = hasInProgressPomodoroSession,

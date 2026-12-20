@@ -27,15 +27,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.example.data.model.BacklogEntity
 import com.example.data.model.SubjectEntity
 import com.example.data.repository.BacklogCommitResult
 import com.example.data.repository.BacklogPlanItem
 import com.example.data.repository.BacklogRecoveryManager
 import com.example.data.repository.BacklogRecoveryPlanResult
-import com.example.data.repository.BacklogValidationResult
 import com.example.data.repository.StudyStatsCalculator
 import com.example.data.repository.UnscheduledBacklogItem
+import com.example.viewmodel.BacklogDialogState
 import com.example.ui.components.PriorityBadge
 import com.example.ui.components.SubjectBadge
 import com.example.ui.theme.*
@@ -58,18 +59,8 @@ fun BacklogScreen(
     onDismissCommitFeedback: () -> Unit,
     onApplyPlan: () -> Unit,
     onClearBacklog: (BacklogEntity) -> Unit,
-    onAddBacklog: (
-        subjectId: String,
-        chapter: String,
-        topic: String,
-        urgency: String,
-        difficulty: String,
-        hours: Float,
-        reason: String
-    ) -> Unit
+    onOpenAddBacklogDialog: () -> Unit
 ) {
-    var showAddDialog by remember { mutableStateOf(false) }
-
     val activeBacklogs = backlogs.filter { it.status != "CLEARED" }
     val totalRemainingHoursNeeded = activeBacklogs.sumOf {
         (it.estimatedHoursToClear - it.recoveredHours).coerceAtLeast(0f).toDouble()
@@ -83,7 +74,7 @@ fun BacklogScreen(
             .testTag("backlog_screen"),
         floatingActionButton = {
             FloatingActionButton(
-                onClick = { showAddDialog = true },
+                onClick = onOpenAddBacklogDialog,
                 containerColor = StatusCritical,
                 contentColor = Color.White,
                 shape = CircleShape,
@@ -475,17 +466,6 @@ fun BacklogScreen(
             }
         }
     }
-
-    if (showAddDialog) {
-        AddBacklogDialog(
-            subjects = subjects,
-            onDismiss = { showAddDialog = false },
-            onConfirm = { subjectId, chapter, topic, urgency, difficulty, hours, reason ->
-                onAddBacklog(subjectId, chapter, topic, urgency, difficulty, hours, reason)
-                showAddDialog = false
-            }
-        )
-    }
 }
 
 @Composable
@@ -841,27 +821,35 @@ private fun formatProductiveSlotsSummary(slotsCsv: String): String {
 @Composable
 fun AddBacklogDialog(
     subjects: List<SubjectEntity>,
-    onDismiss: () -> Unit,
-    onConfirm: (
-        subjectId: String,
-        chapter: String,
-        topic: String,
-        urgency: String,
-        difficulty: String,
-        hours: Float,
-        reason: String
-    ) -> Unit
+    state: BacklogDialogState,
+    onSubjectChange: (String) -> Unit,
+    onChapterChange: (String) -> Unit,
+    onTopicChange: (String) -> Unit,
+    onUrgencyChange: (String) -> Unit,
+    onDifficultyChange: (String) -> Unit,
+    onHoursChange: (Float) -> Unit,
+    onReasonChange: (String) -> Unit,
+    onDismissRequest: () -> Unit,
+    onCancelDiscard: () -> Unit,
+    onConfirmDiscard: () -> Unit,
+    onSubmit: () -> Unit
 ) {
-    var subjectId by remember { mutableStateOf(subjects.firstOrNull()?.id ?: "physics") }
-    var chapter by remember { mutableStateOf("") }
-    var topic by remember { mutableStateOf("") }
-    var urgency by remember { mutableStateOf("MODERATE") }
-    var difficulty by remember { mutableStateOf("MODERATE") }
-    var estimatedHours by remember { mutableFloatStateOf(3.0f) }
-    var reason by remember { mutableStateOf("MISSED_DEADLINE") }
-    var validationErrors by remember { mutableStateOf<List<String>>(emptyList()) }
+    val draft = state.draft
+    val controlsEnabled = !state.isSaving
+    val canSubmit = !state.isSaving && !state.awaitingGenerationRebind
+    val selectedSubjectMissing = subjects.isNotEmpty() && subjects.none { it.id == draft.subjectId }
 
-    Dialog(onDismissRequest = onDismiss) {
+    Dialog(
+        onDismissRequest = {
+            if (!state.isSaving) {
+                onDismissRequest()
+            }
+        },
+        properties = DialogProperties(
+            dismissOnBackPress = !state.isSaving,
+            dismissOnClickOutside = !state.isSaving
+        )
+    ) {
         Card(
             modifier = Modifier
                 .fillMaxWidth()
@@ -883,12 +871,30 @@ fun AddBacklogDialog(
                     fontWeight = FontWeight.Bold
                 )
 
+                if (state.awaitingGenerationRebind) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("backlog_rebinding_indicator")
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Text(
+                            text = "Loading latest study data...",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
                 OutlinedTextField(
-                    value = chapter,
-                    onValueChange = {
-                        chapter = it
-                        if (validationErrors.isNotEmpty()) validationErrors = emptyList()
-                    },
+                    value = draft.chapter,
+                    onValueChange = onChapterChange,
+                    enabled = controlsEnabled,
                     label = { Text("Chapter Name *") },
                     placeholder = { Text("e.g. Rotational Dynamics") },
                     singleLine = true,
@@ -898,11 +904,9 @@ fun AddBacklogDialog(
                 )
 
                 OutlinedTextField(
-                    value = topic,
-                    onValueChange = {
-                        topic = it
-                        if (validationErrors.isNotEmpty()) validationErrors = emptyList()
-                    },
+                    value = draft.topic,
+                    onValueChange = onTopicChange,
+                    enabled = controlsEnabled,
                     label = { Text("Specific Weak / Missed Topic *") },
                     placeholder = { Text("e.g. Rolling Motion & Parallel Axis Theorem") },
                     singleLine = true,
@@ -912,13 +916,31 @@ fun AddBacklogDialog(
                 )
 
                 Text("Subject", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items(subjects, key = { it.id }) { s ->
-                        FilterChip(
-                            selected = subjectId == s.id,
-                            onClick = { subjectId = s.id },
-                            label = { Text(s.name, fontSize = 11.sp) },
-                            modifier = Modifier.testTag("backlog_subject_chip_${s.id}")
+                if (subjects.isEmpty()) {
+                    Text(
+                        text = "No subjects loaded yet. Your draft will be kept.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.testTag("backlog_no_subjects_notice")
+                    )
+                } else {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(subjects, key = { it.id }) { s ->
+                            FilterChip(
+                                selected = draft.subjectId == s.id,
+                                enabled = controlsEnabled,
+                                onClick = { onSubjectChange(s.id) },
+                                label = { Text(s.name, fontSize = 11.sp) },
+                                modifier = Modifier.testTag("backlog_subject_chip_${s.id}")
+                            )
+                        }
+                    }
+                    if (selectedSubjectMissing) {
+                        Text(
+                            text = "Selected subject is no longer available. Please choose another subject.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = StatusCritical,
+                            modifier = Modifier.testTag("backlog_missing_subject_warning")
                         )
                     }
                 }
@@ -930,8 +952,9 @@ fun AddBacklogDialog(
                 ) {
                     BacklogRecoveryManager.ALLOWED_URGENCIES.forEach { level ->
                         FilterChip(
-                            selected = urgency == level,
-                            onClick = { urgency = level },
+                            selected = draft.urgency == level,
+                            enabled = controlsEnabled,
+                            onClick = { onUrgencyChange(level) },
                             label = { Text(level, fontSize = 10.sp) },
                             modifier = Modifier
                                 .weight(1f)
@@ -947,8 +970,9 @@ fun AddBacklogDialog(
                 ) {
                     BacklogRecoveryManager.ALLOWED_DIFFICULTIES.forEach { diff ->
                         FilterChip(
-                            selected = difficulty == diff,
-                            onClick = { difficulty = diff },
+                            selected = draft.difficulty == diff,
+                            enabled = controlsEnabled,
+                            onClick = { onDifficultyChange(diff) },
                             label = { Text(diff, fontSize = 10.sp) },
                             modifier = Modifier
                                 .weight(1f)
@@ -966,8 +990,9 @@ fun AddBacklogDialog(
                             else -> "Manual Entry"
                         }
                         FilterChip(
-                            selected = reason == reasonOption,
-                            onClick = { reason = reasonOption },
+                            selected = draft.reason == reasonOption,
+                            enabled = controlsEnabled,
+                            onClick = { onReasonChange(reasonOption) },
                             label = { Text(label, fontSize = 10.sp) },
                             modifier = Modifier.testTag("backlog_reason_chip_$reasonOption")
                         )
@@ -980,22 +1005,21 @@ fun AddBacklogDialog(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Hours to catch up: ${String.format(Locale.US, "%.1f", estimatedHours)}h",
+                        text = "Hours to catch up: ${String.format(Locale.US, "%.1f", draft.estimatedHours)}h",
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.SemiBold
                     )
                 }
                 Slider(
-                    value = estimatedHours,
-                    onValueChange = { raw ->
-                        estimatedHours = ((raw.coerceIn(0.5f, 12.0f) * 2f).roundToInt() / 2f)
-                    },
+                    value = draft.estimatedHours,
+                    onValueChange = onHoursChange,
+                    enabled = controlsEnabled,
                     valueRange = 0.5f..12.0f,
                     steps = 22,
                     modifier = Modifier.testTag("backlog_hours_slider")
                 )
 
-                if (validationErrors.isNotEmpty()) {
+                if (state.validationErrors.isNotEmpty()) {
                     Surface(
                         shape = RoundedCornerShape(10.dp),
                         color = StatusCritical.copy(alpha = 0.12f),
@@ -1007,7 +1031,7 @@ fun AddBacklogDialog(
                             modifier = Modifier.padding(10.dp),
                             verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
-                            validationErrors.forEach { err ->
+                            state.validationErrors.forEach { err ->
                                 Text(
                                     text = "• $err",
                                     style = MaterialTheme.typography.labelSmall,
@@ -1018,55 +1042,92 @@ fun AddBacklogDialog(
                     }
                 }
 
+                state.persistenceError?.let { errorMsg ->
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = StatusCritical.copy(alpha = 0.12f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("backlog_persistence_error")
+                    ) {
+                        Text(
+                            text = errorMsg,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = StatusCritical,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     TextButton(
-                        onClick = onDismiss,
-                        modifier = Modifier.heightIn(min = 48.dp)
+                        onClick = onDismissRequest,
+                        enabled = !state.isSaving,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("backlog_cancel_button")
                     ) {
                         Text("Cancel")
                     }
                     Spacer(modifier = Modifier.width(8.dp))
                     Button(
-                        onClick = {
-                            when (
-                                val validation = BacklogRecoveryManager.validateBacklogInput(
-                                    subjectId = subjectId,
-                                    chapterName = chapter,
-                                    topicTitle = topic,
-                                    urgency = urgency,
-                                    difficulty = difficulty,
-                                    estimatedHours = estimatedHours,
-                                    createdReason = reason
-                                )
-                            ) {
-                                is BacklogValidationResult.Invalid -> {
-                                    validationErrors = validation.errors
-                                }
-                                is BacklogValidationResult.Valid -> {
-                                    onConfirm(
-                                        validation.subjectId,
-                                        validation.chapterName,
-                                        validation.topicTitle,
-                                        validation.urgency,
-                                        validation.difficulty,
-                                        validation.estimatedHoursToClear,
-                                        validation.createdReason
-                                    )
-                                }
-                            }
-                        },
+                        onClick = onSubmit,
+                        enabled = canSubmit,
                         colors = ButtonDefaults.buttonColors(containerColor = StatusCritical),
                         modifier = Modifier
                             .heightIn(min = 48.dp)
                             .testTag("save_backlog_button")
                     ) {
-                        Text("Save Backlog")
+                        if (state.isSaving) {
+                            CircularProgressIndicator(
+                                modifier = Modifier
+                                    .size(16.dp)
+                                    .testTag("backlog_saving_indicator"),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Saving...")
+                        } else {
+                            Text("Save Backlog")
+                        }
                     }
                 }
             }
         }
+    }
+
+    if (state.showDiscardConfirmation && !state.isSaving) {
+        AlertDialog(
+            onDismissRequest = onCancelDiscard,
+            title = { Text("Discard unsaved backlog?") },
+            text = { Text("Your backlog draft has not been saved yet.") },
+            confirmButton = {
+                TextButton(
+                    onClick = onConfirmDiscard,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("confirm_discard_backlog_button")
+                ) {
+                    Text("Discard", color = StatusCritical)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = onCancelDiscard,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("keep_editing_backlog_button")
+                ) {
+                    Text("Keep Editing")
+                }
+            },
+            modifier = Modifier.testTag("backlog_discard_confirmation_dialog")
+        )
     }
 }

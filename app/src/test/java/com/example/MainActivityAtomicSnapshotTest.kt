@@ -599,7 +599,7 @@ class MainActivityAtomicSnapshotTest {
                         vm.deleteTask(gen1Task, passedGeneration)
                     },
                     "addBacklog" to {
-                        vm.addBacklog("physics", "Electrostatics", "Gauss Law", "CRITICAL", "HARD", 2f, "Missed Class", passedGeneration)
+                        vm.addBacklog("physics", "Electrostatics", "Gauss Law", "CRITICAL", "HARD", 2f, "MISSED_DEADLINE", passedGeneration)
                     },
                     "markBacklogCleared" to {
                         vm.markBacklogCleared(gen1Backlog, passedGeneration)
@@ -3752,6 +3752,432 @@ class MainActivityAtomicSnapshotTest {
             assertTrue(db.taskDao().getAllTasksSync().any { it.title == "Saving Guard Draft" })
         } finally {
             ioDispatcher.gateOnNextDispatch = null
+            store.clear()
+        }
+    }
+
+    @Test
+    fun mainActivity_backlogDialogShowsPersistenceErrorAndDisablesSaveWhileSaving(): Unit = runBlocking {
+        val db = createDatabase()
+        val today = LocalDate.now().toString()
+        seedDataset(db, tag = "BacklogUiSaveErr", today = today, loggedMinutes = 0, extraBacklogs = 0)
+        val ioDispatcher = GateableIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (vm, store) = createViewModel(repository = repository)
+
+        try {
+            composeTestRule.setContent {
+                MyApplicationTheme {
+                    SmartStudyApp(viewModel = vm)
+                }
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("dashboard_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            db.openHelper.writableDatabase.execSQL(
+                "CREATE TRIGGER fail_ui_backlog_insert BEFORE INSERT ON backlogs BEGIN SELECT RAISE(ABORT, 'ui_backlog_error'); END"
+            )
+
+            composeTestRule.runOnUiThread {
+                vm.openAddBacklogDialog(expectedGeneration = 0L)
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("add_backlog_dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("backlog_chapter_input").performTextReplacement("Rotational Dynamics")
+            composeTestRule.onNodeWithTag("backlog_topic_input").performTextReplacement("Parallel Axis Theorem")
+
+            val enteredFirstSave = CompletableDeferred<Unit>()
+            val releaseFirstSave = CompletableDeferred<Unit>()
+            ioDispatcher.gateOnNextDispatch = enteredFirstSave to releaseFirstSave
+
+            composeTestRule.onNodeWithTag("save_backlog_button").performScrollTo().performClick()
+            withTimeout(5_000L) { enteredFirstSave.await() }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("backlog_saving_indicator").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            // While saving: indicator visible, Save/Cancel/inputs disabled, Back & outside-tap blocked.
+            composeTestRule.onNodeWithTag("backlog_saving_indicator").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("save_backlog_button").assertIsNotEnabled()
+            composeTestRule.onNodeWithTag("backlog_cancel_button").assertIsNotEnabled()
+            composeTestRule.onNodeWithTag("backlog_chapter_input").assertIsNotEnabled()
+            composeTestRule.onNodeWithTag("backlog_topic_input").assertIsNotEnabled()
+
+            val dialogDuringSave = latestShownDialog()
+            triggerDialogBackPress(dialogDuringSave)
+            triggerDialogOutsideTap(dialogDuringSave)
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("add_backlog_dialog").assertIsDisplayed()
+            composeTestRule.onAllNodesWithTag("backlog_discard_confirmation_dialog").assertCountEquals(0)
+            assertTrue(vm.backlogDialogState.value?.isSaving == true)
+
+            // Release first save -> SQLite trigger fails it, draft stays intact, controls re-enable.
+            releaseFirstSave.complete(Unit)
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("backlog_persistence_error").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("add_backlog_dialog").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("backlog_chapter_input").assertTextContains("Rotational Dynamics")
+            composeTestRule.onNodeWithTag("backlog_topic_input").assertTextContains("Parallel Axis Theorem")
+            composeTestRule.onNodeWithTag("backlog_persistence_error").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("save_backlog_button").assertIsEnabled()
+            composeTestRule.onNodeWithTag("backlog_cancel_button").assertIsEnabled()
+            composeTestRule.onNodeWithTag("backlog_chapter_input").assertIsEnabled()
+            composeTestRule.onNodeWithTag("backlog_topic_input").assertIsEnabled()
+
+            // Drop trigger, hold retry pending, verify disabled again, then succeed with exactly 1 row.
+            db.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_ui_backlog_insert")
+            val enteredRetrySave = CompletableDeferred<Unit>()
+            val releaseRetrySave = CompletableDeferred<Unit>()
+            ioDispatcher.gateOnNextDispatch = enteredRetrySave to releaseRetrySave
+
+            composeTestRule.onNodeWithTag("save_backlog_button").performScrollTo().performClick()
+            withTimeout(5_000L) { enteredRetrySave.await() }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("backlog_saving_indicator").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("save_backlog_button").assertIsNotEnabled()
+            releaseRetrySave.complete(Unit)
+
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("add_backlog_dialog").fetchSemanticsNodes().isEmpty()
+            }
+            val matches = db.backlogDao().getAllBacklogsSync().filter {
+                it.chapterName == "Rotational Dynamics" && it.topicTitle == "Parallel Axis Theorem"
+            }
+            assertEquals(1, matches.size)
+            assertTrue(matches.single().id.startsWith("bl_"))
+        } finally {
+            ioDispatcher.gateOnNextDispatch = null
+            store.clear()
+        }
+    }
+
+    @Test
+    fun mainActivity_backlogDialogBackAndOutsideDismissalBehavior(): Unit = runBlocking {
+        val db = createDatabase()
+        val today = LocalDate.now().toString()
+        seedDataset(db, tag = "BacklogUiDismiss", today = today, loggedMinutes = 0, extraBacklogs = 0)
+        val ioDispatcher = GateableIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val savedState = SavedStateHandle()
+        val (vm, store) = createViewModel(repository = repository, savedStateHandle = savedState)
+
+        try {
+            composeTestRule.setContent {
+                MyApplicationTheme {
+                    SmartStudyApp(viewModel = vm)
+                }
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("dashboard_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            // 1. Clean dialog: Back press closes immediately and clears persisted state.
+            composeTestRule.runOnUiThread { vm.openAddBacklogDialog(expectedGeneration = 0L) }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("add_backlog_dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+            triggerDialogBackPress(latestShownDialog())
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("add_backlog_dialog").fetchSemanticsNodes().isEmpty()
+            }
+            assertNull(vm.backlogDialogState.value)
+            assertNull(savedState.get<Boolean>("backlog_dialog_open"))
+
+            // 2. Clean dialog: outside tap closes immediately and clears persisted state.
+            composeTestRule.runOnUiThread { vm.openAddBacklogDialog(expectedGeneration = 0L) }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("add_backlog_dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+            triggerDialogOutsideTap(latestShownDialog())
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("add_backlog_dialog").fetchSemanticsNodes().isEmpty()
+            }
+            assertNull(vm.backlogDialogState.value)
+            assertNull(savedState.get<Boolean>("backlog_dialog_open"))
+
+            // 3. Dirty dialog: Back press opens discard confirmation; Keep Editing preserves all draft fields.
+            composeTestRule.runOnUiThread { vm.openAddBacklogDialog(expectedGeneration = 0L) }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("add_backlog_dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("backlog_chapter_input").performTextReplacement("Wave Optics")
+            composeTestRule.onNodeWithTag("backlog_topic_input").performTextReplacement("Young Double Slit")
+            assertTrue(vm.backlogDialogState.value!!.isDirty)
+
+            triggerDialogBackPress(latestShownDialog())
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("backlog_discard_confirmation_dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("keep_editing_backlog_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("backlog_discard_confirmation_dialog").fetchSemanticsNodes().isEmpty()
+            }
+            composeTestRule.onNodeWithTag("add_backlog_dialog").assertIsDisplayed()
+            assertEquals("Wave Optics", vm.backlogDialogState.value?.draft?.chapter)
+            assertEquals("Young Double Slit", vm.backlogDialogState.value?.draft?.topic)
+
+            // 4. Dirty dialog: outside tap opens discard confirmation; Confirm Discard clears ALL SavedStateHandle keys.
+            triggerDialogOutsideTap(latestShownDialog())
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("backlog_discard_confirmation_dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("confirm_discard_backlog_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("add_backlog_dialog").fetchSemanticsNodes().isEmpty()
+            }
+            assertNull(vm.backlogDialogState.value)
+            assertTrue("Expected all backlog SavedStateHandle keys removed", savedState.keys().none { it.startsWith("backlog_") })
+
+            // 5. Saving dialog: Back press and outside tap cannot close or trigger discard confirmation.
+            composeTestRule.runOnUiThread { vm.openAddBacklogDialog(expectedGeneration = 0L) }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("add_backlog_dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("backlog_chapter_input").performTextReplacement("Magnetism")
+            composeTestRule.onNodeWithTag("backlog_topic_input").performTextReplacement("Biot Savart Law")
+
+            val enteredSave = CompletableDeferred<Unit>()
+            val releaseSave = CompletableDeferred<Unit>()
+            ioDispatcher.gateOnNextDispatch = enteredSave to releaseSave
+
+            composeTestRule.onNodeWithTag("save_backlog_button").performScrollTo().performClick()
+            withTimeout(5_000L) { enteredSave.await() }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("backlog_saving_indicator").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            val savingDialog = latestShownDialog()
+            triggerDialogBackPress(savingDialog)
+            triggerDialogOutsideTap(savingDialog)
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("add_backlog_dialog").assertIsDisplayed()
+            composeTestRule.onAllNodesWithTag("backlog_discard_confirmation_dialog").assertCountEquals(0)
+            assertTrue(vm.backlogDialogState.value?.isSaving == true)
+
+            releaseSave.complete(Unit)
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("add_backlog_dialog").fetchSemanticsNodes().isEmpty()
+            }
+            assertTrue(db.backlogDao().getAllBacklogsSync().any { it.topicTitle == "Biot Savart Law" })
+        } finally {
+            ioDispatcher.gateOnNextDispatch = null
+            store.clear()
+        }
+    }
+
+    @Test
+    fun mainActivity_backlogDialogDraftSurvivesProcessRecreationAndSubjectsUpdateKeepsSelectedSubject(): Unit = runBlocking {
+        val db = createDatabase()
+        val today = LocalDate.now().toString()
+        seedDataset(db, tag = "BacklogUiRestore", today = today, loggedMinutes = 0, extraBacklogs = 0)
+        db.subjectDao().insertAll(
+            listOf(
+                SubjectEntity(
+                    id = "chemistry",
+                    name = "Chemistry",
+                    colorHex = "#10B981",
+                    iconName = "science",
+                    totalChapters = 10,
+                    completedChapters = 0,
+                    priorityScore = 4
+                )
+            )
+        )
+        val savedState1 = SavedStateHandle()
+        val (vm1, store1) = createViewModel(
+            repository = StudyRepository(db),
+            savedStateHandle = savedState1
+        )
+        val registry1 = SaveableStateRegistry(restoredValues = null) { true }
+        var showApp by mutableStateOf(true)
+        var currentVm by mutableStateOf(vm1)
+        var currentRegistry by mutableStateOf(registry1)
+        var store2: ViewModelStore? = null
+
+        try {
+            composeTestRule.setContent {
+                if (showApp) {
+                    CompositionLocalProvider(LocalSaveableStateRegistry provides currentRegistry) {
+                        MyApplicationTheme {
+                            SmartStudyApp(viewModel = currentVm)
+                        }
+                    }
+                }
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("dashboard_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            composeTestRule.runOnUiThread { vm1.openAddBacklogDialog(expectedGeneration = 0L) }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("add_backlog_dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            composeTestRule.onNodeWithTag("backlog_chapter_input").performTextReplacement("Electrostatics")
+            composeTestRule.onNodeWithTag("backlog_topic_input").performTextReplacement("Gauss Law Applications")
+            composeTestRule.onNodeWithTag("backlog_subject_chip_chemistry").performScrollTo().performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm1.backlogDialogState.value?.draft?.subjectId == "chemistry"
+            }
+
+            // Adding a new subject in Room must NOT reset the user's selected subject.
+            db.subjectDao().insertAll(
+                listOf(
+                    SubjectEntity(
+                        id = "biology",
+                        name = "Biology",
+                        colorHex = "#F59E0B",
+                        iconName = "biotech",
+                        totalChapters = 10,
+                        completedChapters = 0,
+                        priorityScore = 3
+                    )
+                )
+            )
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("backlog_subject_chip_biology").fetchSemanticsNodes().isNotEmpty()
+            }
+            assertEquals("chemistry", vm1.backlogDialogState.value?.draft?.subjectId)
+            assertEquals("Electrostatics", vm1.backlogDialogState.value?.draft?.chapter)
+            assertEquals("Gauss Law Applications", vm1.backlogDialogState.value?.draft?.topic)
+
+            // Simulate process death and fresh ViewModel recreation with saved bundle.
+            val savedUiState = composeTestRule.runOnUiThread { registry1.performSave() }
+            val savedVmBundle = savedState1.savedStateProvider().saveState()
+            composeTestRule.runOnUiThread { showApp = false }
+            composeTestRule.waitForIdle()
+            store1.clear()
+
+            val savedState2 = SavedStateHandle.createHandle(savedVmBundle, null)
+            val (vm2, createdStore2) = createViewModel(
+                repository = StudyRepository(db),
+                savedStateHandle = savedState2
+            )
+            store2 = createdStore2
+            val registry2 = SaveableStateRegistry(restoredValues = savedUiState) { true }
+            composeTestRule.runOnUiThread {
+                currentVm = vm2
+                currentRegistry = registry2
+                showApp = true
+            }
+
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("add_backlog_dialog").fetchSemanticsNodes().isNotEmpty() &&
+                    vm2.backlogDialogState.value?.awaitingGenerationRebind == false
+            }
+            assertEquals("Electrostatics", vm2.backlogDialogState.value?.draft?.chapter)
+            assertEquals("Gauss Law Applications", vm2.backlogDialogState.value?.draft?.topic)
+            assertEquals("chemistry", vm2.backlogDialogState.value?.draft?.subjectId)
+            composeTestRule.onNodeWithTag("backlog_chapter_input").assertTextContains("Electrostatics")
+            composeTestRule.onNodeWithTag("backlog_topic_input").assertTextContains("Gauss Law Applications")
+        } finally {
+            store1.clear()
+            store2?.clear()
+        }
+    }
+
+    @Test
+    fun mainActivity_backlogDialogShowsEmptyAndMissingSubjectNotices(): Unit = runBlocking {
+        val db = createDatabase()
+        val today = LocalDate.now().toString()
+        seedDataset(db, tag = "BacklogUiSubjects", today = today, loggedMinutes = 0, extraBacklogs = 0)
+        db.subjectDao().insertAll(
+            listOf(
+                SubjectEntity(
+                    id = "chemistry",
+                    name = "Chemistry",
+                    colorHex = "#10B981",
+                    iconName = "science",
+                    totalChapters = 10,
+                    completedChapters = 0,
+                    priorityScore = 4
+                )
+            )
+        )
+        val (vm, store) = createViewModel(repository = StudyRepository(db))
+
+        try {
+            composeTestRule.setContent {
+                MyApplicationTheme {
+                    SmartStudyApp(viewModel = vm)
+                }
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("dashboard_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            composeTestRule.runOnUiThread { vm.openAddBacklogDialog(expectedGeneration = 0L) }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("add_backlog_dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            composeTestRule.onNodeWithTag("backlog_chapter_input").performTextReplacement("Thermodynamics")
+            composeTestRule.onNodeWithTag("backlog_topic_input").performTextReplacement("Entropy")
+            composeTestRule.onNodeWithTag("backlog_subject_chip_chemistry").performScrollTo().performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.backlogDialogState.value?.draft?.subjectId == "chemistry"
+            }
+
+            // Remove selected subject while keeping physics -> missing-subject warning appears and blocks submit.
+            val physicsOnly = db.subjectDao().getSubjectById("physics")!!
+            db.withTransaction {
+                db.subjectDao().deleteAll()
+                db.subjectDao().insertAll(listOf(physicsOnly))
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("backlog_missing_subject_warning").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("backlog_missing_subject_warning").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("save_backlog_button").performScrollTo().performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("backlog_validation_error").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("backlog_validation_error").assertIsDisplayed()
+
+            // Remove all subjects -> empty subjects notice appears and draft stays intact.
+            db.subjectDao().deleteAll()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("backlog_no_subjects_notice").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("backlog_no_subjects_notice").performScrollTo().assertIsDisplayed()
+            assertEquals("Thermodynamics", vm.backlogDialogState.value?.draft?.chapter)
+            assertEquals("Entropy", vm.backlogDialogState.value?.draft?.topic)
+            assertEquals("chemistry", vm.backlogDialogState.value?.draft?.subjectId)
+        } finally {
             store.clear()
         }
     }

@@ -166,6 +166,35 @@ data class TaskDialogState(
     val isDirty: Boolean get() = draft != baselineDraft
 }
 
+data class BacklogDraft(
+    val subjectId: String = "physics",
+    val chapter: String = "",
+    val topic: String = "",
+    val urgency: String = "MODERATE",
+    val difficulty: String = "MODERATE",
+    val estimatedHours: Float = 3.0f,
+    val reason: String = "MISSED_DEADLINE"
+)
+
+data class BacklogDialogState(
+    val sessionId: String = UUID.randomUUID().toString(),
+    val mode: String = MODE_CREATE,
+    val capturedGeneration: Long? = null,
+    val awaitingGenerationRebind: Boolean = false,
+    val draft: BacklogDraft = BacklogDraft(),
+    val baselineDraft: BacklogDraft = draft,
+    val showDiscardConfirmation: Boolean = false,
+    val isSaving: Boolean = false,
+    val validationErrors: List<String> = emptyList(),
+    val persistenceError: String? = null
+) {
+    val isDirty: Boolean get() = draft != baselineDraft
+
+    companion object {
+        const val MODE_CREATE = "CREATE"
+    }
+}
+
 private object TaskEditorDraftDefaults {
     fun defaultEndTimeFor(startTime: String, durationMinutes: Int): String {
         val baseComponents = TaskPlannerManager.parseTimeComponents(startTime) ?: (8 to 0)
@@ -273,6 +302,7 @@ class StudyViewModel internal constructor(
                         _lastValidSnapshot.value = state.snapshot
                         rebindRestoredPomodoroIfNeeded(state.snapshot)
                         rebindRestoredTaskDialogIfNeeded(state.snapshot)
+                        rebindRestoredBacklogDialogIfNeeded(state.snapshot)
                         if (previous != null && state.snapshot.generation > previous.generation) {
                             clearObsoletePreImportFailedChatState(state.snapshot.generation)
                         }
@@ -367,6 +397,9 @@ class StudyViewModel internal constructor(
 
     private val _taskDialogState = MutableStateFlow<TaskDialogState?>(null)
     val taskDialogState: StateFlow<TaskDialogState?> = _taskDialogState.asStateFlow()
+
+    private val _backlogDialogState = MutableStateFlow<BacklogDialogState?>(null)
+    val backlogDialogState: StateFlow<BacklogDialogState?> = _backlogDialogState.asStateFlow()
 
     val tasksForSelectedDate: StateFlow<List<TaskEntity>> = combine(
         activeOrPreservedSnapshot,
@@ -486,6 +519,10 @@ class StudyViewModel internal constructor(
     private var savedTaskDialogFingerprint: TaskDialogFingerprint? = null
     internal var saveTaskJob: Job? = null
         private set
+    internal var saveBacklogJob: Job? = null
+        private set
+    private val clearBacklogLock = Any()
+    private val inFlightClearBacklogIds = mutableSetOf<String>()
     private var awaitingPomodoroGenerationRebind: Boolean = false
     private var pomodoroTargetElapsedRealtimeMs: Long? = null
     private var finishPomodoroJob: Job? = null
@@ -520,6 +557,7 @@ class StudyViewModel internal constructor(
     init {
         restorePomodoroFromSavedState()
         restoreTaskDialogFromSavedState()
+        restoreBacklogDialogFromSavedState()
         if (autoInitialize) {
             ensureStartupInitialized()
         }
@@ -1391,6 +1429,364 @@ class StudyViewModel internal constructor(
         _backlogDailyBufferHours.value = snapped
     }
 
+    fun openAddBacklogDialog(expectedGeneration: Long) {
+        val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
+        val defaultSubjectId = readySnapshot.subjects.firstOrNull()?.id ?: "physics"
+        val initialDraft = BacklogDraft(subjectId = defaultSubjectId)
+        val state = BacklogDialogState(
+            capturedGeneration = readySnapshot.generation,
+            draft = initialDraft,
+            baselineDraft = initialDraft
+        )
+        saveBacklogJob?.cancel()
+        saveBacklogJob = null
+        _backlogDialogState.value = state
+        persistBacklogDialogState(state)
+    }
+
+    fun updateBacklogDraftSubject(subjectId: String) {
+        updateBacklogDraft(clearValidation = true) { it.copy(subjectId = subjectId) }
+    }
+
+    fun updateBacklogDraftChapter(chapter: String) {
+        updateBacklogDraft(clearValidation = true) { it.copy(chapter = chapter) }
+    }
+
+    fun updateBacklogDraftTopic(topic: String) {
+        updateBacklogDraft(clearValidation = true) { it.copy(topic = topic) }
+    }
+
+    fun updateBacklogDraftUrgency(urgency: String) {
+        updateBacklogDraft(clearValidation = true) { it.copy(urgency = urgency) }
+    }
+
+    fun updateBacklogDraftDifficulty(difficulty: String) {
+        updateBacklogDraft(clearValidation = true) { it.copy(difficulty = difficulty) }
+    }
+
+    fun updateBacklogDraftEstimatedHours(hours: Float) {
+        val snapped = ((hours.coerceIn(0.5f, 12.0f) * 2f).roundToInt() / 2f)
+        updateBacklogDraft(clearValidation = true) { it.copy(estimatedHours = snapped) }
+    }
+
+    fun updateBacklogDraftReason(reason: String) {
+        updateBacklogDraft(clearValidation = true) { it.copy(reason = reason) }
+    }
+
+    private fun updateBacklogDraft(
+        clearValidation: Boolean = false,
+        transform: (BacklogDraft) -> BacklogDraft
+    ) {
+        val current = _backlogDialogState.value ?: return
+        if (current.isSaving) return
+        val next = current.copy(
+            draft = transform(current.draft),
+            validationErrors = if (clearValidation) emptyList() else current.validationErrors,
+            persistenceError = null
+        )
+        _backlogDialogState.value = next
+        persistBacklogDialogState(next)
+    }
+
+    fun requestDismissBacklogDialog() {
+        val current = _backlogDialogState.value ?: return
+        if (current.isSaving) return
+        if (current.isDirty) {
+            val next = current.copy(showDiscardConfirmation = true)
+            _backlogDialogState.value = next
+            persistBacklogDialogState(next)
+        } else {
+            clearBacklogDialogState()
+        }
+    }
+
+    fun cancelDiscardBacklogDialog() {
+        val current = _backlogDialogState.value ?: return
+        if (!current.showDiscardConfirmation) return
+        val next = current.copy(showDiscardConfirmation = false)
+        _backlogDialogState.value = next
+        persistBacklogDialogState(next)
+    }
+
+    fun confirmDiscardBacklogDialog() {
+        val current = _backlogDialogState.value ?: return
+        if (current.isSaving) return
+        clearBacklogDialogState()
+    }
+
+    fun submitBacklogDialog() {
+        val dialogState = _backlogDialogState.value ?: return
+        if (dialogState.isSaving || saveBacklogJob?.isActive == true) return
+        val draft = dialogState.draft
+        val availableSubjects = _lastValidSnapshot.value?.subjects.orEmpty()
+        val missingSelectedSubject = availableSubjects.isNotEmpty() &&
+            availableSubjects.none { it.id == draft.subjectId }
+        val validation = BacklogRecoveryManager.validateBacklogInput(
+            subjectId = draft.subjectId,
+            chapterName = draft.chapter,
+            topicTitle = draft.topic,
+            urgency = draft.urgency,
+            difficulty = draft.difficulty,
+            estimatedHours = draft.estimatedHours,
+            createdReason = draft.reason
+        )
+        when (validation) {
+            is BacklogValidationResult.Valid -> {
+                if (missingSelectedSubject) {
+                    val next = dialogState.copy(
+                        validationErrors = listOf("Selected subject is no longer available. Please select a subject."),
+                        persistenceError = null
+                    )
+                    _backlogDialogState.value = next
+                    persistBacklogDialogState(next)
+                    return
+                }
+                saveBacklogFromDialog(validation)
+            }
+            is BacklogValidationResult.Invalid -> {
+                val errors = if (missingSelectedSubject) {
+                    validation.errors + "Selected subject is no longer available. Please select a subject."
+                } else {
+                    validation.errors
+                }
+                val next = dialogState.copy(
+                    validationErrors = errors,
+                    persistenceError = null
+                )
+                _backlogDialogState.value = next
+                persistBacklogDialogState(next)
+            }
+        }
+    }
+
+    fun saveBacklogFromDialog(valid: BacklogValidationResult.Valid) {
+        val dialogState = _backlogDialogState.value ?: return
+        if (dialogState.isSaving || saveBacklogJob?.isActive == true) return
+        if (dialogState.awaitingGenerationRebind) {
+            val next = dialogState.copy(
+                persistenceError = "Waiting for the latest study data before saving. Please try again."
+            )
+            _backlogDialogState.value = next
+            persistBacklogDialogState(next)
+            return
+        }
+        val capturedGeneration = dialogState.capturedGeneration
+        if (capturedGeneration == null) {
+            val suppressed = versionedSnapshotState.value as? VersionedSnapshotState.SuppressedImportInProgress
+            val activePhase = suppressed?.phase ?: repository.importPhase.value.takeIf { it != ImportPhase.IDLE }
+            if (activePhase != null) {
+                publishMutationRejection(MutationResult.Rejected.ImportInProgress(activePhase))
+            }
+            val next = dialogState.copy(
+                persistenceError = if (activePhase != null) {
+                    formatBacklogSaveRejectionMessage(MutationResult.Rejected.ImportInProgress(activePhase))
+                } else {
+                    "Study data is not ready yet. Your draft has been kept."
+                }
+            )
+            _backlogDialogState.value = next
+            persistBacklogDialogState(next)
+            return
+        }
+
+        val activeSessionId = dialogState.sessionId
+        _backlogDialogState.value = dialogState.copy(
+            isSaving = true,
+            validationErrors = emptyList(),
+            persistenceError = null,
+            showDiscardConfirmation = false
+        )
+
+        saveBacklogJob = viewModelScope.launch {
+            val thisJob = currentCoroutineContext()[Job]
+            try {
+                val item = BacklogRecoveryManager.buildBacklogEntity(valid)
+                val result = repository.addBacklog(item, expectedGeneration = capturedGeneration)
+                when (result) {
+                    is MutationResult.Success -> {
+                        if (_backlogDialogState.value?.sessionId == activeSessionId) {
+                            _backlogCommitResult.value = null
+                            recordMutationOutcome(result)
+                            clearBacklogDialogState(cancelActiveJob = false)
+                        }
+                    }
+                    is MutationResult.Rejected -> {
+                        val current = _backlogDialogState.value
+                        if (current?.sessionId == activeSessionId) {
+                            recordMutationOutcome(result)
+                            val updated = current.copy(
+                                isSaving = false,
+                                persistenceError = formatBacklogSaveRejectionMessage(result)
+                            )
+                            _backlogDialogState.value = updated
+                            persistBacklogDialogState(updated)
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                val current = _backlogDialogState.value
+                if (current?.sessionId == activeSessionId) {
+                    _backlogDialogState.value = current.copy(isSaving = false)
+                }
+                throw ce
+            } catch (t: Throwable) {
+                if (isFatalJvmError(t)) throw t
+                val current = _backlogDialogState.value
+                if (current?.sessionId == activeSessionId) {
+                    val detail = t.message?.trim()?.takeIf { it.isNotEmpty() }
+                    val updated = current.copy(
+                        isSaving = false,
+                        persistenceError = if (detail != null) {
+                            "Could not save backlog: $detail"
+                        } else {
+                            "Could not save backlog. Your draft has been kept."
+                        }
+                    )
+                    _backlogDialogState.value = updated
+                    persistBacklogDialogState(updated)
+                }
+            } finally {
+                if (saveBacklogJob === thisJob) {
+                    saveBacklogJob = null
+                }
+                val current = _backlogDialogState.value
+                if (current?.sessionId == activeSessionId && current.isSaving) {
+                    _backlogDialogState.value = current.copy(isSaving = false)
+                }
+            }
+        }
+    }
+
+    private fun clearBacklogDialogState(cancelActiveJob: Boolean = true) {
+        if (cancelActiveJob) {
+            saveBacklogJob?.cancel()
+            saveBacklogJob = null
+        }
+        _backlogDialogState.value = null
+        removeBacklogDialogSavedState()
+    }
+
+    private fun persistBacklogDialogState(state: BacklogDialogState) {
+        savedStateHandle[KEY_BACKLOG_DIALOG_OPEN] = true
+        savedStateHandle[KEY_BACKLOG_DIALOG_SESSION_ID] = state.sessionId
+        savedStateHandle[KEY_BACKLOG_DIALOG_MODE] = state.mode
+        savedStateHandle[KEY_BACKLOG_DRAFT_SUBJECT_ID] = state.draft.subjectId
+        savedStateHandle[KEY_BACKLOG_DRAFT_CHAPTER] = state.draft.chapter
+        savedStateHandle[KEY_BACKLOG_DRAFT_TOPIC] = state.draft.topic
+        savedStateHandle[KEY_BACKLOG_DRAFT_URGENCY] = state.draft.urgency
+        savedStateHandle[KEY_BACKLOG_DRAFT_DIFFICULTY] = state.draft.difficulty
+        savedStateHandle[KEY_BACKLOG_DRAFT_HOURS] = state.draft.estimatedHours
+        savedStateHandle[KEY_BACKLOG_DRAFT_REASON] = state.draft.reason
+        savedStateHandle[KEY_BACKLOG_BASE_SUBJECT_ID] = state.baselineDraft.subjectId
+        savedStateHandle[KEY_BACKLOG_BASE_CHAPTER] = state.baselineDraft.chapter
+        savedStateHandle[KEY_BACKLOG_BASE_TOPIC] = state.baselineDraft.topic
+        savedStateHandle[KEY_BACKLOG_BASE_URGENCY] = state.baselineDraft.urgency
+        savedStateHandle[KEY_BACKLOG_BASE_DIFFICULTY] = state.baselineDraft.difficulty
+        savedStateHandle[KEY_BACKLOG_BASE_HOURS] = state.baselineDraft.estimatedHours
+        savedStateHandle[KEY_BACKLOG_BASE_REASON] = state.baselineDraft.reason
+        savedStateHandle[KEY_BACKLOG_SHOW_DISCARD_CONFIRMATION] =
+            if (state.isSaving) false else state.showDiscardConfirmation
+        if (state.validationErrors.isEmpty()) {
+            savedStateHandle.remove<ArrayList<String>>(KEY_BACKLOG_VALIDATION_ERRORS)
+        } else {
+            savedStateHandle[KEY_BACKLOG_VALIDATION_ERRORS] = ArrayList(state.validationErrors)
+        }
+        val persistenceErr = state.persistenceError
+        if (persistenceErr == null) {
+            savedStateHandle.remove<String>(KEY_BACKLOG_PERSISTENCE_ERROR)
+        } else {
+            savedStateHandle[KEY_BACKLOG_PERSISTENCE_ERROR] = persistenceErr
+        }
+    }
+
+    private fun removeBacklogDialogSavedState() {
+        BACKLOG_DIALOG_SAVED_STATE_KEYS.forEach { key ->
+            savedStateHandle.remove<Any>(key)
+        }
+    }
+
+    private fun restoreBacklogDialogFromSavedState() {
+        if (savedStateHandle.get<Boolean>(KEY_BACKLOG_DIALOG_OPEN) != true) return
+        val sessionId = savedStateHandle.get<String>(KEY_BACKLOG_DIALOG_SESSION_ID)
+            ?.takeIf { it.isNotBlank() }
+            ?: UUID.randomUUID().toString()
+        val mode = savedStateHandle.get<String>(KEY_BACKLOG_DIALOG_MODE)
+            ?.takeIf { it.isNotBlank() }
+            ?: BacklogDialogState.MODE_CREATE
+        val restoredDraft = BacklogDraft(
+            subjectId = savedStateHandle.get<String>(KEY_BACKLOG_DRAFT_SUBJECT_ID)
+                ?.takeIf { it.isNotBlank() }
+                ?: "physics",
+            chapter = savedStateHandle.get<String>(KEY_BACKLOG_DRAFT_CHAPTER).orEmpty(),
+            topic = savedStateHandle.get<String>(KEY_BACKLOG_DRAFT_TOPIC).orEmpty(),
+            urgency = savedStateHandle.get<String>(KEY_BACKLOG_DRAFT_URGENCY)
+                ?.takeIf { it.isNotBlank() }
+                ?: "MODERATE",
+            difficulty = savedStateHandle.get<String>(KEY_BACKLOG_DRAFT_DIFFICULTY)
+                ?.takeIf { it.isNotBlank() }
+                ?: "MODERATE",
+            estimatedHours = savedStateHandle.get<Float>(KEY_BACKLOG_DRAFT_HOURS) ?: 3.0f,
+            reason = savedStateHandle.get<String>(KEY_BACKLOG_DRAFT_REASON)
+                ?.takeIf { it.isNotBlank() }
+                ?: "MISSED_DEADLINE"
+        )
+        val restoredBaseline = BacklogDraft(
+            subjectId = savedStateHandle.get<String>(KEY_BACKLOG_BASE_SUBJECT_ID)
+                ?.takeIf { it.isNotBlank() }
+                ?: restoredDraft.subjectId,
+            chapter = savedStateHandle.get<String>(KEY_BACKLOG_BASE_CHAPTER) ?: restoredDraft.chapter,
+            topic = savedStateHandle.get<String>(KEY_BACKLOG_BASE_TOPIC) ?: restoredDraft.topic,
+            urgency = savedStateHandle.get<String>(KEY_BACKLOG_BASE_URGENCY)
+                ?.takeIf { it.isNotBlank() }
+                ?: restoredDraft.urgency,
+            difficulty = savedStateHandle.get<String>(KEY_BACKLOG_BASE_DIFFICULTY)
+                ?.takeIf { it.isNotBlank() }
+                ?: restoredDraft.difficulty,
+            estimatedHours = savedStateHandle.get<Float>(KEY_BACKLOG_BASE_HOURS) ?: restoredDraft.estimatedHours,
+            reason = savedStateHandle.get<String>(KEY_BACKLOG_BASE_REASON)
+                ?.takeIf { it.isNotBlank() }
+                ?: restoredDraft.reason
+        )
+        val restoredValidationErrors = savedStateHandle.get<ArrayList<String>>(KEY_BACKLOG_VALIDATION_ERRORS)
+            ?.toList()
+            ?: emptyList()
+        val restoredPersistenceError = savedStateHandle.get<String>(KEY_BACKLOG_PERSISTENCE_ERROR)
+        val restoredShowDiscard = savedStateHandle.get<Boolean>(KEY_BACKLOG_SHOW_DISCARD_CONFIRMATION) == true &&
+            restoredDraft != restoredBaseline
+
+        _backlogDialogState.value = BacklogDialogState(
+            sessionId = sessionId,
+            mode = mode,
+            capturedGeneration = null,
+            awaitingGenerationRebind = true,
+            draft = restoredDraft,
+            baselineDraft = restoredBaseline,
+            showDiscardConfirmation = restoredShowDiscard,
+            isSaving = false,
+            validationErrors = restoredValidationErrors,
+            persistenceError = restoredPersistenceError
+        )
+    }
+
+    private fun rebindRestoredBacklogDialogIfNeeded(snapshot: VersionedStudySnapshot) {
+        val current = _backlogDialogState.value ?: return
+        if (!current.awaitingGenerationRebind) return
+        val updated = current.copy(
+            capturedGeneration = snapshot.generation,
+            awaitingGenerationRebind = false
+        )
+        _backlogDialogState.value = updated
+        persistBacklogDialogState(updated)
+    }
+
+    private fun formatBacklogSaveRejectionMessage(rejection: MutationResult.Rejected): String =
+        when (rejection) {
+            is MutationResult.Rejected.ImportInProgress ->
+                "A backup import is in progress. Your draft has been kept — try again once it finishes."
+            is MutationResult.Rejected.StaleGeneration ->
+                "Study data changed while this dialog was open. Your draft has been kept — reopen the dialog to save against the latest data."
+        }
+
     fun addBacklog(
         subjectId: String,
         chapterName: String,
@@ -1415,29 +1811,58 @@ class StudyViewModel internal constructor(
         val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
         val capturedGeneration = readySnapshot.generation
         viewModelScope.launch {
-            val item = BacklogRecoveryManager.buildBacklogEntity(validation)
-            val result = repository.addBacklog(item, expectedGeneration = capturedGeneration)
-            if (result is MutationResult.Success) {
-                _backlogCommitResult.value = null
+            try {
+                val item = BacklogRecoveryManager.buildBacklogEntity(validation)
+                val result = repository.addBacklog(item, expectedGeneration = capturedGeneration)
+                if (result is MutationResult.Success) {
+                    _backlogCommitResult.value = null
+                }
+                recordMutationOutcome(result)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (isFatalJvmError(t)) throw t
             }
-            recordMutationOutcome(result)
         }
     }
 
     fun markBacklogCleared(backlog: BacklogEntity, expectedGeneration: Long) {
         val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
         val capturedGeneration = readySnapshot.generation
+        val backlogId = backlog.id
+        synchronized(clearBacklogLock) {
+            if (!inFlightClearBacklogIds.add(backlogId)) return
+        }
         viewModelScope.launch {
-            val updated = backlog.copy(status = "CLEARED", recoveredHours = backlog.estimatedHoursToClear)
-            val result = repository.updateBacklog(updated, expectedGeneration = capturedGeneration)
-            if (result is MutationResult.Success) {
-                val existingPlan = _generatedRecoveryPlan.value
-                if (existingPlan != null && existingPlan.scheduledItems.any { it.backlogId == backlog.id }) {
-                    _generatedRecoveryPlan.value = null
-                    _generatedRecoveryPlanGeneration = null
+            try {
+                val result = repository.markBacklogCleared(
+                    backlogId = backlogId,
+                    expectedGeneration = capturedGeneration
+                )
+                when (result) {
+                    is MutationResult.Success -> {
+                        if (result.value is BacklogRecoveryManager.BacklogClearResult.Cleared) {
+                            val existingPlan = _generatedRecoveryPlan.value
+                            if (existingPlan != null && existingPlan.scheduledItems.any { it.backlogId == backlogId }) {
+                                _generatedRecoveryPlan.value = null
+                                _generatedRecoveryPlanGeneration = null
+                            }
+                            recordMutationOutcome(result)
+                        }
+                    }
+                    is MutationResult.Rejected -> {
+                        recordMutationOutcome(result)
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (isFatalJvmError(t)) throw t
+            } finally {
+                synchronized(clearBacklogLock) {
+                    inFlightClearBacklogIds.remove(backlogId)
                 }
             }
-            recordMutationOutcome(result)
         }
     }
 
@@ -2485,6 +2910,7 @@ class StudyViewModel internal constructor(
             resetAiChatStateLocked()
         }
         clearTaskDialogState()
+        clearBacklogDialogState()
         _generatedRecoveryPlan.value = null
         _generatedRecoveryPlanGeneration = null
         _backlogCommitResult.value = null
@@ -2501,6 +2927,7 @@ class StudyViewModel internal constructor(
         if (isCleared.get() || isExportBusy() || isImportExecutionOrStagingActive()) return false
         launchStagedFileCleanup(extractSessionPreview(_importUiState.value))
         clearTaskDialogState()
+        clearBacklogDialogState()
         _importUiState.value = StudyImportUiState.SelectingFile
         return true
     }
@@ -2553,6 +2980,7 @@ class StudyViewModel internal constructor(
 
         val capturedBaseline = currentReadySnapshot()?.generation
         clearTaskDialogState()
+        clearBacklogDialogState()
         _importUiState.value = StudyImportUiState.StagingAndValidating(baselineGeneration = capturedBaseline)
 
         val cancelFlag = AtomicBoolean(false)
@@ -3313,6 +3741,50 @@ class StudyViewModel internal constructor(
             KEY_TASK_SHOW_DATE_PICKER,
             KEY_TASK_SHOW_START_TIME_PICKER,
             KEY_TASK_SHOW_END_TIME_PICKER
+        )
+
+        private const val KEY_BACKLOG_DIALOG_OPEN = "backlog_dialog_open"
+        private const val KEY_BACKLOG_DIALOG_SESSION_ID = "backlog_dialog_session_id"
+        private const val KEY_BACKLOG_DIALOG_MODE = "backlog_dialog_mode"
+        private const val KEY_BACKLOG_DRAFT_SUBJECT_ID = "backlog_draft_subject_id"
+        private const val KEY_BACKLOG_DRAFT_CHAPTER = "backlog_draft_chapter"
+        private const val KEY_BACKLOG_DRAFT_TOPIC = "backlog_draft_topic"
+        private const val KEY_BACKLOG_DRAFT_URGENCY = "backlog_draft_urgency"
+        private const val KEY_BACKLOG_DRAFT_DIFFICULTY = "backlog_draft_difficulty"
+        private const val KEY_BACKLOG_DRAFT_HOURS = "backlog_draft_hours"
+        private const val KEY_BACKLOG_DRAFT_REASON = "backlog_draft_reason"
+        private const val KEY_BACKLOG_BASE_SUBJECT_ID = "backlog_base_subject_id"
+        private const val KEY_BACKLOG_BASE_CHAPTER = "backlog_base_chapter"
+        private const val KEY_BACKLOG_BASE_TOPIC = "backlog_base_topic"
+        private const val KEY_BACKLOG_BASE_URGENCY = "backlog_base_urgency"
+        private const val KEY_BACKLOG_BASE_DIFFICULTY = "backlog_base_difficulty"
+        private const val KEY_BACKLOG_BASE_HOURS = "backlog_base_hours"
+        private const val KEY_BACKLOG_BASE_REASON = "backlog_base_reason"
+        private const val KEY_BACKLOG_SHOW_DISCARD_CONFIRMATION = "backlog_show_discard_confirmation"
+        private const val KEY_BACKLOG_VALIDATION_ERRORS = "backlog_validation_errors"
+        private const val KEY_BACKLOG_PERSISTENCE_ERROR = "backlog_persistence_error"
+
+        private val BACKLOG_DIALOG_SAVED_STATE_KEYS = listOf(
+            KEY_BACKLOG_DIALOG_OPEN,
+            KEY_BACKLOG_DIALOG_SESSION_ID,
+            KEY_BACKLOG_DIALOG_MODE,
+            KEY_BACKLOG_DRAFT_SUBJECT_ID,
+            KEY_BACKLOG_DRAFT_CHAPTER,
+            KEY_BACKLOG_DRAFT_TOPIC,
+            KEY_BACKLOG_DRAFT_URGENCY,
+            KEY_BACKLOG_DRAFT_DIFFICULTY,
+            KEY_BACKLOG_DRAFT_HOURS,
+            KEY_BACKLOG_DRAFT_REASON,
+            KEY_BACKLOG_BASE_SUBJECT_ID,
+            KEY_BACKLOG_BASE_CHAPTER,
+            KEY_BACKLOG_BASE_TOPIC,
+            KEY_BACKLOG_BASE_URGENCY,
+            KEY_BACKLOG_BASE_DIFFICULTY,
+            KEY_BACKLOG_BASE_HOURS,
+            KEY_BACKLOG_BASE_REASON,
+            KEY_BACKLOG_SHOW_DISCARD_CONFIRMATION,
+            KEY_BACKLOG_VALIDATION_ERRORS,
+            KEY_BACKLOG_PERSISTENCE_ERROR
         )
 
         internal fun ceilMillisToSeconds(remainingMs: Long): Int {
