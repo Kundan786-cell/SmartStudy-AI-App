@@ -32,7 +32,9 @@ import com.example.ui.theme.IndigoPrimary
 import com.example.ui.theme.StatusCritical
 import com.example.ui.theme.StatusSuccess
 import com.example.ui.theme.StatusWarning
+import com.example.viewmodel.SettingsUiState
 import com.example.viewmodel.StudyImportUiState
+import com.example.viewmodel.StudyViewModel
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -53,7 +55,14 @@ fun SettingsScreen(
     onRequestImport: () -> Unit = {},
     onCancelActiveImport: () -> Unit = {},
     onRetryImport: () -> Unit = {},
-    onDismissImportFeedback: () -> Unit = {}
+    onDismissImportFeedback: () -> Unit = {},
+    settingsState: SettingsUiState? = null,
+    onSettingsNameChange: ((String) -> Unit)? = null,
+    onSettingsCoachingChange: ((String) -> Unit)? = null,
+    onSettingsDailyHoursChange: ((Float) -> Unit)? = null,
+    onSaveSettings: (() -> Unit)? = null,
+    onRetrySettingsSave: (() -> Unit)? = null,
+    onReloadLatestSettings: (() -> Unit)? = null
 ) {
     val isExportBusy = isExportingData || isExportPickerPending
     val isImportBusy = importUiState is StudyImportUiState.SelectingFile ||
@@ -61,10 +70,31 @@ fun SettingsScreen(
         importUiState is StudyImportUiState.Importing ||
         importUiState is StudyImportUiState.PreviewReady ||
         isImportInProgress
-    var displayName by remember(profile) { mutableStateOf(profile?.displayName ?: "Student") }
-    var dailyHours by remember(profile) { mutableFloatStateOf(profile?.dailyTargetHours ?: 6.5f) }
-    var schoolOrCoaching by remember(profile) { mutableStateOf(profile?.schoolOrCoaching ?: "Self-Study") }
-    var isSavedSnackbarVisible by remember { mutableStateOf(false) }
+
+    var localDisplayName by remember(profile) { mutableStateOf(profile?.displayName ?: "Student") }
+    var localDailyHours by remember(profile) { mutableFloatStateOf(profile?.dailyTargetHours ?: 6.5f) }
+    var localSchoolOrCoaching by remember(profile) { mutableStateOf(profile?.schoolOrCoaching ?: "Self-Study") }
+
+    val displayName = settingsState?.draft?.displayName ?: localDisplayName
+    val dailyHours = settingsState?.draft?.dailyHours ?: localDailyHours
+    val schoolOrCoaching = settingsState?.draft?.schoolOrCoaching ?: localSchoolOrCoaching
+    val isSaving = settingsState?.isSaving == true
+    val isResetting = settingsState?.isResettingOnboarding == true
+    val isInvalidated = settingsState?.isSessionInvalidated == true
+    val controlsEnabled = !isImportBusy && !isSaving && !isResetting && !isInvalidated
+    val displaySliderHours = if (dailyHours.isFinite()) {
+        dailyHours.coerceIn(
+            StudyViewModel.ONBOARDING_MIN_DAILY_HOURS,
+            StudyViewModel.ONBOARDING_MAX_DAILY_HOURS
+        )
+    } else {
+        StudyViewModel.ONBOARDING_MIN_DAILY_HOURS
+    }
+    val hoursLabel = if (dailyHours.isFinite()) {
+        "Daily Self-Study Target: ${String.format("%.1f", dailyHours)}h"
+    } else {
+        "Daily Self-Study Target: Invalid value"
+    }
 
     val isAiAvailable = remember { GeminiClient.isAvailable() }
 
@@ -251,17 +281,35 @@ fun SettingsScreen(
 
                     OutlinedTextField(
                         value = displayName,
-                        onValueChange = { displayName = it },
+                        onValueChange = { next ->
+                            if (settingsState != null && onSettingsNameChange != null) {
+                                onSettingsNameChange(next)
+                            } else {
+                                localDisplayName = next
+                            }
+                        },
+                        enabled = controlsEnabled,
                         label = { Text("Student Name") },
-                        modifier = Modifier.fillMaxWidth().testTag("settings_name_input"),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_name_input"),
                         shape = RoundedCornerShape(12.dp)
                     )
 
                     OutlinedTextField(
                         value = schoolOrCoaching,
-                        onValueChange = { schoolOrCoaching = it },
+                        onValueChange = { next ->
+                            if (settingsState != null && onSettingsCoachingChange != null) {
+                                onSettingsCoachingChange(next)
+                            } else {
+                                localSchoolOrCoaching = next
+                            }
+                        },
+                        enabled = controlsEnabled,
                         label = { Text("School / Coaching Center") },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_coaching_input"),
                         shape = RoundedCornerShape(12.dp)
                     )
 
@@ -271,22 +319,116 @@ fun SettingsScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "Daily Self-Study Target: ${String.format("%.1f", dailyHours)}h",
+                            text = hoursLabel,
                             style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (dailyHours.isFinite()) MaterialTheme.colorScheme.onSurface else StatusCritical
                         )
                     }
 
                     Slider(
-                        value = dailyHours,
-                        onValueChange = { dailyHours = it },
-                        valueRange = 4f..14f,
-                        steps = 19
+                        value = displaySliderHours,
+                        onValueChange = { next ->
+                            if (settingsState != null && onSettingsDailyHoursChange != null) {
+                                onSettingsDailyHoursChange(next)
+                            } else {
+                                localDailyHours = next
+                            }
+                        },
+                        enabled = controlsEnabled,
+                        valueRange = StudyViewModel.ONBOARDING_MIN_DAILY_HOURS..StudyViewModel.ONBOARDING_MAX_DAILY_HOURS,
+                        steps = 19,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_hours_slider")
                     )
+
+                    if (settingsState != null && settingsState.validationErrors.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = StatusCritical.copy(alpha = 0.12f),
+                            border = BorderStroke(1.dp, StatusCritical.copy(alpha = 0.5f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_validation_errors")
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                settingsState.validationErrors.forEach { message ->
+                                    Text(
+                                        text = "• $message",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = StatusCritical
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    settingsState?.persistenceError?.let { errorMessage ->
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = StatusCritical.copy(alpha = 0.12f),
+                            border = BorderStroke(1.dp, StatusCritical.copy(alpha = 0.5f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_persistence_error")
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                if (isInvalidated) {
+                                    Text(
+                                        text = "Session Outdated — Draft Cannot Be Retried",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.Bold,
+                                        color = StatusCritical
+                                    )
+                                }
+                                Text(
+                                    text = errorMessage,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = StatusCritical
+                                )
+                                if (isInvalidated) {
+                                    TextButton(
+                                        onClick = { onReloadLatestSettings?.invoke() },
+                                        enabled = !isImportBusy && !isSaving && !isResetting,
+                                        modifier = Modifier
+                                            .align(Alignment.End)
+                                            .heightIn(min = 48.dp)
+                                            .testTag("settings_reload_latest_button")
+                                    ) {
+                                        Text("Discard Draft & Reload Latest", fontWeight = FontWeight.Bold)
+                                    }
+                                } else {
+                                    TextButton(
+                                        onClick = { onRetrySettingsSave?.invoke() },
+                                        enabled = controlsEnabled,
+                                        modifier = Modifier
+                                            .align(Alignment.End)
+                                            .heightIn(min = 48.dp)
+                                            .testTag("settings_retry_button")
+                                    ) {
+                                        Text("Retry", fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        }
+                    }
 
                     Button(
                         onClick = {
-                            if (profile != null) {
+                            if (settingsState != null && onSaveSettings != null) {
+                                onSaveSettings()
+                            } else if (profile != null) {
                                 onUpdateProfile(
                                     profile.copy(
                                         displayName = displayName,
@@ -294,10 +436,9 @@ fun SettingsScreen(
                                         dailyTargetHours = dailyHours
                                     )
                                 )
-                                isSavedSnackbarVisible = true
                             }
                         },
-                        enabled = !isImportBusy,
+                        enabled = controlsEnabled,
                         colors = ButtonDefaults.buttonColors(containerColor = IndigoPrimary),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
@@ -305,9 +446,23 @@ fun SettingsScreen(
                             .heightIn(min = 48.dp)
                             .testTag("save_profile_button")
                     ) {
-                        Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Save Profile Changes", fontWeight = FontWeight.Bold)
+                        if (isSaving) {
+                            CircularProgressIndicator(
+                                modifier = Modifier
+                                    .size(16.dp)
+                                    .testTag("settings_saving_indicator"),
+                                strokeWidth = 2.dp,
+                                color = Color.White
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Saving Changes...", fontWeight = FontWeight.Bold)
+                        } else if (isInvalidated) {
+                            Text("Session Outdated", fontWeight = FontWeight.Bold)
+                        } else {
+                            Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Save Profile Changes", fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }
@@ -622,15 +777,24 @@ fun SettingsScreen(
                     )
                     OutlinedButton(
                         onClick = onResetOnboarding,
-                        enabled = !isImportBusy,
+                        enabled = !isImportBusy && !isSaving && !isResetting,
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .heightIn(min = 48.dp)
                             .testTag("reset_onboarding_button")
                     ) {
-                        Icon(Icons.Default.RestartAlt, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Re-run Onboarding")
+                        if (isResetting) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Resetting...")
+                        } else {
+                            Icon(Icons.Default.RestartAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Re-run Onboarding")
+                        }
                     }
                 }
             }

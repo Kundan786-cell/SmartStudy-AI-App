@@ -211,9 +211,33 @@ data class OnboardingUiState(
     val awaitingGenerationRebind: Boolean = false,
     val draft: OnboardingDraft = OnboardingDraft(),
     val isSaving: Boolean = false,
+    val isSessionInvalidated: Boolean = false,
     val validationErrors: List<String> = emptyList(),
     val persistenceError: String? = null
 )
+
+data class SettingsDraft(
+    val displayName: String = "",
+    val schoolOrCoaching: String = "",
+    val dailyHours: Float = 6.5f
+)
+
+data class SettingsUiState(
+    val sessionId: String = UUID.randomUUID().toString(),
+    val active: Boolean = true,
+    val capturedGeneration: Long? = null,
+    val awaitingGenerationRebind: Boolean = false,
+    val baselineDraft: SettingsDraft = SettingsDraft(),
+    val draft: SettingsDraft = SettingsDraft(),
+    val isSaving: Boolean = false,
+    val isResettingOnboarding: Boolean = false,
+    val isSessionInvalidated: Boolean = false,
+    val showDiscardConfirmation: Boolean = false,
+    val validationErrors: List<String> = emptyList(),
+    val persistenceError: String? = null
+) {
+    val isDirty: Boolean get() = draft != baselineDraft
+}
 
 private object TaskEditorDraftDefaults {
     fun defaultEndTimeFor(startTime: String, durationMinutes: Int): String {
@@ -324,6 +348,7 @@ class StudyViewModel internal constructor(
                         rebindRestoredTaskDialogIfNeeded(state.snapshot)
                         rebindRestoredBacklogDialogIfNeeded(state.snapshot)
                         syncOnboardingStateWithReadySnapshot(state.snapshot)
+                        syncSettingsStateWithReadySnapshot(state.snapshot)
                         if (previous != null && state.snapshot.generation > previous.generation) {
                             clearObsoletePreImportFailedChatState(state.snapshot.generation)
                         }
@@ -427,6 +452,12 @@ class StudyViewModel internal constructor(
 
     private val _onboardingCompletedEvent = MutableStateFlow(0L)
     val onboardingCompletedEvent: StateFlow<Long> = _onboardingCompletedEvent.asStateFlow()
+
+    private val _settingsState = MutableStateFlow<SettingsUiState?>(null)
+    val settingsState: StateFlow<SettingsUiState?> = _settingsState.asStateFlow()
+
+    private val _settingsSavedEvent = MutableStateFlow(0L)
+    val settingsSavedEvent: StateFlow<Long> = _settingsSavedEvent.asStateFlow()
 
     val tasksForSelectedDate: StateFlow<List<TaskEntity>> = combine(
         activeOrPreservedSnapshot,
@@ -550,6 +581,10 @@ class StudyViewModel internal constructor(
         private set
     internal var saveOnboardingJob: Job? = null
         private set
+    internal var saveSettingsJob: Job? = null
+        private set
+    internal var resetOnboardingJob: Job? = null
+        private set
     private val clearBacklogLock = Any()
     private val inFlightClearBacklogIds = mutableSetOf<String>()
     private var awaitingPomodoroGenerationRebind: Boolean = false
@@ -588,6 +623,7 @@ class StudyViewModel internal constructor(
         restoreTaskDialogFromSavedState()
         restoreBacklogDialogFromSavedState()
         restoreOnboardingFromSavedState()
+        restoreSettingsFromSavedState()
         if (autoInitialize) {
             ensureStartupInitialized()
         }
@@ -1326,7 +1362,7 @@ class StudyViewModel internal constructor(
         val profile = snapshot.userProfile ?: return
         val current = _onboardingState.value
         if (current != null) {
-            if (current.awaitingGenerationRebind) {
+            if (current.awaitingGenerationRebind && !current.isSessionInvalidated) {
                 val rebound = current.copy(
                     capturedGeneration = snapshot.generation,
                     awaitingGenerationRebind = false
@@ -1386,7 +1422,7 @@ class StudyViewModel internal constructor(
 
     private fun updateOnboardingDraft(transform: (OnboardingDraft) -> OnboardingDraft) {
         val current = _onboardingState.value ?: return
-        if (current.isSaving) return
+        if (current.isSaving || current.isSessionInvalidated) return
         val next = current.copy(
             draft = transform(current.draft),
             validationErrors = emptyList(),
@@ -1397,12 +1433,77 @@ class StudyViewModel internal constructor(
     }
 
     fun retryOnboardingSave() {
+        val current = _onboardingState.value ?: return
+        if (current.isSessionInvalidated) {
+            restartOnboardingFromLatestProfile()
+            return
+        }
         submitOnboarding()
+    }
+
+    fun restartOnboardingFromLatestProfile(): Boolean {
+        val current = _onboardingState.value ?: return false
+        if (current.isSaving && !current.isSessionInvalidated) return false
+
+        val suppressed = versionedSnapshotState.value as? VersionedSnapshotState.SuppressedImportInProgress
+        val activePhase = suppressed?.phase ?: repository.importPhase.value.takeIf { it != ImportPhase.IDLE }
+        if (activePhase != null) {
+            publishMutationRejection(MutationResult.Rejected.ImportInProgress(activePhase))
+            val updated = current.copy(
+                persistenceError = "Cannot start a fresh onboarding session while a backup import is in progress. Your previous draft has been kept for review."
+            )
+            _onboardingState.value = updated
+            persistOnboardingState(updated)
+            return false
+        }
+
+        val readySnapshot = currentReadySnapshot()
+        val latestProfile = readySnapshot?.userProfile
+        if (readySnapshot == null || latestProfile == null) {
+            val updated = current.copy(
+                persistenceError = "Latest study data is not ready yet. Your previous draft has been kept for review."
+            )
+            _onboardingState.value = updated
+            persistOnboardingState(updated)
+            return false
+        }
+
+        clearOnboardingDraftState(cancelActiveJob = true)
+        if (latestProfile.onboardingCompleted) {
+            return false
+        }
+
+        var newSessionId = UUID.randomUUID().toString()
+        while (newSessionId == current.sessionId) {
+            newSessionId = UUID.randomUUID().toString()
+        }
+        val fresh = OnboardingUiState(
+            sessionId = newSessionId,
+            capturedGeneration = readySnapshot.generation,
+            awaitingGenerationRebind = false,
+            draft = onboardingDraftFromProfile(latestProfile),
+            isSaving = false,
+            isSessionInvalidated = false,
+            validationErrors = emptyList(),
+            persistenceError = null
+        )
+        _onboardingState.value = fresh
+        persistOnboardingState(fresh)
+        return true
     }
 
     fun submitOnboarding() {
         val state = _onboardingState.value ?: return
         if (state.isSaving || saveOnboardingJob?.isActive == true) return
+        if (state.isSessionInvalidated) {
+            val next = state.copy(
+                persistenceError = state.persistenceError?.takeIf { it.isNotBlank() }
+                    ?: STALE_ONBOARDING_SESSION_MESSAGE
+            )
+            _onboardingState.value = next
+            persistOnboardingState(next)
+            return
+        }
         if (state.awaitingGenerationRebind) {
             val next = state.copy(
                 persistenceError = "Waiting for the latest study data before saving. Your draft has been kept — please try again."
@@ -1492,8 +1593,12 @@ class StudyViewModel internal constructor(
                         val current = _onboardingState.value
                         if (current?.sessionId == activeSessionId) {
                             recordMutationOutcome(result)
+                            val isStale = result is MutationResult.Rejected.StaleGeneration
                             val updated = current.copy(
                                 isSaving = false,
+                                isSessionInvalidated = current.isSessionInvalidated || isStale,
+                                awaitingGenerationRebind = if (isStale) false else current.awaitingGenerationRebind,
+                                validationErrors = if (isStale) emptyList() else current.validationErrors,
                                 persistenceError = formatOnboardingSaveRejectionMessage(result)
                             )
                             _onboardingState.value = updated
@@ -1565,6 +1670,11 @@ class StudyViewModel internal constructor(
         } else {
             savedStateHandle[KEY_ONBOARDING_PERSISTENCE_ERROR] = persistenceErr
         }
+        if (state.isSessionInvalidated) {
+            savedStateHandle[KEY_ONBOARDING_SESSION_INVALIDATED] = true
+        } else {
+            savedStateHandle.remove<Boolean>(KEY_ONBOARDING_SESSION_INVALIDATED)
+        }
     }
 
     private fun removeOnboardingSavedState() {
@@ -1597,14 +1707,17 @@ class StudyViewModel internal constructor(
         val restoredValidationErrors = savedStateHandle.get<ArrayList<String>>(KEY_ONBOARDING_VALIDATION_ERRORS)
             ?.toList()
             ?: emptyList()
+        val restoredInvalidated = savedStateHandle.get<Boolean>(KEY_ONBOARDING_SESSION_INVALIDATED) == true
         val restoredPersistenceError = savedStateHandle.get<String>(KEY_ONBOARDING_PERSISTENCE_ERROR)
+            ?: if (restoredInvalidated) STALE_ONBOARDING_SESSION_MESSAGE else null
 
         _onboardingState.value = OnboardingUiState(
             sessionId = sessionId,
             capturedGeneration = null,
-            awaitingGenerationRebind = true,
+            awaitingGenerationRebind = !restoredInvalidated,
             draft = restoredDraft,
             isSaving = false,
+            isSessionInvalidated = restoredInvalidated,
             validationErrors = restoredValidationErrors,
             persistenceError = restoredPersistenceError
         )
@@ -1615,7 +1728,7 @@ class StudyViewModel internal constructor(
             is MutationResult.Rejected.ImportInProgress ->
                 "Cannot save onboarding while a backup import is in progress. Your draft has been kept."
             is MutationResult.Rejected.StaleGeneration ->
-                "Study data changed while onboarding was open. Your draft has been kept — please retry."
+                STALE_ONBOARDING_SESSION_MESSAGE
         }
 
     fun saveOnboarding(
@@ -1665,6 +1778,572 @@ class StudyViewModel internal constructor(
         }
     }
 
+    fun ensureSettingsDraftInitialized() {
+        val readySnapshot = currentReadySnapshot() ?: return
+        val profile = readySnapshot.userProfile ?: return
+        val current = _settingsState.value
+        if (current != null) {
+            syncSettingsStateWithReadySnapshot(readySnapshot)
+            return
+        }
+        val initialDraft = settingsDraftFromProfile(profile)
+        val initial = SettingsUiState(
+            capturedGeneration = readySnapshot.generation,
+            awaitingGenerationRebind = false,
+            baselineDraft = initialDraft,
+            draft = initialDraft
+        )
+        _settingsState.value = initial
+        persistSettingsState(initial)
+    }
+
+    private fun syncSettingsStateWithReadySnapshot(snapshot: VersionedStudySnapshot) {
+        val profile = snapshot.userProfile ?: return
+        val current = _settingsState.value ?: return
+        if (current.isSessionInvalidated) return
+        if (current.awaitingGenerationRebind) {
+            val rebound = current.copy(
+                capturedGeneration = snapshot.generation,
+                awaitingGenerationRebind = false
+            )
+            _settingsState.value = rebound
+            return
+        }
+        if (
+            !current.isDirty &&
+            !current.isSaving &&
+            !current.isResettingOnboarding &&
+            !current.showDiscardConfirmation &&
+            current.validationErrors.isEmpty() &&
+            current.persistenceError == null &&
+            current.capturedGeneration == snapshot.generation
+        ) {
+            val latestDraft = settingsDraftFromProfile(profile)
+            if (latestDraft != current.baselineDraft || latestDraft != current.draft) {
+                val synced = current.copy(
+                    baselineDraft = latestDraft,
+                    draft = latestDraft
+                )
+                _settingsState.value = synced
+                persistSettingsState(synced)
+            }
+        }
+    }
+
+    fun updateSettingsName(displayName: String) {
+        updateSettingsDraft { it.copy(displayName = displayName) }
+    }
+
+    fun updateSettingsCoaching(schoolOrCoaching: String) {
+        updateSettingsDraft { it.copy(schoolOrCoaching = schoolOrCoaching) }
+    }
+
+    fun updateSettingsDailyHours(hours: Float) {
+        updateSettingsDraft { it.copy(dailyHours = hours) }
+    }
+
+    private fun updateSettingsDraft(transform: (SettingsDraft) -> SettingsDraft) {
+        val current = _settingsState.value ?: return
+        if (current.isSaving || current.isResettingOnboarding || current.isSessionInvalidated) return
+        val next = current.copy(
+            draft = transform(current.draft),
+            validationErrors = emptyList(),
+            persistenceError = null
+        )
+        _settingsState.value = next
+        persistSettingsState(next)
+    }
+
+    fun setSettingsDiscardConfirmationVisible(visible: Boolean) {
+        val current = _settingsState.value ?: return
+        if (current.showDiscardConfirmation == visible) return
+        val next = current.copy(showDiscardConfirmation = visible)
+        _settingsState.value = next
+        persistSettingsState(next)
+    }
+
+    fun discardSettingsDraft(): Boolean {
+        val current = _settingsState.value ?: return false
+        if (current.isSaving || current.isResettingOnboarding) return false
+        clearSettingsDraftState(cancelActiveJob = true)
+        return true
+    }
+
+    fun clearSettingsSessionIfClean() {
+        val current = _settingsState.value ?: return
+        if (current.isDirty || current.isSaving || current.isResettingOnboarding || current.isSessionInvalidated) return
+        clearSettingsDraftState(cancelActiveJob = false)
+    }
+
+    fun retrySettingsSave() {
+        val current = _settingsState.value ?: return
+        if (current.isSessionInvalidated) {
+            restartSettingsFromLatestProfile()
+            return
+        }
+        submitSettingsProfile()
+    }
+
+    fun restartSettingsFromLatestProfile(): Boolean {
+        val current = _settingsState.value ?: return false
+        if ((current.isSaving && !current.isSessionInvalidated) || current.isResettingOnboarding) return false
+
+        val suppressed = versionedSnapshotState.value as? VersionedSnapshotState.SuppressedImportInProgress
+        val activePhase = suppressed?.phase ?: repository.importPhase.value.takeIf { it != ImportPhase.IDLE }
+        if (activePhase != null) {
+            publishMutationRejection(MutationResult.Rejected.ImportInProgress(activePhase))
+            val updated = current.copy(
+                persistenceError = "Cannot reload latest profile while a backup import is in progress. Your previous draft has been kept for review."
+            )
+            _settingsState.value = updated
+            persistSettingsState(updated)
+            return false
+        }
+
+        val readySnapshot = currentReadySnapshot()
+        val latestProfile = readySnapshot?.userProfile
+        if (readySnapshot == null || latestProfile == null) {
+            val updated = current.copy(
+                persistenceError = "Latest study data is not ready yet. Your previous draft has been kept for review."
+            )
+            _settingsState.value = updated
+            persistSettingsState(updated)
+            return false
+        }
+
+        clearSettingsDraftState(cancelActiveJob = true)
+        var newSessionId = UUID.randomUUID().toString()
+        while (newSessionId == current.sessionId) {
+            newSessionId = UUID.randomUUID().toString()
+        }
+        val latestDraft = settingsDraftFromProfile(latestProfile)
+        val fresh = SettingsUiState(
+            sessionId = newSessionId,
+            active = true,
+            capturedGeneration = readySnapshot.generation,
+            awaitingGenerationRebind = false,
+            baselineDraft = latestDraft,
+            draft = latestDraft,
+            isSaving = false,
+            isResettingOnboarding = false,
+            isSessionInvalidated = false,
+            showDiscardConfirmation = false,
+            validationErrors = emptyList(),
+            persistenceError = null
+        )
+        _settingsState.value = fresh
+        persistSettingsState(fresh)
+        return true
+    }
+
+    fun submitSettingsProfile() {
+        val state = _settingsState.value ?: return
+        if (
+            state.isSaving ||
+            state.isResettingOnboarding ||
+            saveSettingsJob?.isActive == true ||
+            resetOnboardingJob?.isActive == true
+        ) return
+        if (state.isSessionInvalidated) {
+            val next = state.copy(
+                persistenceError = state.persistenceError?.takeIf { it.isNotBlank() }
+                    ?: STALE_SETTINGS_SESSION_MESSAGE
+            )
+            _settingsState.value = next
+            persistSettingsState(next)
+            return
+        }
+        if (state.awaitingGenerationRebind) {
+            val next = state.copy(
+                persistenceError = "Waiting for the latest study data before saving. Your draft has been kept — please try again."
+            )
+            _settingsState.value = next
+            persistSettingsState(next)
+            return
+        }
+        val capturedGeneration = state.capturedGeneration
+        if (capturedGeneration == null) {
+            val suppressed = versionedSnapshotState.value as? VersionedSnapshotState.SuppressedImportInProgress
+            val activePhase = suppressed?.phase ?: repository.importPhase.value.takeIf { it != ImportPhase.IDLE }
+            if (activePhase != null) {
+                publishMutationRejection(MutationResult.Rejected.ImportInProgress(activePhase))
+            }
+            val next = state.copy(
+                persistenceError = if (activePhase != null) {
+                    formatSettingsSaveRejectionMessage(MutationResult.Rejected.ImportInProgress(activePhase))
+                } else {
+                    "Study data is not ready yet. Your draft has been kept."
+                }
+            )
+            _settingsState.value = next
+            persistSettingsState(next)
+            return
+        }
+
+        val validationErrors = validateSettingsDraft(state.draft)
+        if (validationErrors.isNotEmpty()) {
+            val next = state.copy(
+                validationErrors = validationErrors,
+                persistenceError = null
+            )
+            _settingsState.value = next
+            persistSettingsState(next)
+            return
+        }
+
+        val draft = state.draft
+        val activeSessionId = state.sessionId
+        _settingsState.value = state.copy(
+            isSaving = true,
+            validationErrors = emptyList(),
+            persistenceError = null
+        )
+
+        saveSettingsJob = viewModelScope.launch {
+            val thisJob = currentCoroutineContext()[Job]
+            try {
+                val result = repository.mutateProfileAtomically(
+                    expectedGeneration = capturedGeneration
+                ) { latest ->
+                    applyProfileSettings(
+                        current = latest,
+                        displayName = draft.displayName,
+                        schoolOrCoaching = draft.schoolOrCoaching,
+                        dailyHours = draft.dailyHours
+                    )
+                }
+                when (result) {
+                    is MutationResult.Success -> {
+                        val current = _settingsState.value
+                        if (current?.sessionId == activeSessionId) {
+                            when (val outcome = result.value) {
+                                is StudyRepository.ProfileMutationResult.Updated -> {
+                                    recordMutationOutcome(result)
+                                    val persistedDraft = settingsDraftFromProfile(outcome.profile)
+                                    val updated = current.copy(
+                                        baselineDraft = persistedDraft,
+                                        draft = persistedDraft,
+                                        isSaving = false,
+                                        showDiscardConfirmation = false,
+                                        validationErrors = emptyList(),
+                                        persistenceError = null
+                                    )
+                                    _settingsState.value = updated
+                                    persistSettingsState(updated)
+                                    _settingsSavedEvent.update { it + 1L }
+                                }
+                                StudyRepository.ProfileMutationResult.ProfileNotFound -> {
+                                    val updated = current.copy(
+                                        isSaving = false,
+                                        persistenceError = "Your profile could not be found. Your draft has been kept — please try again."
+                                    )
+                                    _settingsState.value = updated
+                                    persistSettingsState(updated)
+                                }
+                            }
+                        }
+                    }
+                    is MutationResult.Rejected -> {
+                        val current = _settingsState.value
+                        if (current?.sessionId == activeSessionId) {
+                            recordMutationOutcome(result)
+                            val isStale = result is MutationResult.Rejected.StaleGeneration
+                            val updated = current.copy(
+                                isSaving = false,
+                                isSessionInvalidated = current.isSessionInvalidated || isStale,
+                                awaitingGenerationRebind = if (isStale) false else current.awaitingGenerationRebind,
+                                validationErrors = if (isStale) emptyList() else current.validationErrors,
+                                showDiscardConfirmation = if (isStale) false else current.showDiscardConfirmation,
+                                persistenceError = formatSettingsSaveRejectionMessage(result)
+                            )
+                            _settingsState.value = updated
+                            persistSettingsState(updated)
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                val current = _settingsState.value
+                if (current?.sessionId == activeSessionId) {
+                    _settingsState.value = current.copy(isSaving = false)
+                }
+                throw ce
+            } catch (t: Throwable) {
+                if (isFatalJvmError(t)) throw t
+                val current = _settingsState.value
+                if (current?.sessionId == activeSessionId) {
+                    val detail = t.message?.trim()?.takeIf { it.isNotEmpty() }
+                    val updated = current.copy(
+                        isSaving = false,
+                        persistenceError = if (detail != null) {
+                            "Could not save profile: $detail"
+                        } else {
+                            "Could not save profile. Your draft has been kept."
+                        }
+                    )
+                    _settingsState.value = updated
+                    persistSettingsState(updated)
+                }
+            } finally {
+                if (saveSettingsJob === thisJob) {
+                    saveSettingsJob = null
+                }
+                val current = _settingsState.value
+                if (current?.sessionId == activeSessionId && current.isSaving) {
+                    _settingsState.value = current.copy(isSaving = false)
+                }
+            }
+        }
+    }
+
+    fun requestResetOnboardingFromSettings(): Boolean {
+        val state = _settingsState.value
+        if (
+            state?.isSaving == true ||
+            state?.isResettingOnboarding == true ||
+            saveSettingsJob?.isActive == true ||
+            resetOnboardingJob?.isActive == true
+        ) return false
+
+        if (state != null) {
+            if (state.isSessionInvalidated) {
+                val next = state.copy(
+                    showDiscardConfirmation = false,
+                    persistenceError = state.persistenceError?.takeIf { it.isNotBlank() }
+                        ?: STALE_SETTINGS_SESSION_MESSAGE
+                )
+                _settingsState.value = next
+                persistSettingsState(next)
+                return false
+            }
+            if (state.awaitingGenerationRebind) {
+                val next = state.copy(
+                    showDiscardConfirmation = false,
+                    persistenceError = "Waiting for the latest study data before resetting onboarding. Your draft has been kept."
+                )
+                _settingsState.value = next
+                persistSettingsState(next)
+                return false
+            }
+        }
+
+        val suppressed = versionedSnapshotState.value as? VersionedSnapshotState.SuppressedImportInProgress
+        val activePhase = suppressed?.phase ?: repository.importPhase.value.takeIf { it != ImportPhase.IDLE }
+        if (activePhase != null) {
+            publishMutationRejection(MutationResult.Rejected.ImportInProgress(activePhase))
+            if (state != null) {
+                val next = state.copy(
+                    showDiscardConfirmation = false,
+                    persistenceError = "Cannot reset onboarding while a backup import is in progress. Your draft has been kept."
+                )
+                _settingsState.value = next
+                persistSettingsState(next)
+            }
+            return false
+        }
+
+        val readySnapshot = currentReadySnapshot()
+        val expectedGeneration = state?.capturedGeneration ?: readySnapshot?.generation
+        if (expectedGeneration == null) {
+            if (state != null) {
+                val next = state.copy(
+                    showDiscardConfirmation = false,
+                    persistenceError = "Study data is not ready yet. Your draft has been kept."
+                )
+                _settingsState.value = next
+                persistSettingsState(next)
+            }
+            return false
+        }
+
+        val activeSessionId = state?.sessionId
+        if (state != null) {
+            _settingsState.value = state.copy(
+                isResettingOnboarding = true,
+                showDiscardConfirmation = false,
+                persistenceError = null
+            )
+        }
+
+        resetOnboardingJob = viewModelScope.launch {
+            val thisJob = currentCoroutineContext()[Job]
+            try {
+                val result = repository.mutateProfileAtomically(
+                    expectedGeneration = expectedGeneration
+                ) { latest ->
+                    applyResetOnboarding(latest)
+                }
+                when (result) {
+                    is MutationResult.Success -> {
+                        val current = _settingsState.value
+                        when (result.value) {
+                            is StudyRepository.ProfileMutationResult.Updated -> {
+                                if (activeSessionId == null || current?.sessionId == activeSessionId) {
+                                    recordMutationOutcome(result)
+                                    clearSettingsDraftState(cancelActiveJob = false)
+                                }
+                            }
+                            StudyRepository.ProfileMutationResult.ProfileNotFound -> {
+                                if (current != null && current.sessionId == activeSessionId) {
+                                    val updated = current.copy(
+                                        isResettingOnboarding = false,
+                                        persistenceError = "Your profile could not be found. Could not reset onboarding."
+                                    )
+                                    _settingsState.value = updated
+                                    persistSettingsState(updated)
+                                }
+                            }
+                        }
+                    }
+                    is MutationResult.Rejected -> {
+                        val current = _settingsState.value
+                        if (activeSessionId == null || current?.sessionId == activeSessionId) {
+                            recordMutationOutcome(result)
+                            if (current != null) {
+                                val isStale = result is MutationResult.Rejected.StaleGeneration
+                                val updated = current.copy(
+                                    isResettingOnboarding = false,
+                                    isSessionInvalidated = current.isSessionInvalidated || isStale,
+                                    awaitingGenerationRebind = if (isStale) false else current.awaitingGenerationRebind,
+                                    validationErrors = if (isStale) emptyList() else current.validationErrors,
+                                    persistenceError = if (isStale) {
+                                        STALE_SETTINGS_SESSION_MESSAGE
+                                    } else {
+                                        "Cannot reset onboarding while a backup import is in progress. Your draft has been kept."
+                                    }
+                                )
+                                _settingsState.value = updated
+                                persistSettingsState(updated)
+                            }
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                val current = _settingsState.value
+                if (current != null && current.sessionId == activeSessionId) {
+                    _settingsState.value = current.copy(isResettingOnboarding = false)
+                }
+                throw ce
+            } catch (t: Throwable) {
+                if (isFatalJvmError(t)) throw t
+                val current = _settingsState.value
+                if (current != null && current.sessionId == activeSessionId) {
+                    val detail = t.message?.trim()?.takeIf { it.isNotEmpty() }
+                    val updated = current.copy(
+                        isResettingOnboarding = false,
+                        persistenceError = if (detail != null) {
+                            "Could not reset onboarding: $detail"
+                        } else {
+                            "Could not reset onboarding. Your draft has been kept."
+                        }
+                    )
+                    _settingsState.value = updated
+                    persistSettingsState(updated)
+                }
+            } finally {
+                if (resetOnboardingJob === thisJob) {
+                    resetOnboardingJob = null
+                }
+                val current = _settingsState.value
+                if (current != null && current.sessionId == activeSessionId && current.isResettingOnboarding) {
+                    _settingsState.value = current.copy(isResettingOnboarding = false)
+                }
+            }
+        }
+        return true
+    }
+
+    private fun clearSettingsDraftState(cancelActiveJob: Boolean = true) {
+        if (cancelActiveJob) {
+            saveSettingsJob?.cancel()
+            saveSettingsJob = null
+            resetOnboardingJob?.cancel()
+            resetOnboardingJob = null
+        }
+        _settingsState.value = null
+        removeSettingsSavedState()
+    }
+
+    private fun persistSettingsState(state: SettingsUiState) {
+        savedStateHandle[KEY_SETTINGS_DRAFT_ACTIVE] = true
+        savedStateHandle[KEY_SETTINGS_SESSION_ID] = state.sessionId
+        savedStateHandle[KEY_SETTINGS_DRAFT_NAME] = state.draft.displayName
+        savedStateHandle[KEY_SETTINGS_DRAFT_COACHING] = state.draft.schoolOrCoaching
+        savedStateHandle[KEY_SETTINGS_DRAFT_HOURS] = state.draft.dailyHours
+        savedStateHandle[KEY_SETTINGS_BASE_NAME] = state.baselineDraft.displayName
+        savedStateHandle[KEY_SETTINGS_BASE_COACHING] = state.baselineDraft.schoolOrCoaching
+        savedStateHandle[KEY_SETTINGS_BASE_HOURS] = state.baselineDraft.dailyHours
+        savedStateHandle[KEY_SETTINGS_SHOW_DISCARD_CONFIRMATION] = state.showDiscardConfirmation
+        if (state.isSessionInvalidated) {
+            savedStateHandle[KEY_SETTINGS_SESSION_INVALIDATED] = true
+        } else {
+            savedStateHandle.remove<Boolean>(KEY_SETTINGS_SESSION_INVALIDATED)
+        }
+        if (state.validationErrors.isEmpty()) {
+            savedStateHandle.remove<ArrayList<String>>(KEY_SETTINGS_VALIDATION_ERRORS)
+        } else {
+            savedStateHandle[KEY_SETTINGS_VALIDATION_ERRORS] = ArrayList(state.validationErrors)
+        }
+        val persistenceErr = state.persistenceError
+        if (persistenceErr == null) {
+            savedStateHandle.remove<String>(KEY_SETTINGS_PERSISTENCE_ERROR)
+        } else {
+            savedStateHandle[KEY_SETTINGS_PERSISTENCE_ERROR] = persistenceErr
+        }
+    }
+
+    private fun removeSettingsSavedState() {
+        SETTINGS_SAVED_STATE_KEYS.forEach { key ->
+            savedStateHandle.remove<Any>(key)
+        }
+    }
+
+    private fun restoreSettingsFromSavedState() {
+        if (savedStateHandle.get<Boolean>(KEY_SETTINGS_DRAFT_ACTIVE) != true) return
+        val sessionId = savedStateHandle.get<String>(KEY_SETTINGS_SESSION_ID)
+            ?.takeIf { it.isNotBlank() }
+            ?: UUID.randomUUID().toString()
+        val restoredDraft = SettingsDraft(
+            displayName = savedStateHandle.get<String>(KEY_SETTINGS_DRAFT_NAME).orEmpty(),
+            schoolOrCoaching = savedStateHandle.get<String>(KEY_SETTINGS_DRAFT_COACHING).orEmpty(),
+            dailyHours = savedStateHandle.get<Float>(KEY_SETTINGS_DRAFT_HOURS) ?: 6.5f
+        )
+        val restoredBaseline = SettingsDraft(
+            displayName = savedStateHandle.get<String>(KEY_SETTINGS_BASE_NAME).orEmpty(),
+            schoolOrCoaching = savedStateHandle.get<String>(KEY_SETTINGS_BASE_COACHING).orEmpty(),
+            dailyHours = savedStateHandle.get<Float>(KEY_SETTINGS_BASE_HOURS) ?: 6.5f
+        )
+        val restoredInvalidated = savedStateHandle.get<Boolean>(KEY_SETTINGS_SESSION_INVALIDATED) == true
+        val restoredShowDiscard = savedStateHandle.get<Boolean>(KEY_SETTINGS_SHOW_DISCARD_CONFIRMATION) == true
+        val restoredValidationErrors = savedStateHandle.get<ArrayList<String>>(KEY_SETTINGS_VALIDATION_ERRORS)
+            ?.toList()
+            ?: emptyList()
+        val restoredPersistenceError = savedStateHandle.get<String>(KEY_SETTINGS_PERSISTENCE_ERROR)
+            ?: if (restoredInvalidated) STALE_SETTINGS_SESSION_MESSAGE else null
+
+        _settingsState.value = SettingsUiState(
+            sessionId = sessionId,
+            active = true,
+            capturedGeneration = null,
+            awaitingGenerationRebind = !restoredInvalidated,
+            baselineDraft = restoredBaseline,
+            draft = restoredDraft,
+            isSaving = false,
+            isResettingOnboarding = false,
+            isSessionInvalidated = restoredInvalidated,
+            showDiscardConfirmation = restoredShowDiscard,
+            validationErrors = restoredValidationErrors,
+            persistenceError = restoredPersistenceError
+        )
+    }
+
+    private fun formatSettingsSaveRejectionMessage(rejection: MutationResult.Rejected): String =
+        when (rejection) {
+            is MutationResult.Rejected.ImportInProgress ->
+                "Cannot save profile settings while a backup import is in progress. Your draft has been kept."
+            is MutationResult.Rejected.StaleGeneration ->
+                STALE_SETTINGS_SESSION_MESSAGE
+        }
+
     fun updateProfileSettings(
         displayName: String,
         schoolOrCoaching: String,
@@ -1672,30 +2351,95 @@ class StudyViewModel internal constructor(
         expectedGeneration: Long
     ) {
         val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
-        val sourceProfile = readySnapshot.userProfile ?: return
+        if (saveSettingsJob?.isActive == true || resetOnboardingJob?.isActive == true) return
         val capturedGeneration = readySnapshot.generation
-        viewModelScope.launch {
-            val updated = applyProfileSettings(
-                current = sourceProfile,
-                displayName = displayName,
-                schoolOrCoaching = schoolOrCoaching,
-                dailyHours = dailyHours
-            )
-            recordMutationOutcome(repository.updateProfile(updated, expectedGeneration = capturedGeneration))
+        val activeSessionId = _settingsState.value?.sessionId
+        saveSettingsJob = viewModelScope.launch {
+            val thisJob = currentCoroutineContext()[Job]
+            try {
+                val result = repository.mutateProfileAtomically(
+                    expectedGeneration = capturedGeneration
+                ) { latest ->
+                    applyProfileSettings(
+                        current = latest,
+                        displayName = displayName,
+                        schoolOrCoaching = schoolOrCoaching,
+                        dailyHours = dailyHours
+                    )
+                }
+                when (result) {
+                    is MutationResult.Success -> {
+                        if (result.value is StudyRepository.ProfileMutationResult.Updated) {
+                            recordMutationOutcome(result)
+                            val current = _settingsState.value
+                            if (activeSessionId != null && current?.sessionId == activeSessionId) {
+                                val persisted = settingsDraftFromProfile(
+                                    (result.value as StudyRepository.ProfileMutationResult.Updated).profile
+                                )
+                                val updated = current.copy(
+                                    baselineDraft = persisted,
+                                    draft = persisted,
+                                    isSaving = false,
+                                    validationErrors = emptyList(),
+                                    persistenceError = null
+                                )
+                                _settingsState.value = updated
+                                persistSettingsState(updated)
+                            }
+                            _settingsSavedEvent.update { it + 1L }
+                        }
+                    }
+                    is MutationResult.Rejected -> {
+                        recordMutationOutcome(result)
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (isFatalJvmError(t)) throw t
+            } finally {
+                if (saveSettingsJob === thisJob) {
+                    saveSettingsJob = null
+                }
+            }
         }
     }
 
     fun resetOnboarding(expectedGeneration: Long) {
         val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
-        val sourceProfile = readySnapshot.userProfile
+        if (saveSettingsJob?.isActive == true || resetOnboardingJob?.isActive == true) return
         val capturedGeneration = readySnapshot.generation
-        viewModelScope.launch {
-            recordMutationOutcome(
-                repository.updateProfile(
-                    applyResetOnboarding(sourceProfile),
+        val activeSessionId = _settingsState.value?.sessionId
+        resetOnboardingJob = viewModelScope.launch {
+            val thisJob = currentCoroutineContext()[Job]
+            try {
+                val result = repository.mutateProfileAtomically(
                     expectedGeneration = capturedGeneration
-                )
-            )
+                ) { latest ->
+                    applyResetOnboarding(latest)
+                }
+                when (result) {
+                    is MutationResult.Success -> {
+                        if (result.value is StudyRepository.ProfileMutationResult.Updated) {
+                            recordMutationOutcome(result)
+                            if (activeSessionId == null || _settingsState.value?.sessionId == activeSessionId) {
+                                clearSettingsDraftState(cancelActiveJob = false)
+                            }
+                        }
+                    }
+                    is MutationResult.Rejected -> {
+                        recordMutationOutcome(result)
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (isFatalJvmError(t)) throw t
+            } finally {
+                if (resetOnboardingJob === thisJob) {
+                    resetOnboardingJob = null
+                }
+            }
         }
     }
 
@@ -3262,6 +4006,7 @@ class StudyViewModel internal constructor(
         clearTaskDialogState()
         clearBacklogDialogState()
         clearOnboardingDraftState()
+        clearSettingsDraftState()
         _generatedRecoveryPlan.value = null
         _generatedRecoveryPlanGeneration = null
         _backlogCommitResult.value = null
@@ -3280,6 +4025,7 @@ class StudyViewModel internal constructor(
         clearTaskDialogState()
         clearBacklogDialogState()
         clearOnboardingDraftState()
+        clearSettingsDraftState()
         _importUiState.value = StudyImportUiState.SelectingFile
         return true
     }
@@ -3922,6 +4668,30 @@ class StudyViewModel internal constructor(
             return errors
         }
 
+        fun settingsDraftFromProfile(profile: UserProfileEntity): SettingsDraft =
+            SettingsDraft(
+                displayName = profile.displayName,
+                schoolOrCoaching = profile.schoolOrCoaching,
+                dailyHours = profile.dailyTargetHours
+            )
+
+        fun validateSettingsDraft(draft: SettingsDraft): List<String> {
+            val errors = mutableListOf<String>()
+            if (draft.displayName.trim().isEmpty()) {
+                errors.add("Please enter your name.")
+            }
+            if (draft.schoolOrCoaching.trim().isEmpty()) {
+                errors.add("Please enter your school or coaching center.")
+            }
+            if (!draft.dailyHours.isFinite() ||
+                draft.dailyHours < ONBOARDING_MIN_DAILY_HOURS ||
+                draft.dailyHours > ONBOARDING_MAX_DAILY_HOURS
+            ) {
+                errors.add("Daily self-study target must be a valid number between 4.0 and 14.0 hours.")
+            }
+            return errors
+        }
+
         fun applyOnboarding(
             current: UserProfileEntity?,
             displayName: String,
@@ -4195,6 +4965,9 @@ class StudyViewModel internal constructor(
         private const val KEY_ONBOARDING_DRAFT_COACHING = "onboarding_draft_coaching"
         private const val KEY_ONBOARDING_VALIDATION_ERRORS = "onboarding_validation_errors"
         private const val KEY_ONBOARDING_PERSISTENCE_ERROR = "onboarding_persistence_error"
+        private const val KEY_ONBOARDING_SESSION_INVALIDATED = "onboarding_session_invalidated"
+        private const val STALE_ONBOARDING_SESSION_MESSAGE =
+            "Study data changed while onboarding was open. Your old draft has been kept for review and cannot safely be retried. Discard it and start fresh from the latest study profile."
 
         private val ONBOARDING_SAVED_STATE_KEYS = listOf(
             KEY_ONBOARDING_DRAFT_ACTIVE,
@@ -4207,7 +4980,38 @@ class StudyViewModel internal constructor(
             KEY_ONBOARDING_DRAFT_HOURS,
             KEY_ONBOARDING_DRAFT_COACHING,
             KEY_ONBOARDING_VALIDATION_ERRORS,
-            KEY_ONBOARDING_PERSISTENCE_ERROR
+            KEY_ONBOARDING_PERSISTENCE_ERROR,
+            KEY_ONBOARDING_SESSION_INVALIDATED
+        )
+
+        private const val KEY_SETTINGS_DRAFT_ACTIVE = "settings_draft_active"
+        private const val KEY_SETTINGS_SESSION_ID = "settings_session_id"
+        private const val KEY_SETTINGS_DRAFT_NAME = "settings_draft_name"
+        private const val KEY_SETTINGS_DRAFT_COACHING = "settings_draft_coaching"
+        private const val KEY_SETTINGS_DRAFT_HOURS = "settings_draft_hours"
+        private const val KEY_SETTINGS_BASE_NAME = "settings_base_name"
+        private const val KEY_SETTINGS_BASE_COACHING = "settings_base_coaching"
+        private const val KEY_SETTINGS_BASE_HOURS = "settings_base_hours"
+        private const val KEY_SETTINGS_SESSION_INVALIDATED = "settings_session_invalidated"
+        private const val KEY_SETTINGS_SHOW_DISCARD_CONFIRMATION = "settings_show_discard_confirmation"
+        private const val KEY_SETTINGS_VALIDATION_ERRORS = "settings_validation_errors"
+        private const val KEY_SETTINGS_PERSISTENCE_ERROR = "settings_persistence_error"
+        private const val STALE_SETTINGS_SESSION_MESSAGE =
+            "Study data changed while settings were open. Your old draft has been kept for review and cannot safely be retried. Discard it and reload the latest study profile."
+
+        private val SETTINGS_SAVED_STATE_KEYS = listOf(
+            KEY_SETTINGS_DRAFT_ACTIVE,
+            KEY_SETTINGS_SESSION_ID,
+            KEY_SETTINGS_DRAFT_NAME,
+            KEY_SETTINGS_DRAFT_COACHING,
+            KEY_SETTINGS_DRAFT_HOURS,
+            KEY_SETTINGS_BASE_NAME,
+            KEY_SETTINGS_BASE_COACHING,
+            KEY_SETTINGS_BASE_HOURS,
+            KEY_SETTINGS_SESSION_INVALIDATED,
+            KEY_SETTINGS_SHOW_DISCARD_CONFIRMATION,
+            KEY_SETTINGS_VALIDATION_ERRORS,
+            KEY_SETTINGS_PERSISTENCE_ERROR
         )
 
         internal fun ceilMillisToSeconds(remainingMs: Long): Int {

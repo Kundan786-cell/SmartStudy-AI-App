@@ -41,10 +41,11 @@ fun OnboardingScreen(
     onDailyHoursChange: (Float) -> Unit,
     onCoachingChange: (String) -> Unit,
     onSubmit: () -> Unit,
-    onRetry: () -> Unit = onSubmit
+    onRetry: () -> Unit = onSubmit,
+    onRestartFresh: () -> Unit = onRetry
 ) {
     val draft = state.draft
-    val controlsEnabled = !state.isSaving
+    val controlsEnabled = !state.isSaving && !state.isSessionInvalidated
 
     val grades = listOf("11" to "Class 11", "12" to "Class 12", "Dropper" to "Dropper / Repeater")
     val streams = listOf("PCM" to "Physics, Chem, Maths", "PCB" to "Physics, Chem, Biology", "PCMB" to "All 4 Subjects")
@@ -409,7 +410,7 @@ fun OnboardingScreen(
                 }
             }
 
-            // Persistence error + Retry
+            // Persistence error + Retry / Stale session restart
             state.persistenceError?.let { errorMessage ->
                 Spacer(modifier = Modifier.height(12.dp))
                 Surface(
@@ -426,20 +427,41 @@ fun OnboardingScreen(
                             .padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
+                        if (state.isSessionInvalidated) {
+                            Text(
+                                text = "Session Outdated — Draft Cannot Be Retried",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = StatusCritical
+                            )
+                        }
                         Text(
                             text = errorMessage,
                             style = MaterialTheme.typography.bodySmall,
                             color = StatusCritical
                         )
-                        TextButton(
-                            onClick = onRetry,
-                            enabled = controlsEnabled,
-                            modifier = Modifier
-                                .align(Alignment.End)
-                                .heightIn(min = 48.dp)
-                                .testTag("onboarding_retry_button")
-                        ) {
-                            Text("Retry", fontWeight = FontWeight.Bold)
+                        if (state.isSessionInvalidated) {
+                            TextButton(
+                                onClick = onRestartFresh,
+                                enabled = !state.isSaving,
+                                modifier = Modifier
+                                    .align(Alignment.End)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("onboarding_restart_fresh_button")
+                            ) {
+                                Text("Discard Draft & Start Fresh", fontWeight = FontWeight.Bold)
+                            }
+                        } else {
+                            TextButton(
+                                onClick = onRetry,
+                                enabled = controlsEnabled,
+                                modifier = Modifier
+                                    .align(Alignment.End)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("onboarding_retry_button")
+                            ) {
+                                Text("Retry", fontWeight = FontWeight.Bold)
+                            }
                         }
                     }
                 }
@@ -469,6 +491,12 @@ fun OnboardingScreen(
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = "Saving Profile...",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                } else if (state.isSessionInvalidated) {
+                    Text(
+                        text = "Session Outdated",
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold
                     )

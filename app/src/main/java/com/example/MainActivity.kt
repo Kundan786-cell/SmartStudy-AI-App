@@ -135,6 +135,8 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
     val backlogDialogState by viewModel.backlogDialogState.collectAsStateWithLifecycle()
     val onboardingState by viewModel.onboardingState.collectAsStateWithLifecycle()
     val onboardingCompletedEvent by viewModel.onboardingCompletedEvent.collectAsStateWithLifecycle()
+    val settingsState by viewModel.settingsState.collectAsStateWithLifecycle()
+    val settingsSavedEvent by viewModel.settingsSavedEvent.collectAsStateWithLifecycle()
     val isExportingData by viewModel.isExportingData.collectAsStateWithLifecycle()
     val isExportPickerPending by viewModel.isExportPickerPending.collectAsStateWithLifecycle()
     val exportResult by viewModel.exportResult.collectAsStateWithLifecycle()
@@ -169,6 +171,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
     }
 
     var currentScreen by rememberSaveable { mutableStateOf(ScreenTab.DASHBOARD) }
+    var pendingSettingsNavAction by rememberSaveable { mutableStateOf<String?>(null) }
     var showPomodoroDialog by rememberSaveable { mutableStateOf(false) }
     var lastAutoOpenedPomodoroTaskId by rememberSaveable { mutableStateOf<Long?>(null) }
 
@@ -268,6 +271,20 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
         }
     }
 
+    // Surface Settings save confirmation strictly after ViewModel confirms Room persistence succeeded.
+    var lastHandledSettingsSavedEvent by remember(viewModel) { mutableStateOf(settingsSavedEvent) }
+    LaunchedEffect(settingsSavedEvent) {
+        if (settingsSavedEvent > lastHandledSettingsSavedEvent) {
+            lastHandledSettingsSavedEvent = settingsSavedEvent
+            snackbarHostState.currentSnackbarData?.dismiss()
+            snackbarHostState.showSnackbar(
+                message = "Profile changes saved.",
+                actionLabel = appContext.getString(R.string.snackbar_action_dismiss),
+                duration = SnackbarDuration.Short
+            )
+        }
+    }
+
     // Loading Gate while initial Room profile seeds/loads
     if (snapshot == null || profile == null || displayedGeneration == null) {
         Box(
@@ -327,9 +344,39 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
         return
     }
 
+    val isSettingsBusy = currentScreen == ScreenTab.SETTINGS &&
+        (settingsState?.isSaving == true || settingsState?.isResettingOnboarding == true)
+    val isSettingsDirty = currentScreen == ScreenTab.SETTINGS &&
+        settingsState?.isDirty == true &&
+        settingsState?.isSessionInvalidated == false
+
+    fun requestNavigation(target: ScreenTab) {
+        if (target == currentScreen) return
+        if (currentScreen == ScreenTab.SETTINGS) {
+            if (isSettingsBusy) return
+            if (isSettingsDirty) {
+                pendingSettingsNavAction = "TAB:${target.name}"
+                viewModel.setSettingsDiscardConfirmationVisible(true)
+                return
+            }
+            viewModel.clearSettingsSessionIfClean()
+        }
+        currentScreen = target
+    }
+
+    fun requestResetOnboardingFromUi() {
+        if (isSettingsBusy) return
+        if (settingsState?.isDirty == true && settingsState?.isSessionInvalidated == false) {
+            pendingSettingsNavAction = "RESET_ONBOARDING"
+            viewModel.setSettingsDiscardConfirmationVisible(true)
+            return
+        }
+        viewModel.requestResetOnboardingFromSettings()
+    }
+
     // Android Hardware / Gesture Back Handling (only active outside the Onboarding gate)
-    BackHandler(enabled = currentScreen != ScreenTab.DASHBOARD) {
-        currentScreen = ScreenTab.DASHBOARD
+    BackHandler(enabled = currentScreen != ScreenTab.DASHBOARD || isSettingsBusy) {
+        requestNavigation(ScreenTab.DASHBOARD)
     }
 
     val activeBacklogsCount = uiState.activeBacklogsCount
@@ -421,7 +468,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
 
                     // Subjects Shortcut
                     IconButton(
-                        onClick = { currentScreen = ScreenTab.SUBJECTS },
+                        onClick = { requestNavigation(ScreenTab.SUBJECTS) },
                         modifier = Modifier.testTag("topbar_subjects_button")
                     ) {
                         Icon(
@@ -433,7 +480,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
 
                     // Analytics Shortcut
                     IconButton(
-                        onClick = { currentScreen = ScreenTab.ANALYTICS },
+                        onClick = { requestNavigation(ScreenTab.ANALYTICS) },
                         modifier = Modifier.testTag("topbar_analytics_button")
                     ) {
                         Icon(
@@ -445,7 +492,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
 
                     // Settings Shortcut
                     IconButton(
-                        onClick = { currentScreen = ScreenTab.SETTINGS },
+                        onClick = { requestNavigation(ScreenTab.SETTINGS) },
                         modifier = Modifier.testTag("topbar_settings_button")
                     ) {
                         Icon(
@@ -469,7 +516,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                 // 1. Dashboard
                 NavigationBarItem(
                     selected = currentScreen == ScreenTab.DASHBOARD,
-                    onClick = { currentScreen = ScreenTab.DASHBOARD },
+                    onClick = { requestNavigation(ScreenTab.DASHBOARD) },
                     icon = {
                         Icon(
                             imageVector = if (currentScreen == ScreenTab.DASHBOARD) Icons.Filled.Dashboard else Icons.Outlined.Dashboard,
@@ -483,7 +530,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                 // 2. Planner
                 NavigationBarItem(
                     selected = currentScreen == ScreenTab.PLANNER,
-                    onClick = { currentScreen = ScreenTab.PLANNER },
+                    onClick = { requestNavigation(ScreenTab.PLANNER) },
                     icon = {
                         Icon(
                             imageVector = if (currentScreen == ScreenTab.PLANNER) Icons.Filled.CalendarMonth else Icons.Outlined.CalendarMonth,
@@ -497,7 +544,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                 // 3. Tasks
                 NavigationBarItem(
                     selected = currentScreen == ScreenTab.TASKS,
-                    onClick = { currentScreen = ScreenTab.TASKS },
+                    onClick = { requestNavigation(ScreenTab.TASKS) },
                     icon = {
                         Icon(
                             imageVector = if (currentScreen == ScreenTab.TASKS) Icons.Filled.Checklist else Icons.Outlined.Checklist,
@@ -511,7 +558,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                 // 4. Backlogs (with active badge)
                 NavigationBarItem(
                     selected = currentScreen == ScreenTab.BACKLOGS,
-                    onClick = { currentScreen = ScreenTab.BACKLOGS },
+                    onClick = { requestNavigation(ScreenTab.BACKLOGS) },
                     icon = {
                         BadgedBox(
                             badge = {
@@ -535,7 +582,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                 // 5. AI Mentor
                 NavigationBarItem(
                     selected = currentScreen == ScreenTab.AI_MENTOR,
-                    onClick = { currentScreen = ScreenTab.AI_MENTOR },
+                    onClick = { requestNavigation(ScreenTab.AI_MENTOR) },
                     icon = {
                         Icon(
                             imageVector = if (currentScreen == ScreenTab.AI_MENTOR) Icons.Filled.AutoAwesome else Icons.Outlined.AutoAwesome,
@@ -746,66 +793,134 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                     todayDate = todayDate
                 )
 
-                ScreenTab.SETTINGS -> SettingsScreen(
-                    profile = profile,
-                    onUpdateProfile = { updatedProfile ->
-                        dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
-                            viewModel.updateProfileSettings(
-                                displayName = updatedProfile.displayName,
-                                schoolOrCoaching = updatedProfile.schoolOrCoaching,
-                                dailyHours = updatedProfile.dailyTargetHours,
-                                expectedGeneration = gen
-                            )
-                        }
-                    },
-                    onResetOnboarding = {
-                        dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
-                            viewModel.resetOnboarding(expectedGeneration = gen)
-                        }
-                    },
-                    themeMode = themeMode,
-                    onSelectThemeMode = { mode ->
-                        viewModel.setThemeMode(mode)
-                    },
-                    isExportingData = isExportingData,
-                    isExportPickerPending = isExportPickerPending,
-                    exportResult = exportResult,
-                    onRequestExport = {
-                        viewModel.requestExportLaunch()?.let { suggestedName ->
-                            runCatching {
-                                createDocumentLauncher.launch(suggestedName)
-                            }.onFailure { throwable ->
-                                viewModel.onExportPickerLaunchFailed(
-                                    "Unable to open file picker: ${throwable.message ?: "no document picker available"}."
+                ScreenTab.SETTINGS -> {
+                    LaunchedEffect(currentScreen, profile.id) {
+                        viewModel.ensureSettingsDraftInitialized()
+                    }
+                    SettingsScreen(
+                        profile = profile,
+                        onUpdateProfile = { updatedProfile ->
+                            dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                                viewModel.updateProfileSettings(
+                                    displayName = updatedProfile.displayName,
+                                    schoolOrCoaching = updatedProfile.schoolOrCoaching,
+                                    dailyHours = updatedProfile.dailyTargetHours,
+                                    expectedGeneration = gen
                                 )
                             }
-                        }
-                    },
-                    onDismissExportFeedback = { viewModel.dismissExportFeedback() },
-                    importUiState = importUiState,
-                    isImportInProgress = uiState.isImportInProgress,
-                    isPomodoroSessionActive = hasInProgressPomodoroSession,
-                    onRequestImport = {
-                        if (viewModel.requestImportLaunch()) {
-                            runCatching {
-                                openDocumentLauncher.launch(StudyViewModel.SUPPORTED_IMPORT_MIME_TYPES)
-                            }.onFailure { throwable ->
-                                viewModel.onImportPickerLaunchFailed(
-                                    "Unable to open file picker: ${throwable.message ?: "no document picker available"}."
-                                )
+                        },
+                        onResetOnboarding = { requestResetOnboardingFromUi() },
+                        themeMode = themeMode,
+                        onSelectThemeMode = { mode ->
+                            viewModel.setThemeMode(mode)
+                        },
+                        isExportingData = isExportingData,
+                        isExportPickerPending = isExportPickerPending,
+                        exportResult = exportResult,
+                        onRequestExport = {
+                            viewModel.requestExportLaunch()?.let { suggestedName ->
+                                runCatching {
+                                    createDocumentLauncher.launch(suggestedName)
+                                }.onFailure { throwable ->
+                                    viewModel.onExportPickerLaunchFailed(
+                                        "Unable to open file picker: ${throwable.message ?: "no document picker available"}."
+                                    )
+                                }
                             }
-                        }
-                    },
-                    onCancelActiveImport = { viewModel.cancelActiveImport() },
-                    onRetryImport = {
-                        dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
-                            viewModel.retryStagedImport(expectedGeneration = gen)
-                        }
-                    },
-                    onDismissImportFeedback = { viewModel.dismissImportFeedback() }
-                )
+                        },
+                        onDismissExportFeedback = { viewModel.dismissExportFeedback() },
+                        importUiState = importUiState,
+                        isImportInProgress = uiState.isImportInProgress,
+                        isPomodoroSessionActive = hasInProgressPomodoroSession,
+                        onRequestImport = {
+                            if (viewModel.requestImportLaunch()) {
+                                runCatching {
+                                    openDocumentLauncher.launch(StudyViewModel.SUPPORTED_IMPORT_MIME_TYPES)
+                                }.onFailure { throwable ->
+                                    viewModel.onImportPickerLaunchFailed(
+                                        "Unable to open file picker: ${throwable.message ?: "no document picker available"}."
+                                    )
+                                }
+                            }
+                        },
+                        onCancelActiveImport = { viewModel.cancelActiveImport() },
+                        onRetryImport = {
+                            dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                                viewModel.retryStagedImport(expectedGeneration = gen)
+                            }
+                        },
+                        onDismissImportFeedback = { viewModel.dismissImportFeedback() },
+                        settingsState = settingsState,
+                        onSettingsNameChange = viewModel::updateSettingsName,
+                        onSettingsCoachingChange = viewModel::updateSettingsCoaching,
+                        onSettingsDailyHoursChange = viewModel::updateSettingsDailyHours,
+                        onSaveSettings = viewModel::submitSettingsProfile,
+                        onRetrySettingsSave = viewModel::retrySettingsSave,
+                        onReloadLatestSettings = viewModel::restartSettingsFromLatestProfile
+                    )
+                }
             }
         }
+    }
+
+    if (currentScreen == ScreenTab.SETTINGS && settingsState?.showDiscardConfirmation == true) {
+        val pendingAction = pendingSettingsNavAction
+        val isResetConfirm = pendingAction == "RESET_ONBOARDING"
+        AlertDialog(
+            onDismissRequest = {
+                pendingSettingsNavAction = null
+                viewModel.setSettingsDiscardConfirmationVisible(false)
+            },
+            title = {
+                Text(
+                    text = if (isResetConfirm) "Discard changes and reset onboarding?" else "Discard unsaved changes?"
+                )
+            },
+            text = {
+                Text(
+                    text = if (isResetConfirm) {
+                        "You have unsaved profile edits. Resetting onboarding will discard them once reset completes."
+                    } else {
+                        "You have unsaved profile edits in Settings. Discard them and leave this screen?"
+                    }
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val action = pendingSettingsNavAction
+                        pendingSettingsNavAction = null
+                        if (action == "RESET_ONBOARDING") {
+                            viewModel.requestResetOnboardingFromSettings()
+                        } else {
+                            if (viewModel.discardSettingsDraft()) {
+                                val target = action
+                                    ?.takeIf { it.startsWith("TAB:") }
+                                    ?.removePrefix("TAB:")
+                                    ?.let { name -> runCatching { ScreenTab.valueOf(name) }.getOrNull() }
+                                    ?: ScreenTab.DASHBOARD
+                                currentScreen = target
+                            }
+                        }
+                    },
+                    modifier = Modifier.testTag("settings_discard_confirm_button")
+                ) {
+                    Text(if (isResetConfirm) "Reset Onboarding" else "Discard")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        pendingSettingsNavAction = null
+                        viewModel.setSettingsDiscardConfirmationVisible(false)
+                    },
+                    modifier = Modifier.testTag("settings_discard_cancel_button")
+                ) {
+                    Text("Keep Editing")
+                }
+            },
+            modifier = Modifier.testTag("settings_discard_dialog")
+        )
     }
 
     // Task Create / Edit Dialog

@@ -67,6 +67,7 @@ import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -4900,6 +4901,1429 @@ class StartupRecoveryViewModelTest {
             assertEquals(2029, importedDraft.targetYear)
             assertEquals(listOf("JEE_ADVANCED", "BITSAT"), importedDraft.targetExams)
             assertTrue(StudyViewModel.validateOnboardingDraft(importedDraft).isEmpty())
+        } finally {
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun onboarding_staleGenerationInvalidatesSessionBlocksResubmitAndPreventsAutoRebindEvenAcrossRecreation() = runBlocking {
+        val db = createDatabase()
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        seedUnreconciledDataset(db, tag = "OnboardStaleInvalid", today = LocalDate.now())
+        val baseProfile = db.userProfileDao().getProfile()!!
+        db.userProfileDao().insertOrUpdate(
+            baseProfile.copy(displayName = "Student", onboardingCompleted = false)
+        )
+
+        val sharedHandle = SavedStateHandle()
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store1 = ViewModelStore()
+        val store2 = ViewModelStore()
+        var collectJob1: Job? = null
+        var collectJob2: Job? = null
+
+        try {
+            val vm1 = createViewModel(store1, repository, autoInitialize = false, savedStateHandle = sharedHandle)
+            collectJob1 = launch(start = CoroutineStart.UNDISPATCHED) { vm1.uiSnapshotState.collect {} }
+            awaitMainUntil { vm1.onboardingState.value?.capturedGeneration == 0L }
+
+            val oldSessionId = vm1.onboardingState.value!!.sessionId
+            vm1.updateOnboardingName("Pre-Import Draft")
+            vm1.updateOnboardingCoaching("Old Coaching")
+
+            // Advance dataset generation to 1 with a new post-import profile.
+            val commitSession = coordinator.beginImport() as ImportBeginResult.Acquired
+            coordinator.activateImportAndRunTransaction(db, commitSession.session) {
+                db.userProfileDao().insertOrUpdate(
+                    baseProfile.copy(
+                        displayName = "Post-Import Aspirant",
+                        schoolOrCoaching = "New Coaching",
+                        targetYear = 2029,
+                        onboardingCompleted = false
+                    )
+                )
+            }
+            awaitMainUntil { vm1.uiSnapshotState.value.snapshot?.generation == 1L }
+
+            // Old draft must NOT auto-rebind to generation 1.
+            assertEquals(0L, vm1.onboardingState.value!!.capturedGeneration)
+            assertFalse(vm1.onboardingState.value!!.isSessionInvalidated)
+
+            // Submitting triggers StaleGeneration and invalidates the old session.
+            vm1.submitOnboarding()
+            val staleJob = vm1.saveOnboardingJob!!
+            val staleDone = CompletableDeferred<Throwable?>()
+            staleJob.invokeOnCompletion { staleDone.complete(it) }
+            awaitMainUntil { staleDone.isCompleted }
+            assertNull(staleDone.await())
+
+            val invalidated = vm1.onboardingState.value!!
+            assertTrue(invalidated.isSessionInvalidated)
+            assertFalse(invalidated.awaitingGenerationRebind)
+            assertFalse(invalidated.isSaving)
+            assertEquals(oldSessionId, invalidated.sessionId)
+            assertEquals(0L, invalidated.capturedGeneration)
+            assertEquals("Pre-Import Draft", invalidated.draft.displayName)
+            assertEquals("Old Coaching", invalidated.draft.coaching)
+            assertTrue(invalidated.persistenceError!!.contains("cannot safely be retried", ignoreCase = true))
+            assertEquals(true, sharedHandle.get<Boolean>("onboarding_session_invalidated"))
+            assertEquals(0L, vm1.onboardingCompletedEvent.value)
+
+            // Old draft cannot be edited or resubmitted using the stale generation.
+            val dispatchBaseline = ioDispatcher.totalDispatches
+            vm1.updateOnboardingName("Should Be Ignored")
+            vm1.submitOnboarding()
+            assertEquals("Pre-Import Draft", vm1.onboardingState.value!!.draft.displayName)
+            assertNull(vm1.saveOnboardingJob)
+            assertEquals(dispatchBaseline, ioDispatcher.totalDispatches)
+            assertEquals(0L, vm1.onboardingCompletedEvent.value)
+            assertEquals("Post-Import Aspirant", db.userProfileDao().getProfile()!!.displayName)
+            assertFalse(db.userProfileDao().getProfile()!!.onboardingCompleted)
+
+            // Even across process recreation, invalidated session must NOT auto-rebind to generation 1.
+            collectJob1.cancelAndJoin()
+            collectJob1 = null
+            store1.clear()
+
+            val vm2 = createViewModel(store2, repository, autoInitialize = false, savedStateHandle = sharedHandle)
+            val restored = vm2.onboardingState.value!!
+            assertTrue(restored.isSessionInvalidated)
+            assertFalse(restored.awaitingGenerationRebind)
+            assertNull(restored.capturedGeneration)
+            assertEquals(oldSessionId, restored.sessionId)
+            assertEquals("Pre-Import Draft", restored.draft.displayName)
+
+            collectJob2 = launch(start = CoroutineStart.UNDISPATCHED) { vm2.uiSnapshotState.collect {} }
+            awaitMainUntil { vm2.uiSnapshotState.value.snapshot?.generation == 1L }
+
+            val afterReady = vm2.onboardingState.value!!
+            assertTrue(afterReady.isSessionInvalidated)
+            assertFalse(afterReady.awaitingGenerationRebind)
+            assertNull(afterReady.capturedGeneration)
+
+            val recreatedDispatchBaseline = ioDispatcher.totalDispatches
+            vm2.submitOnboarding()
+            assertNull(vm2.saveOnboardingJob)
+            assertEquals(recreatedDispatchBaseline, ioDispatcher.totalDispatches)
+            assertEquals(0L, vm2.onboardingCompletedEvent.value)
+        } finally {
+            collectJob1?.cancelAndJoin()
+            collectJob2?.cancelAndJoin()
+            store1.clear()
+            store2.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun onboarding_staleSessionRestartRejectsDuringImportThenCreatesFreshSessionAndSaves() = runBlocking {
+        val db = createDatabase()
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        seedUnreconciledDataset(db, tag = "OnboardStaleRestart", today = LocalDate.now())
+        val baseProfile = db.userProfileDao().getProfile()!!
+        db.userProfileDao().insertOrUpdate(
+            baseProfile.copy(displayName = "Student", onboardingCompleted = false)
+        )
+
+        val sharedHandle = SavedStateHandle()
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false, savedStateHandle = sharedHandle)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            awaitMainUntil { vm.onboardingState.value?.capturedGeneration == 0L }
+
+            val oldSessionId = vm.onboardingState.value!!.sessionId
+            vm.updateOnboardingName("Pre-Import Name")
+            vm.updateOnboardingCoaching("Old Institute")
+
+            // Advance dataset generation to 1.
+            val commitSession = coordinator.beginImport() as ImportBeginResult.Acquired
+            coordinator.activateImportAndRunTransaction(db, commitSession.session) {
+                db.userProfileDao().insertOrUpdate(
+                    baseProfile.copy(
+                        displayName = "Post-Import Student",
+                        schoolOrCoaching = "New Institute",
+                        targetYear = 2029,
+                        dailyTargetHours = 8.0f,
+                        onboardingCompleted = false
+                    )
+                )
+            }
+            awaitMainUntil { vm.uiSnapshotState.value.snapshot?.generation == 1L }
+
+            vm.submitOnboarding()
+            val staleJob = vm.saveOnboardingJob!!
+            val staleDone = CompletableDeferred<Throwable?>()
+            staleJob.invokeOnCompletion { staleDone.complete(it) }
+            awaitMainUntil { staleDone.isCompleted }
+            assertNull(staleDone.await())
+            assertTrue(vm.onboardingState.value!!.isSessionInvalidated)
+
+            // Active import must reject explicit restart and preserve the stale draft for review.
+            val blockedImport = coordinator.beginImport() as ImportBeginResult.Acquired
+            try {
+                assertFalse(vm.restartOnboardingFromLatestProfile())
+                val stillInvalid = vm.onboardingState.value!!
+                assertTrue(stillInvalid.isSessionInvalidated)
+                assertEquals(oldSessionId, stillInvalid.sessionId)
+                assertEquals("Pre-Import Name", stillInvalid.draft.displayName)
+                assertTrue(stillInvalid.persistenceError!!.contains("import", ignoreCase = true))
+            } finally {
+                coordinator.endImportAfterFailureOrCancellation(blockedImport.session)
+            }
+
+            awaitMainUntil { vm.versionedSnapshotState.value is VersionedSnapshotState.Ready }
+
+            // Explicit restart creates a fresh session with a new sessionId and latest Ready generation.
+            assertTrue(vm.restartOnboardingFromLatestProfile())
+            val fresh = vm.onboardingState.value!!
+            assertNotEquals(oldSessionId, fresh.sessionId)
+            assertFalse(fresh.isSessionInvalidated)
+            assertFalse(fresh.awaitingGenerationRebind)
+            assertEquals(1L, fresh.capturedGeneration)
+            assertNull(fresh.persistenceError)
+            assertEquals("Post-Import Student", fresh.draft.displayName)
+            assertEquals("New Institute", fresh.draft.coaching)
+            assertEquals(2029, fresh.draft.targetYear)
+            assertEquals(8.0f, fresh.draft.dailyHours, 0.001f)
+            assertFalse(sharedHandle.contains("onboarding_session_invalidated"))
+            assertEquals(0L, vm.onboardingCompletedEvent.value)
+
+            // New session can save successfully against generation 1.
+            vm.updateOnboardingName("Fresh Confirmed Name")
+            vm.submitOnboarding()
+            val freshJob = vm.saveOnboardingJob!!
+            val freshDone = CompletableDeferred<Throwable?>()
+            freshJob.invokeOnCompletion { freshDone.complete(it) }
+            awaitMainUntil { freshDone.isCompleted }
+            assertNull(freshDone.await())
+
+            assertEquals(1L, vm.onboardingCompletedEvent.value)
+            assertNull(vm.onboardingState.value)
+            val saved = db.userProfileDao().getProfile()!!
+            assertTrue(saved.onboardingCompleted)
+            assertEquals("Fresh Confirmed Name", saved.displayName)
+            assertEquals(2029, saved.targetYear)
+        } finally {
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun onboarding_retryAfterStaleDelegatesToFreshRestartWithoutResubmittingOldDraft() = runBlocking {
+        val db = createDatabase()
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        seedUnreconciledDataset(db, tag = "OnboardRetryStale", today = LocalDate.now())
+        val baseProfile = db.userProfileDao().getProfile()!!
+        db.userProfileDao().insertOrUpdate(
+            baseProfile.copy(displayName = "Student", onboardingCompleted = false)
+        )
+
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            awaitMainUntil { vm.onboardingState.value?.capturedGeneration == 0L }
+
+            val oldSessionId = vm.onboardingState.value!!.sessionId
+            vm.updateOnboardingName("Old Stale Draft")
+
+            val commitSession = coordinator.beginImport() as ImportBeginResult.Acquired
+            coordinator.activateImportAndRunTransaction(db, commitSession.session) {
+                db.userProfileDao().insertOrUpdate(
+                    baseProfile.copy(
+                        displayName = "Imported Ready Name",
+                        schoolOrCoaching = "Imported Coaching",
+                        onboardingCompleted = false
+                    )
+                )
+            }
+            awaitMainUntil { vm.uiSnapshotState.value.snapshot?.generation == 1L }
+
+            vm.submitOnboarding()
+            val staleJob = vm.saveOnboardingJob!!
+            val staleDone = CompletableDeferred<Throwable?>()
+            staleJob.invokeOnCompletion { staleDone.complete(it) }
+            awaitMainUntil { staleDone.isCompleted }
+            assertNull(staleDone.await())
+            assertTrue(vm.onboardingState.value!!.isSessionInvalidated)
+
+            // Calling retryOnboardingSave() (wired to UI restart button) must NOT resubmit old draft.
+            val dispatchBaseline = ioDispatcher.totalDispatches
+            vm.retryOnboardingSave()
+            val fresh = vm.onboardingState.value!!
+            assertEquals(dispatchBaseline, ioDispatcher.totalDispatches)
+            assertNull(vm.saveOnboardingJob)
+            assertNotEquals(oldSessionId, fresh.sessionId)
+            assertFalse(fresh.isSessionInvalidated)
+            assertEquals(1L, fresh.capturedGeneration)
+            assertEquals("Imported Ready Name", fresh.draft.displayName)
+            assertEquals(0L, vm.onboardingCompletedEvent.value)
+            assertFalse(db.userProfileDao().getProfile()!!.onboardingCompleted)
+        } finally {
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun onboarding_oldSessionCompletionAndFinallyCannotMutateActiveNewSession() = runBlocking {
+        val db = createDatabase()
+        seedUnreconciledDataset(db, tag = "OnboardOldSessionIso", today = LocalDate.now())
+        val baseProfile = db.userProfileDao().getProfile()!!
+        db.userProfileDao().insertOrUpdate(
+            baseProfile.copy(displayName = "Student", onboardingCompleted = false)
+        )
+
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            awaitMainUntil { vm.onboardingState.value?.capturedGeneration == 0L }
+
+            val session1Id = vm.onboardingState.value!!.sessionId
+            vm.updateOnboardingName("Session One Draft")
+
+            val enteredJob1 = CompletableDeferred<Unit>()
+            val releaseJob1 = CompletableDeferred<Unit>()
+            val enteredJob2 = CompletableDeferred<Unit>()
+            val releaseJob2 = CompletableDeferred<Unit>()
+            val baseline = ioDispatcher.totalDispatches
+            ioDispatcher.onBeforeDispatch = { num ->
+                when (num) {
+                    baseline + 1 -> {
+                        enteredJob1.complete(Unit)
+                        releaseJob1.await()
+                    }
+                    baseline + 2 -> {
+                        enteredJob2.complete(Unit)
+                        releaseJob2.await()
+                    }
+                }
+            }
+
+            // Start session 1 save and pause it before its DB transaction runs.
+            vm.submitOnboarding()
+            awaitMainUntil { vm.onboardingState.value?.isSaving == true }
+            val job1 = vm.saveOnboardingJob!!
+            val job1Done = CompletableDeferred<Throwable?>()
+            job1.invokeOnCompletion { job1Done.complete(it) }
+            withTimeout(5_000L) { enteredJob1.await() }
+
+            // Invalidate session 1 via import launch lifecycle and start fresh session 2.
+            assertTrue(vm.requestImportLaunch())
+            vm.onImportPickerCancelled()
+            vm.ensureOnboardingDraftInitialized()
+            val session2Id = vm.onboardingState.value!!.sessionId
+            assertNotEquals(session1Id, session2Id)
+            vm.updateOnboardingName("Session Two Draft")
+
+            // Start session 2 save and pause it while job1 completes.
+            vm.submitOnboarding()
+            awaitMainUntil { vm.onboardingState.value?.isSaving == true }
+            val job2 = vm.saveOnboardingJob!!
+            val job2Done = CompletableDeferred<Throwable?>()
+            job2.invokeOnCompletion { job2Done.complete(it) }
+            withTimeout(5_000L) { enteredJob2.await() }
+
+            // Release old job1 first; its catch/finally must not mutate session2 or clear job2.
+            releaseJob1.complete(Unit)
+            awaitMainUntil { job1Done.isCompleted }
+            assertTrue(job1.isCancelled)
+            assertTrue(job1Done.await() is kotlinx.coroutines.CancellationException)
+
+            val session2MidSave = vm.onboardingState.value!!
+            assertEquals(session2Id, session2MidSave.sessionId)
+            assertTrue(session2MidSave.isSaving)
+            assertSame(job2, vm.saveOnboardingJob)
+            assertEquals("Session Two Draft", session2MidSave.draft.displayName)
+            assertNull(session2MidSave.persistenceError)
+            assertEquals(0L, vm.onboardingCompletedEvent.value)
+
+            // Now release job2 and verify session 2 commits cleanly.
+            releaseJob2.complete(Unit)
+            awaitMainUntil { job2Done.isCompleted }
+            ioDispatcher.onBeforeDispatch = null
+            assertNull(job2Done.await())
+
+            assertEquals(1L, vm.onboardingCompletedEvent.value)
+            assertNull(vm.onboardingState.value)
+            val persisted = db.userProfileDao().getProfile()!!
+            assertTrue(persisted.onboardingCompleted)
+            assertEquals("Session Two Draft", persisted.displayName)
+        } finally {
+            ioDispatcher.onBeforeDispatch = null
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    // ---- Phase 3B.3.6: Settings Draft Safety & Atomic Profile Mutation Tests ----
+
+    @Test
+    fun settings_submitAndLegacyUpdatePreserveConcurrentSameGenerationProfileFields() = runBlocking {
+        val db = createDatabase()
+        val today = LocalDate.now()
+        seedUnreconciledDataset(db, tag = "SettingsAtomicSave", today = today)
+        val baseProfile = db.userProfileDao().getProfile()!!
+        db.userProfileDao().insertOrUpdate(
+            baseProfile.copy(
+                displayName = "Original Name",
+                schoolOrCoaching = "Original Coaching",
+                dailyTargetHours = 6.5f,
+                grade = "12",
+                stream = "PCM",
+                targetExams = "JEE_MAIN,BITSAT",
+                targetYear = 2027,
+                productiveTimeSlots = "EARLY_MORNING",
+                breakPreferenceMinutes = 10,
+                streakCurrent = 3,
+                streakLongest = 7,
+                lastActiveDate = "2026-01-01",
+                onboardingCompleted = true
+            )
+        )
+
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            awaitMainUntil { vm.uiSnapshotState.value.snapshot?.generation == 0L }
+
+            vm.ensureSettingsDraftInitialized()
+            vm.updateSettingsName("Updated Draft Name")
+            vm.updateSettingsCoaching("Resonance Kota")
+            vm.updateSettingsDailyHours(9.0f)
+
+            // Concurrent same-generation update touches non-Settings profile fields while Settings save is paused pre-tx.
+            val enteredSave = CompletableDeferred<Unit>()
+            val releaseSave = CompletableDeferred<Unit>()
+            val baseline1 = ioDispatcher.totalDispatches
+            ioDispatcher.onBeforeDispatch = { num ->
+                if (num == baseline1 + 1) {
+                    enteredSave.complete(Unit)
+                    releaseSave.await()
+                }
+            }
+
+            vm.submitSettingsProfile()
+            awaitMainUntil { vm.settingsState.value?.isSaving == true }
+            val saveJob1 = vm.saveSettingsJob!!
+            val saveDone1 = CompletableDeferred<Throwable?>()
+            saveJob1.invokeOnCompletion { saveDone1.complete(it) }
+            withTimeout(5_000L) { enteredSave.await() }
+
+            val concurrent = db.userProfileDao().getProfile()!!
+            db.userProfileDao().insertOrUpdate(
+                concurrent.copy(
+                    streakCurrent = 12,
+                    streakLongest = 25,
+                    lastActiveDate = today.toString(),
+                    productiveTimeSlots = "EVENING,LATE_NIGHT",
+                    breakPreferenceMinutes = 20
+                )
+            )
+
+            releaseSave.complete(Unit)
+            awaitMainUntil { saveDone1.isCompleted }
+            ioDispatcher.onBeforeDispatch = null
+            assertNull(saveDone1.await())
+
+            val saved1 = db.userProfileDao().getProfile()!!
+            assertEquals("Updated Draft Name", saved1.displayName)
+            assertEquals("Resonance Kota", saved1.schoolOrCoaching)
+            assertEquals(9.0f, saved1.dailyTargetHours, 0.001f)
+            assertEquals(12, saved1.streakCurrent)
+            assertEquals(25, saved1.streakLongest)
+            assertEquals(today.toString(), saved1.lastActiveDate)
+            assertEquals("EVENING,LATE_NIGHT", saved1.productiveTimeSlots)
+            assertEquals(20, saved1.breakPreferenceMinutes)
+            assertEquals("JEE_MAIN,BITSAT", saved1.targetExams)
+            assertEquals(2027, saved1.targetYear)
+            assertTrue(saved1.onboardingCompleted)
+            assertEquals(1L, vm.settingsSavedEvent.value)
+            assertFalse(vm.settingsState.value!!.isDirty)
+            assertFalse(vm.settingsState.value!!.isSaving)
+
+            // Legacy updateProfileSettings() also uses atomic profile mutation and preserves concurrent fields.
+            val enteredLegacy = CompletableDeferred<Unit>()
+            val releaseLegacy = CompletableDeferred<Unit>()
+            val baseline2 = ioDispatcher.totalDispatches
+            ioDispatcher.onBeforeDispatch = { num ->
+                if (num == baseline2 + 1) {
+                    enteredLegacy.complete(Unit)
+                    releaseLegacy.await()
+                }
+            }
+
+            vm.updateProfileSettings(
+                displayName = "Legacy Atomic Name",
+                schoolOrCoaching = "Allen Kota",
+                dailyHours = 8.0f,
+                expectedGeneration = 0L
+            )
+            val legacyJob = vm.saveSettingsJob!!
+            val legacyDone = CompletableDeferred<Throwable?>()
+            legacyJob.invokeOnCompletion { legacyDone.complete(it) }
+            awaitMainUntil { enteredLegacy.isCompleted }
+            withTimeout(5_000L) { enteredLegacy.await() }
+
+            val concurrent2 = db.userProfileDao().getProfile()!!
+            db.userProfileDao().insertOrUpdate(
+                concurrent2.copy(
+                    streakCurrent = 13,
+                    streakLongest = 26,
+                    lastActiveDate = "2026-12-20",
+                    productiveTimeSlots = "EARLY_MORNING,AFTERNOON",
+                    breakPreferenceMinutes = 15
+                )
+            )
+
+            releaseLegacy.complete(Unit)
+            awaitMainUntil { legacyDone.isCompleted }
+            ioDispatcher.onBeforeDispatch = null
+            assertNull(legacyDone.await())
+
+            val saved2 = db.userProfileDao().getProfile()!!
+            assertEquals("Legacy Atomic Name", saved2.displayName)
+            assertEquals("Allen Kota", saved2.schoolOrCoaching)
+            assertEquals(8.0f, saved2.dailyTargetHours, 0.001f)
+            assertEquals(13, saved2.streakCurrent)
+            assertEquals(26, saved2.streakLongest)
+            assertEquals("2026-12-20", saved2.lastActiveDate)
+            assertEquals("EARLY_MORNING,AFTERNOON", saved2.productiveTimeSlots)
+            assertEquals(15, saved2.breakPreferenceMinutes)
+            assertEquals(2L, vm.settingsSavedEvent.value)
+        } finally {
+            ioDispatcher.onBeforeDispatch = null
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun settings_resetOnboardingAndLegacyResetPreserveConcurrentProfileFields() = runBlocking {
+        val db = createDatabase()
+        val today = LocalDate.now()
+        seedUnreconciledDataset(db, tag = "SettingsAtomicReset", today = today)
+        val baseProfile = db.userProfileDao().getProfile()!!
+        db.userProfileDao().insertOrUpdate(
+            baseProfile.copy(
+                displayName = "Keep Me",
+                schoolOrCoaching = "FIITJEE",
+                dailyTargetHours = 7.5f,
+                streakCurrent = 5,
+                streakLongest = 9,
+                onboardingCompleted = true
+            )
+        )
+
+        val sharedHandle = SavedStateHandle()
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false, savedStateHandle = sharedHandle)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            awaitMainUntil { vm.uiSnapshotState.value.snapshot?.generation == 0L }
+
+            vm.ensureSettingsDraftInitialized()
+            vm.updateSettingsName("Dirty Unsaved Draft")
+
+            val enteredReset = CompletableDeferred<Unit>()
+            val releaseReset = CompletableDeferred<Unit>()
+            val baseline1 = ioDispatcher.totalDispatches
+            ioDispatcher.onBeforeDispatch = { num ->
+                if (num == baseline1 + 1) {
+                    enteredReset.complete(Unit)
+                    releaseReset.await()
+                }
+            }
+
+            assertTrue(vm.requestResetOnboardingFromSettings())
+            awaitMainUntil { vm.settingsState.value?.isResettingOnboarding == true }
+            val resetJob1 = vm.resetOnboardingJob!!
+            val resetDone1 = CompletableDeferred<Throwable?>()
+            resetJob1.invokeOnCompletion { resetDone1.complete(it) }
+            withTimeout(5_000L) { enteredReset.await() }
+
+            // Draft must remain present until Room confirms Updated.
+            assertEquals("Dirty Unsaved Draft", vm.settingsState.value?.draft?.displayName)
+
+            val concurrent = db.userProfileDao().getProfile()!!
+            db.userProfileDao().insertOrUpdate(
+                concurrent.copy(
+                    streakCurrent = 14,
+                    streakLongest = 30,
+                    lastActiveDate = today.toString(),
+                    productiveTimeSlots = "LATE_NIGHT",
+                    breakPreferenceMinutes = 25
+                )
+            )
+
+            releaseReset.complete(Unit)
+            awaitMainUntil { resetDone1.isCompleted }
+            ioDispatcher.onBeforeDispatch = null
+            assertNull(resetDone1.await())
+
+            val afterReset1 = db.userProfileDao().getProfile()!!
+            assertFalse(afterReset1.onboardingCompleted)
+            assertEquals("Keep Me", afterReset1.displayName)
+            assertEquals("FIITJEE", afterReset1.schoolOrCoaching)
+            assertEquals(7.5f, afterReset1.dailyTargetHours, 0.001f)
+            assertEquals(14, afterReset1.streakCurrent)
+            assertEquals(30, afterReset1.streakLongest)
+            assertEquals(today.toString(), afterReset1.lastActiveDate)
+            assertEquals("LATE_NIGHT", afterReset1.productiveTimeSlots)
+            assertEquals(25, afterReset1.breakPreferenceMinutes)
+            assertNull(vm.settingsState.value)
+            assertTrue(sharedHandle.keys().none { it.startsWith("settings_") })
+
+            // Re-enable onboarding and verify legacy resetOnboarding() also preserves concurrent updates.
+            db.userProfileDao().insertOrUpdate(afterReset1.copy(onboardingCompleted = true))
+            awaitMainUntil { vm.uiSnapshotState.value.snapshot?.userProfile?.onboardingCompleted == true }
+
+            val enteredLegacy = CompletableDeferred<Unit>()
+            val releaseLegacy = CompletableDeferred<Unit>()
+            val baseline2 = ioDispatcher.totalDispatches
+            ioDispatcher.onBeforeDispatch = { num ->
+                if (num == baseline2 + 1) {
+                    enteredLegacy.complete(Unit)
+                    releaseLegacy.await()
+                }
+            }
+
+            vm.resetOnboarding(expectedGeneration = 0L)
+            val legacyJob = vm.resetOnboardingJob!!
+            val legacyDone = CompletableDeferred<Throwable?>()
+            legacyJob.invokeOnCompletion { legacyDone.complete(it) }
+            awaitMainUntil { enteredLegacy.isCompleted }
+            withTimeout(5_000L) { enteredLegacy.await() }
+
+            val concurrent2 = db.userProfileDao().getProfile()!!
+            db.userProfileDao().insertOrUpdate(concurrent2.copy(streakCurrent = 15, breakPreferenceMinutes = 12))
+
+            releaseLegacy.complete(Unit)
+            awaitMainUntil { legacyDone.isCompleted }
+            ioDispatcher.onBeforeDispatch = null
+            assertNull(legacyDone.await())
+
+            val afterReset2 = db.userProfileDao().getProfile()!!
+            assertFalse(afterReset2.onboardingCompleted)
+            assertEquals(15, afterReset2.streakCurrent)
+            assertEquals(12, afterReset2.breakPreferenceMinutes)
+        } finally {
+            ioDispatcher.onBeforeDispatch = null
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun settings_profileNotFoundRejectsSaveAndResetWithoutFabricatingDefaultRow() = runBlocking {
+        val db = createDatabase()
+        seedUnreconciledDataset(db, tag = "SettingsNotFound", today = LocalDate.now())
+        val baseProfile = db.userProfileDao().getProfile()!!
+        db.userProfileDao().insertOrUpdate(baseProfile.copy(onboardingCompleted = true))
+
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            awaitMainUntil { vm.uiSnapshotState.value.snapshot?.generation == 0L }
+
+            vm.ensureSettingsDraftInitialized()
+            vm.updateSettingsName("Missing Profile Draft")
+            vm.updateSettingsCoaching("Some Coaching")
+
+            // Delete profile row directly inside Room before mutation executes.
+            db.userProfileDao().deleteAll()
+            assertNull(db.userProfileDao().getProfile())
+
+            // Save fails gracefully without inserting a fabricated default row.
+            vm.submitSettingsProfile()
+            val saveJob = vm.saveSettingsJob!!
+            val saveDone = CompletableDeferred<Throwable?>()
+            saveJob.invokeOnCompletion { saveDone.complete(it) }
+            awaitMainUntil { saveDone.isCompleted }
+            assertNull(saveDone.await())
+
+            assertNull(db.userProfileDao().getProfile())
+            assertEquals(0L, vm.settingsSavedEvent.value)
+            val afterSave = vm.settingsState.value!!
+            assertFalse(afterSave.isSaving)
+            assertEquals("Missing Profile Draft", afterSave.draft.displayName)
+            assertTrue(afterSave.persistenceError!!.contains("could not be found", ignoreCase = true))
+
+            // Reset Onboarding also fails gracefully and preserves the draft without inserting a row.
+            assertTrue(vm.requestResetOnboardingFromSettings())
+            val resetJob = vm.resetOnboardingJob!!
+            val resetDone = CompletableDeferred<Throwable?>()
+            resetJob.invokeOnCompletion { resetDone.complete(it) }
+            awaitMainUntil { resetDone.isCompleted }
+            assertNull(resetDone.await())
+
+            assertNull(db.userProfileDao().getProfile())
+            val afterReset = vm.settingsState.value!!
+            assertFalse(afterReset.isResettingOnboarding)
+            assertEquals("Missing Profile Draft", afterReset.draft.displayName)
+            assertTrue(afterReset.persistenceError!!.contains("could not be found", ignoreCase = true))
+        } finally {
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun settings_staleGenerationInvalidatesSessionBlocksResubmitAndPreventsAutoRebindAcrossRecreation() = runBlocking {
+        val db = createDatabase()
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        seedUnreconciledDataset(db, tag = "SettingsStaleInvalid", today = LocalDate.now())
+        val baseProfile = db.userProfileDao().getProfile()!!
+        db.userProfileDao().insertOrUpdate(
+            baseProfile.copy(
+                displayName = "Old Student",
+                schoolOrCoaching = "Old Coaching",
+                dailyTargetHours = 6.5f,
+                onboardingCompleted = true
+            )
+        )
+
+        val sharedHandle = SavedStateHandle()
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store1 = ViewModelStore()
+        val store2 = ViewModelStore()
+        var collectJob1: Job? = null
+        var collectJob2: Job? = null
+
+        try {
+            val vm1 = createViewModel(store1, repository, autoInitialize = false, savedStateHandle = sharedHandle)
+            collectJob1 = launch(start = CoroutineStart.UNDISPATCHED) { vm1.uiSnapshotState.collect {} }
+            awaitMainUntil { vm1.uiSnapshotState.value.snapshot?.generation == 0L }
+
+            vm1.ensureSettingsDraftInitialized()
+            val oldSessionId = vm1.settingsState.value!!.sessionId
+            vm1.updateSettingsName("Pre-Import Settings Draft")
+            vm1.updateSettingsCoaching("Pre-Import Institute")
+
+            // Advance dataset generation to 1 with a new post-import profile.
+            val commitSession = coordinator.beginImport() as ImportBeginResult.Acquired
+            coordinator.activateImportAndRunTransaction(db, commitSession.session) {
+                db.userProfileDao().insertOrUpdate(
+                    baseProfile.copy(
+                        displayName = "Post-Import Student",
+                        schoolOrCoaching = "Post-Import Institute",
+                        dailyTargetHours = 8.0f,
+                        onboardingCompleted = true
+                    )
+                )
+            }
+            awaitMainUntil { vm1.uiSnapshotState.value.snapshot?.generation == 1L }
+
+            // Old draft must NOT auto-rebind to generation 1.
+            assertEquals(0L, vm1.settingsState.value!!.capturedGeneration)
+            assertFalse(vm1.settingsState.value!!.isSessionInvalidated)
+
+            // Submitting triggers StaleGeneration and invalidates the old session.
+            vm1.submitSettingsProfile()
+            val staleJob = vm1.saveSettingsJob!!
+            val staleDone = CompletableDeferred<Throwable?>()
+            staleJob.invokeOnCompletion { staleDone.complete(it) }
+            awaitMainUntil { staleDone.isCompleted }
+            assertNull(staleDone.await())
+
+            val invalidated = vm1.settingsState.value!!
+            assertTrue(invalidated.isSessionInvalidated)
+            assertFalse(invalidated.awaitingGenerationRebind)
+            assertFalse(invalidated.isSaving)
+            assertEquals(oldSessionId, invalidated.sessionId)
+            assertEquals(0L, invalidated.capturedGeneration)
+            assertEquals("Pre-Import Settings Draft", invalidated.draft.displayName)
+            assertEquals("Pre-Import Institute", invalidated.draft.schoolOrCoaching)
+            assertTrue(invalidated.persistenceError!!.contains("cannot safely be retried", ignoreCase = true))
+            assertEquals(true, sharedHandle.get<Boolean>("settings_session_invalidated"))
+            assertEquals(0L, vm1.settingsSavedEvent.value)
+
+            // Old draft cannot be edited, resubmitted, or used to reset onboarding.
+            val dispatchBaseline = ioDispatcher.totalDispatches
+            vm1.updateSettingsName("Blocked Edit")
+            vm1.submitSettingsProfile()
+            assertFalse(vm1.requestResetOnboardingFromSettings())
+            assertEquals("Pre-Import Settings Draft", vm1.settingsState.value!!.draft.displayName)
+            assertNull(vm1.saveSettingsJob)
+            assertNull(vm1.resetOnboardingJob)
+            assertEquals(dispatchBaseline, ioDispatcher.totalDispatches)
+            assertEquals("Post-Import Student", db.userProfileDao().getProfile()!!.displayName)
+            assertTrue(db.userProfileDao().getProfile()!!.onboardingCompleted)
+
+            // Even across process recreation, invalidated session must NOT auto-rebind to generation 1.
+            collectJob1.cancelAndJoin()
+            collectJob1 = null
+            store1.clear()
+
+            val vm2 = createViewModel(store2, repository, autoInitialize = false, savedStateHandle = sharedHandle)
+            val restored = vm2.settingsState.value!!
+            assertTrue(restored.isSessionInvalidated)
+            assertFalse(restored.awaitingGenerationRebind)
+            assertNull(restored.capturedGeneration)
+            assertEquals(oldSessionId, restored.sessionId)
+            assertEquals("Pre-Import Settings Draft", restored.draft.displayName)
+
+            collectJob2 = launch(start = CoroutineStart.UNDISPATCHED) { vm2.uiSnapshotState.collect {} }
+            awaitMainUntil { vm2.uiSnapshotState.value.snapshot?.generation == 1L }
+
+            val afterReady = vm2.settingsState.value!!
+            assertTrue(afterReady.isSessionInvalidated)
+            assertFalse(afterReady.awaitingGenerationRebind)
+            assertNull(afterReady.capturedGeneration)
+
+            val recreatedBaseline = ioDispatcher.totalDispatches
+            vm2.submitSettingsProfile()
+            assertNull(vm2.saveSettingsJob)
+            assertEquals(recreatedBaseline, ioDispatcher.totalDispatches)
+            assertEquals(0L, vm2.settingsSavedEvent.value)
+        } finally {
+            collectJob1?.cancelAndJoin()
+            collectJob2?.cancelAndJoin()
+            store1.clear()
+            store2.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun settings_staleSessionRestartRejectsDuringImportAndWithoutReadyThenCreatesFreshSessionAndRetryDelegatesSafely() = runBlocking {
+        val db = createDatabase()
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        seedUnreconciledDataset(db, tag = "SettingsStaleRestart", today = LocalDate.now())
+        val baseProfile = db.userProfileDao().getProfile()!!
+        db.userProfileDao().insertOrUpdate(
+            baseProfile.copy(
+                displayName = "Old Student",
+                schoolOrCoaching = "Old Coaching",
+                dailyTargetHours = 6.5f,
+                onboardingCompleted = true
+            )
+        )
+
+        val sharedHandle = SavedStateHandle()
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store1 = ViewModelStore()
+        val store2 = ViewModelStore()
+        var collectJob1: Job? = null
+        var collectJob2: Job? = null
+
+        try {
+            val vm1 = createViewModel(store1, repository, autoInitialize = false, savedStateHandle = sharedHandle)
+            collectJob1 = launch(start = CoroutineStart.UNDISPATCHED) { vm1.uiSnapshotState.collect {} }
+            awaitMainUntil { vm1.uiSnapshotState.value.snapshot?.generation == 0L }
+
+            vm1.ensureSettingsDraftInitialized()
+            val oldSessionId = vm1.settingsState.value!!.sessionId
+            vm1.updateSettingsName("Stale Draft")
+
+            val commitSession = coordinator.beginImport() as ImportBeginResult.Acquired
+            coordinator.activateImportAndRunTransaction(db, commitSession.session) {
+                db.userProfileDao().insertOrUpdate(
+                    baseProfile.copy(
+                        displayName = "Imported Ready Name",
+                        schoolOrCoaching = "Imported Coaching",
+                        dailyTargetHours = 8.5f,
+                        onboardingCompleted = true
+                    )
+                )
+            }
+            awaitMainUntil { vm1.uiSnapshotState.value.snapshot?.generation == 1L }
+
+            vm1.submitSettingsProfile()
+            val staleJob = vm1.saveSettingsJob!!
+            val staleDone = CompletableDeferred<Throwable?>()
+            staleJob.invokeOnCompletion { staleDone.complete(it) }
+            awaitMainUntil { staleDone.isCompleted }
+            assertNull(staleDone.await())
+            assertTrue(vm1.settingsState.value!!.isSessionInvalidated)
+
+            // Active import rejects reload and preserves stale draft.
+            val blockedImport = coordinator.beginImport() as ImportBeginResult.Acquired
+            try {
+                assertFalse(vm1.restartSettingsFromLatestProfile())
+                assertTrue(vm1.settingsState.value!!.isSessionInvalidated)
+                assertEquals(oldSessionId, vm1.settingsState.value!!.sessionId)
+                assertEquals("Stale Draft", vm1.settingsState.value!!.draft.displayName)
+                assertTrue(vm1.settingsState.value!!.persistenceError!!.contains("import", ignoreCase = true))
+            } finally {
+                coordinator.endImportAfterFailureOrCancellation(blockedImport.session)
+            }
+            awaitMainUntil { vm1.versionedSnapshotState.value is VersionedSnapshotState.Ready }
+
+            // Fresh VM before Ready snapshot arrives rejects reload cleanly.
+            collectJob1.cancelAndJoin()
+            collectJob1 = null
+            store1.clear()
+            val vm2 = createViewModel(store2, repository, autoInitialize = false, savedStateHandle = sharedHandle)
+            assertFalse(vm2.restartSettingsFromLatestProfile())
+            assertTrue(vm2.settingsState.value!!.isSessionInvalidated)
+            assertTrue(vm2.settingsState.value!!.persistenceError!!.contains("not ready", ignoreCase = true))
+
+            collectJob2 = launch(start = CoroutineStart.UNDISPATCHED) { vm2.uiSnapshotState.collect {} }
+            awaitMainUntil { vm2.uiSnapshotState.value.snapshot?.generation == 1L }
+
+            // retrySettingsSave() on invalidated session delegates safely to restart without submitting old draft.
+            val dispatchBaseline = ioDispatcher.totalDispatches
+            vm2.retrySettingsSave()
+            val fresh = vm2.settingsState.value!!
+            assertEquals(dispatchBaseline, ioDispatcher.totalDispatches)
+            assertNull(vm2.saveSettingsJob)
+            assertNotEquals(oldSessionId, fresh.sessionId)
+            assertFalse(fresh.isSessionInvalidated)
+            assertFalse(fresh.awaitingGenerationRebind)
+            assertEquals(1L, fresh.capturedGeneration)
+            assertNull(fresh.persistenceError)
+            assertEquals("Imported Ready Name", fresh.draft.displayName)
+            assertEquals("Imported Coaching", fresh.draft.schoolOrCoaching)
+            assertEquals(8.5f, fresh.draft.dailyHours, 0.001f)
+            assertFalse(sharedHandle.contains("settings_session_invalidated"))
+
+            // Saving on the fresh session succeeds against generation 1.
+            vm2.updateSettingsName("Fresh Saved Name")
+            vm2.submitSettingsProfile()
+            val okJob = vm2.saveSettingsJob!!
+            val okDone = CompletableDeferred<Throwable?>()
+            okJob.invokeOnCompletion { okDone.complete(it) }
+            awaitMainUntil { okDone.isCompleted }
+            assertNull(okDone.await())
+            assertEquals(1L, vm2.settingsSavedEvent.value)
+            assertEquals("Fresh Saved Name", db.userProfileDao().getProfile()!!.displayName)
+        } finally {
+            collectJob1?.cancelAndJoin()
+            collectJob2?.cancelAndJoin()
+            store1.clear()
+            store2.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun settings_importRejectionSqliteExceptionCancellationRetryAndDuplicateSubmitSingleFlight() = runBlocking {
+        val db = createDatabase()
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        seedUnreconciledDataset(db, tag = "SettingsLifecycle", today = LocalDate.now())
+        val baseProfile = db.userProfileDao().getProfile()!!
+        db.userProfileDao().insertOrUpdate(
+            baseProfile.copy(
+                displayName = "Base Student",
+                schoolOrCoaching = "Base Coaching",
+                dailyTargetHours = 6.5f,
+                onboardingCompleted = true
+            )
+        )
+
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            awaitMainUntil { vm.uiSnapshotState.value.snapshot?.generation == 0L }
+
+            vm.ensureSettingsDraftInitialized()
+            vm.updateSettingsName("Resilient Draft")
+            vm.updateSettingsCoaching("Self Study")
+
+            // 1. ImportInProgress preserves draft and exposes recoverable retry error.
+            val importSession = coordinator.beginImport() as ImportBeginResult.Acquired
+            try {
+                vm.submitSettingsProfile()
+                val impJob = vm.saveSettingsJob!!
+                val impDone = CompletableDeferred<Throwable?>()
+                impJob.invokeOnCompletion { impDone.complete(it) }
+                awaitMainUntil { impDone.isCompleted }
+                assertNull(impDone.await())
+                assertFalse(vm.settingsState.value!!.isSessionInvalidated)
+                assertFalse(vm.settingsState.value!!.isSaving)
+                assertEquals("Resilient Draft", vm.settingsState.value!!.draft.displayName)
+                assertTrue(vm.settingsState.value!!.persistenceError!!.contains("import", ignoreCase = true))
+            } finally {
+                coordinator.endImportAfterFailureOrCancellation(importSession.session)
+            }
+            awaitMainUntil { vm.versionedSnapshotState.value is VersionedSnapshotState.Ready }
+
+            // 2. SQLite ABORT exception preserves draft and exposes retry error.
+            db.openHelper.writableDatabase.execSQL(
+                "CREATE TRIGGER fail_settings_insert BEFORE INSERT ON user_profile BEGIN SELECT RAISE(ABORT, 'disk_full_settings'); END"
+            )
+            db.openHelper.writableDatabase.execSQL(
+                "CREATE TRIGGER fail_settings_update BEFORE UPDATE ON user_profile BEGIN SELECT RAISE(ABORT, 'disk_full_settings'); END"
+            )
+            vm.retrySettingsSave()
+            val errJob = vm.saveSettingsJob!!
+            val errDone = CompletableDeferred<Throwable?>()
+            errJob.invokeOnCompletion { errDone.complete(it) }
+            awaitMainUntil { errDone.isCompleted }
+            db.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_settings_insert")
+            db.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_settings_update")
+
+            assertNull(errDone.await())
+            assertEquals(0L, vm.settingsSavedEvent.value)
+            assertFalse(vm.settingsState.value!!.isSaving)
+            assertEquals("Resilient Draft", vm.settingsState.value!!.draft.displayName)
+            assertTrue(vm.settingsState.value!!.persistenceError!!.contains("disk_full_settings"))
+
+            // 3. CancellationException propagates and resets isSaving.
+            val enteredCancel = CompletableDeferred<Unit>()
+            val releaseCancel = CompletableDeferred<Unit>()
+            val cancelBaseline = ioDispatcher.totalDispatches
+            ioDispatcher.onBeforeDispatch = { num ->
+                if (num == cancelBaseline + 1) {
+                    enteredCancel.complete(Unit)
+                    releaseCancel.await()
+                }
+            }
+            vm.retrySettingsSave()
+            awaitMainUntil { vm.settingsState.value?.isSaving == true }
+            val cancelJob = vm.saveSettingsJob!!
+            val cancelDone = CompletableDeferred<Throwable?>()
+            cancelJob.invokeOnCompletion { cancelDone.complete(it) }
+            withTimeout(5_000L) { enteredCancel.await() }
+            cancelJob.cancel()
+            releaseCancel.complete(Unit)
+            awaitMainUntil { cancelDone.isCompleted }
+            ioDispatcher.onBeforeDispatch = null
+
+            assertTrue(cancelJob.isCancelled)
+            assertTrue(cancelDone.await() is kotlinx.coroutines.CancellationException)
+            assertFalse(vm.settingsState.value!!.isSaving)
+            assertEquals(0L, vm.settingsSavedEvent.value)
+
+            // 4. Duplicate submitSettingsProfile() is strictly single-flight.
+            val enteredOk = CompletableDeferred<Unit>()
+            val releaseOk = CompletableDeferred<Unit>()
+            val okBaseline = ioDispatcher.totalDispatches
+            ioDispatcher.onBeforeDispatch = { num ->
+                if (num == okBaseline + 1) {
+                    enteredOk.complete(Unit)
+                    releaseOk.await()
+                }
+            }
+            vm.submitSettingsProfile()
+            awaitMainUntil { vm.settingsState.value?.isSaving == true }
+            val firstJob = vm.saveSettingsJob!!
+            val firstDone = CompletableDeferred<Throwable?>()
+            firstJob.invokeOnCompletion { firstDone.complete(it) }
+            withTimeout(5_000L) { enteredOk.await() }
+
+            vm.submitSettingsProfile()
+            assertSame(firstJob, vm.saveSettingsJob)
+            assertEquals(okBaseline + 1, ioDispatcher.totalDispatches)
+
+            releaseOk.complete(Unit)
+            awaitMainUntil { firstDone.isCompleted }
+            ioDispatcher.onBeforeDispatch = null
+            assertNull(firstDone.await())
+
+            assertEquals(1L, vm.settingsSavedEvent.value)
+            assertFalse(vm.settingsState.value!!.isDirty)
+            assertEquals("Resilient Draft", db.userProfileDao().getProfile()!!.displayName)
+        } finally {
+            ioDispatcher.onBeforeDispatch = null
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun settings_recreationRestoresDraftBaselineDirtyWithoutTransientFlagsAndIgnoresUnrelatedProfileEmissions() = runBlocking {
+        val db = createDatabase()
+        seedUnreconciledDataset(db, tag = "SettingsRestore", today = LocalDate.now())
+        val baseProfile = db.userProfileDao().getProfile()!!
+        db.userProfileDao().insertOrUpdate(
+            baseProfile.copy(
+                displayName = "Original Name",
+                schoolOrCoaching = "Original Coaching",
+                dailyTargetHours = 6.5f,
+                onboardingCompleted = true
+            )
+        )
+
+        val sharedHandle = SavedStateHandle()
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store1 = ViewModelStore()
+        val store2 = ViewModelStore()
+        var collectJob1: Job? = null
+        var collectJob2: Job? = null
+
+        try {
+            val vm1 = createViewModel(store1, repository, autoInitialize = false, savedStateHandle = sharedHandle)
+            collectJob1 = launch(start = CoroutineStart.UNDISPATCHED) { vm1.uiSnapshotState.collect {} }
+            awaitMainUntil { vm1.uiSnapshotState.value.snapshot?.generation == 0L }
+
+            vm1.ensureSettingsDraftInitialized()
+            val sessionId = vm1.settingsState.value!!.sessionId
+            vm1.updateSettingsName("Edited Name")
+            vm1.updateSettingsDailyHours(8.5f)
+            assertTrue(vm1.settingsState.value!!.isDirty)
+
+            // Verify transient flags and capturedGeneration are NOT persisted.
+            assertFalse(sharedHandle.keys().any { it.contains("saving", ignoreCase = true) })
+            assertFalse(sharedHandle.keys().any { it.contains("resetting", ignoreCase = true) })
+            assertFalse(sharedHandle.keys().any { it.contains("generation", ignoreCase = true) })
+
+            // Unrelated UserProfileEntity emission must NOT overwrite dirty Settings draft.
+            db.userProfileDao().insertOrUpdate(
+                baseProfile.copy(
+                    displayName = "Background Name",
+                    schoolOrCoaching = "Background Coaching",
+                    dailyTargetHours = 9.0f,
+                    streakCurrent = 42,
+                    onboardingCompleted = true
+                )
+            )
+            awaitMainUntil { vm1.uiSnapshotState.value.snapshot?.userProfile?.streakCurrent == 42 }
+            assertEquals("Edited Name", vm1.settingsState.value!!.draft.displayName)
+            assertEquals(8.5f, vm1.settingsState.value!!.draft.dailyHours, 0.001f)
+            assertEquals("Original Name", vm1.settingsState.value!!.baselineDraft.displayName)
+            assertTrue(vm1.settingsState.value!!.isDirty)
+
+            // Simulate process recreation.
+            collectJob1.cancelAndJoin()
+            collectJob1 = null
+            store1.clear()
+
+            val vm2 = createViewModel(store2, repository, autoInitialize = false, savedStateHandle = sharedHandle)
+            val preReady = vm2.settingsState.value!!
+            assertEquals(sessionId, preReady.sessionId)
+            assertEquals("Edited Name", preReady.draft.displayName)
+            assertEquals("Original Coaching", preReady.draft.schoolOrCoaching)
+            assertEquals(8.5f, preReady.draft.dailyHours, 0.001f)
+            assertEquals("Original Name", preReady.baselineDraft.displayName)
+            assertTrue(preReady.isDirty)
+            assertFalse(preReady.isSaving)
+            assertFalse(preReady.isResettingOnboarding)
+            assertNull(preReady.capturedGeneration)
+            assertTrue(preReady.awaitingGenerationRebind)
+
+            collectJob2 = launch(start = CoroutineStart.UNDISPATCHED) { vm2.uiSnapshotState.collect {} }
+            awaitMainUntil { vm2.settingsState.value?.capturedGeneration == 0L }
+
+            val postReady = vm2.settingsState.value!!
+            assertFalse(postReady.awaitingGenerationRebind)
+            assertEquals("Edited Name", postReady.draft.displayName)
+            assertEquals("Original Name", postReady.baselineDraft.displayName)
+            assertTrue(postReady.isDirty)
+        } finally {
+            collectJob1?.cancelAndJoin()
+            collectJob2?.cancelAndJoin()
+            store1.clear()
+            store2.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun settings_importCleanupCancelsActiveJobsRemovesAllKeysAndOldJobCannotMutateNewSession() = runBlocking {
+        val db = createDatabase()
+        seedUnreconciledDataset(db, tag = "SettingsSessionIso", today = LocalDate.now())
+        val baseProfile = db.userProfileDao().getProfile()!!
+        db.userProfileDao().insertOrUpdate(baseProfile.copy(onboardingCompleted = true))
+
+        val sharedHandle = SavedStateHandle()
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false, savedStateHandle = sharedHandle)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            awaitMainUntil { vm.uiSnapshotState.value.snapshot?.generation == 0L }
+
+            vm.ensureSettingsDraftInitialized()
+            val session1Id = vm.settingsState.value!!.sessionId
+            vm.updateSettingsName("Session One Draft")
+            vm.setSettingsDiscardConfirmationVisible(true)
+            assertTrue(sharedHandle.keys().any { it.startsWith("settings_") })
+
+            val enteredJob1 = CompletableDeferred<Unit>()
+            val releaseJob1 = CompletableDeferred<Unit>()
+            val enteredJob2 = CompletableDeferred<Unit>()
+            val releaseJob2 = CompletableDeferred<Unit>()
+            val baseline = ioDispatcher.totalDispatches
+            ioDispatcher.onBeforeDispatch = { num ->
+                when (num) {
+                    baseline + 1 -> {
+                        enteredJob1.complete(Unit)
+                        releaseJob1.await()
+                    }
+                    baseline + 2 -> {
+                        enteredJob2.complete(Unit)
+                        releaseJob2.await()
+                    }
+                }
+            }
+
+            vm.submitSettingsProfile()
+            awaitMainUntil { vm.settingsState.value?.isSaving == true }
+            val job1 = vm.saveSettingsJob!!
+            val job1Done = CompletableDeferred<Throwable?>()
+            job1.invokeOnCompletion { job1Done.complete(it) }
+            withTimeout(5_000L) { enteredJob1.await() }
+
+            // Import launch cancels job1 and removes ALL settings_* SavedStateHandle keys.
+            assertTrue(vm.requestImportLaunch())
+            assertNull(vm.settingsState.value)
+            assertTrue(
+                "Expected all settings_* SavedStateHandle keys removed, found: ${sharedHandle.keys().filter { it.startsWith("settings_") }}",
+                sharedHandle.keys().none { it.startsWith("settings_") }
+            )
+
+            vm.onImportPickerCancelled()
+            vm.ensureSettingsDraftInitialized()
+            val session2Id = vm.settingsState.value!!.sessionId
+            assertNotEquals(session1Id, session2Id)
+            vm.updateSettingsName("Session Two Draft")
+
+            vm.submitSettingsProfile()
+            awaitMainUntil { vm.settingsState.value?.isSaving == true }
+            val job2 = vm.saveSettingsJob!!
+            val job2Done = CompletableDeferred<Throwable?>()
+            job2.invokeOnCompletion { job2Done.complete(it) }
+            withTimeout(5_000L) { enteredJob2.await() }
+
+            // Release old job1 first; its catch/finally must NOT mutate session2 or clear job2.
+            releaseJob1.complete(Unit)
+            awaitMainUntil { job1Done.isCompleted }
+            assertTrue(job1.isCancelled)
+            assertTrue(job1Done.await() is kotlinx.coroutines.CancellationException)
+
+            val midSave = vm.settingsState.value!!
+            assertEquals(session2Id, midSave.sessionId)
+            assertTrue(midSave.isSaving)
+            assertSame(job2, vm.saveSettingsJob)
+            assertEquals("Session Two Draft", midSave.draft.displayName)
+            assertEquals(0L, vm.settingsSavedEvent.value)
+
+            releaseJob2.complete(Unit)
+            awaitMainUntil { job2Done.isCompleted }
+            ioDispatcher.onBeforeDispatch = null
+            assertNull(job2Done.await())
+
+            assertEquals(1L, vm.settingsSavedEvent.value)
+            assertEquals("Session Two Draft", db.userProfileDao().getProfile()!!.displayName)
+        } finally {
+            ioDispatcher.onBeforeDispatch = null
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun settings_saveAndResetOnboardingAreMutuallyExclusiveInBothDirections() = runBlocking {
+        val db = createDatabase()
+        seedUnreconciledDataset(db, tag = "SettingsMutex", today = LocalDate.now())
+        val baseProfile = db.userProfileDao().getProfile()!!
+        db.userProfileDao().insertOrUpdate(baseProfile.copy(onboardingCompleted = true))
+
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            awaitMainUntil { vm.uiSnapshotState.value.snapshot?.generation == 0L }
+
+            vm.ensureSettingsDraftInitialized()
+            vm.updateSettingsName("Mutex Draft")
+
+            // Direction 1: Active save blocks reset onboarding.
+            val enteredSave = CompletableDeferred<Unit>()
+            val releaseSave = CompletableDeferred<Unit>()
+            val baseline1 = ioDispatcher.totalDispatches
+            ioDispatcher.onBeforeDispatch = { num ->
+                if (num == baseline1 + 1) {
+                    enteredSave.complete(Unit)
+                    releaseSave.await()
+                }
+            }
+            vm.submitSettingsProfile()
+            awaitMainUntil { vm.settingsState.value?.isSaving == true }
+            val saveJob = vm.saveSettingsJob!!
+            val saveDone = CompletableDeferred<Throwable?>()
+            saveJob.invokeOnCompletion { saveDone.complete(it) }
+            withTimeout(5_000L) { enteredSave.await() }
+
+            assertFalse(vm.requestResetOnboardingFromSettings())
+            assertNull(vm.resetOnboardingJob)
+            assertFalse(vm.settingsState.value!!.isResettingOnboarding)
+            vm.resetOnboarding(expectedGeneration = 0L)
+            assertNull(vm.resetOnboardingJob)
+
+            releaseSave.complete(Unit)
+            awaitMainUntil { saveDone.isCompleted }
+            ioDispatcher.onBeforeDispatch = null
+            assertNull(saveDone.await())
+            assertTrue(db.userProfileDao().getProfile()!!.onboardingCompleted)
+
+            // Direction 2: Active reset onboarding blocks Settings save.
+            val enteredReset = CompletableDeferred<Unit>()
+            val releaseReset = CompletableDeferred<Unit>()
+            val baseline2 = ioDispatcher.totalDispatches
+            ioDispatcher.onBeforeDispatch = { num ->
+                if (num == baseline2 + 1) {
+                    enteredReset.complete(Unit)
+                    releaseReset.await()
+                }
+            }
+            vm.updateSettingsName("Blocked While Resetting")
+            assertTrue(vm.requestResetOnboardingFromSettings())
+            awaitMainUntil { vm.settingsState.value?.isResettingOnboarding == true }
+            val resetJob = vm.resetOnboardingJob!!
+            val resetDone = CompletableDeferred<Throwable?>()
+            resetJob.invokeOnCompletion { resetDone.complete(it) }
+            withTimeout(5_000L) { enteredReset.await() }
+
+            val dispatchDuringReset = ioDispatcher.totalDispatches
+            vm.submitSettingsProfile()
+            assertNull(vm.saveSettingsJob)
+            assertFalse(vm.settingsState.value!!.isSaving)
+            vm.updateProfileSettings("No", "Way", 7.0f, expectedGeneration = 0L)
+            assertNull(vm.saveSettingsJob)
+            assertEquals(dispatchDuringReset, ioDispatcher.totalDispatches)
+
+            releaseReset.complete(Unit)
+            awaitMainUntil { resetDone.isCompleted }
+            ioDispatcher.onBeforeDispatch = null
+            assertNull(resetDone.await())
+            assertFalse(db.userProfileDao().getProfile()!!.onboardingCompleted)
+            assertEquals("Mutex Draft", db.userProfileDao().getProfile()!!.displayName)
+        } finally {
+            ioDispatcher.onBeforeDispatch = null
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun settings_validationRejectsBlankFieldsAndNonFiniteOrOutOfRangeHours() = runBlocking {
+        val db = createDatabase()
+        seedUnreconciledDataset(db, tag = "SettingsValidate", today = LocalDate.now())
+        val baseProfile = db.userProfileDao().getProfile()!!
+        db.userProfileDao().insertOrUpdate(
+            baseProfile.copy(
+                displayName = "Valid Name",
+                schoolOrCoaching = "Valid Coaching",
+                dailyTargetHours = 7.0f,
+                onboardingCompleted = true
+            )
+        )
+
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            awaitMainUntil { vm.uiSnapshotState.value.snapshot?.generation == 0L }
+
+            vm.ensureSettingsDraftInitialized()
+            vm.updateSettingsName("   ")
+            vm.updateSettingsCoaching("   ")
+            vm.updateSettingsDailyHours(Float.NaN)
+
+            val baseline = ioDispatcher.totalDispatches
+            vm.submitSettingsProfile()
+            val errors = vm.settingsState.value!!.validationErrors
+            assertEquals(3, errors.size)
+            assertTrue(errors.any { it.contains("name", ignoreCase = true) })
+            assertTrue(errors.any { it.contains("school or coaching", ignoreCase = true) })
+            assertTrue(errors.any { it.contains("4.0 and 14.0") })
+            assertEquals(baseline, ioDispatcher.totalDispatches)
+            assertEquals(0L, vm.settingsSavedEvent.value)
+
+            vm.updateSettingsDailyHours(Float.POSITIVE_INFINITY)
+            vm.submitSettingsProfile()
+            assertTrue(vm.settingsState.value!!.validationErrors.any { it.contains("4.0 and 14.0") })
+
+            vm.updateSettingsDailyHours(2.0f)
+            vm.submitSettingsProfile()
+            assertTrue(vm.settingsState.value!!.validationErrors.any { it.contains("4.0 and 14.0") })
+
+            vm.updateSettingsDailyHours(16.0f)
+            vm.submitSettingsProfile()
+            assertTrue(vm.settingsState.value!!.validationErrors.any { it.contains("4.0 and 14.0") })
+            assertEquals(baseline, ioDispatcher.totalDispatches)
         } finally {
             collectJob?.cancelAndJoin()
             store.clear()

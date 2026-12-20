@@ -4339,4 +4339,468 @@ class MainActivityAtomicSnapshotTest {
             store.clear()
         }
     }
+
+    // ---- Phase 3B.3.6: Settings Compose UI Draft Safety Tests ----
+
+    @Test
+    fun settingsScreen_editsSurviveProfileEmissionsAndDirtyNavigationRequiresConfirmation() = runBlocking {
+        val db = createDatabase()
+        val today = LocalDate.now().toString()
+        seedDataset(db = db, tag = "SettingsUiDirtyNav", today = today)
+        val baseProfile = db.userProfileDao().getProfile()!!
+        db.userProfileDao().insertOrUpdate(
+            baseProfile.copy(
+                displayName = "Original Name",
+                schoolOrCoaching = "Original Coaching",
+                dailyTargetHours = 6.5f,
+                onboardingCompleted = true
+            )
+        )
+        val (vm, store) = createViewModel(repository = StudyRepository(db))
+        var backDispatcher: androidx.activity.OnBackPressedDispatcher? = null
+
+        try {
+            composeTestRule.setContent {
+                MyApplicationTheme {
+                    val owner = androidx.activity.compose.LocalOnBackPressedDispatcherOwner.current
+                    androidx.compose.runtime.DisposableEffect(owner) {
+                        backDispatcher = owner?.onBackPressedDispatcher
+                        onDispose {}
+                    }
+                    SmartStudyApp(viewModel = vm)
+                }
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("dashboard_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            // Open Settings and edit fields.
+            composeTestRule.onNodeWithTag("topbar_settings_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("settings_screen").fetchSemanticsNodes().isNotEmpty() &&
+                    vm.settingsState.value != null
+            }
+            composeTestRule.onNodeWithTag("settings_screen")
+                .performScrollToNode(hasTestTag("settings_name_input"))
+            composeTestRule.onNodeWithTag("settings_name_input").performTextReplacement("Dirty Draft Name")
+            composeTestRule.onNodeWithTag("settings_screen")
+                .performScrollToNode(hasTestTag("settings_coaching_input"))
+            composeTestRule.onNodeWithTag("settings_coaching_input").performTextReplacement("Dirty Coaching")
+            assertTrue(vm.settingsState.value!!.isDirty)
+
+            // Unrelated Room profile emission must NOT overwrite Settings draft.
+            db.userProfileDao().insertOrUpdate(
+                baseProfile.copy(
+                    displayName = "Background Profile",
+                    schoolOrCoaching = "Background Coaching",
+                    dailyTargetHours = 8.0f,
+                    streakCurrent = 99,
+                    onboardingCompleted = true
+                )
+            )
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.uiSnapshotState.value.snapshot?.userProfile?.streakCurrent == 99
+            }
+            composeTestRule.onNodeWithTag("settings_name_input").assertTextContains("Dirty Draft Name")
+            composeTestRule.onNodeWithTag("settings_coaching_input").assertTextContains("Dirty Coaching")
+
+            // 1. Dirty Back press opens discard dialog; Keep Editing preserves draft.
+            composeTestRule.runOnUiThread { backDispatcher!!.onBackPressed() }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("settings_discard_dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("settings_discard_cancel_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("settings_discard_dialog").fetchSemanticsNodes().isEmpty()
+            }
+            composeTestRule.onNodeWithTag("settings_screen").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("settings_name_input").assertTextContains("Dirty Draft Name")
+
+            // 2. Dirty top-bar Analytics navigation confirms and lands on Analytics screen.
+            composeTestRule.onNodeWithTag("topbar_analytics_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("settings_discard_dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("settings_discard_confirm_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("analytics_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+            assertNull(vm.settingsState.value)
+
+            // 3. Re-enter Settings, dirty again, test bottom-nav Planner confirmation -> lands on Planner.
+            composeTestRule.onNodeWithTag("topbar_settings_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("settings_screen").fetchSemanticsNodes().isNotEmpty() &&
+                    vm.settingsState.value != null
+            }
+            composeTestRule.onNodeWithTag("settings_screen")
+                .performScrollToNode(hasTestTag("settings_name_input"))
+            composeTestRule.onNodeWithTag("settings_name_input").performTextReplacement("Leave To Planner")
+            composeTestRule.onNodeWithTag("nav_planner").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("settings_discard_dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("settings_discard_confirm_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("planner_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+            assertNull(vm.settingsState.value)
+
+            // 4. Re-enter Settings, dirty again, Back Confirm navigates to Dashboard.
+            composeTestRule.onNodeWithTag("topbar_settings_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("settings_screen").fetchSemanticsNodes().isNotEmpty() &&
+                    vm.settingsState.value != null
+            }
+            composeTestRule.onNodeWithTag("settings_screen")
+                .performScrollToNode(hasTestTag("settings_name_input"))
+            composeTestRule.onNodeWithTag("settings_name_input").performTextReplacement("Leave To Dashboard")
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.settingsState.value?.draft?.displayName == "Leave To Dashboard" &&
+                    vm.settingsState.value?.isDirty == true
+            }
+            composeTestRule.waitForIdle()
+            composeTestRule.runOnUiThread { backDispatcher!!.onBackPressed() }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("settings_discard_dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("settings_discard_confirm_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("dashboard_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+            assertNull(vm.settingsState.value)
+        } finally {
+            store.clear()
+        }
+    }
+
+    @Test
+    fun settingsScreen_blocksNavWhileSavingShowsSnackbarAfterCommitAndHandlesValidation() = runBlocking {
+        val db = createDatabase()
+        val today = LocalDate.now().toString()
+        seedDataset(db = db, tag = "SettingsUiSaveFlow", today = today)
+        val baseProfile = db.userProfileDao().getProfile()!!
+        db.userProfileDao().insertOrUpdate(
+            baseProfile.copy(
+                displayName = "Initial Student",
+                schoolOrCoaching = "Initial Coaching",
+                dailyTargetHours = 6.5f,
+                onboardingCompleted = true
+            )
+        )
+        val ioDispatcher = GateableIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (vm, store) = createViewModel(repository = repository)
+        var backDispatcher: androidx.activity.OnBackPressedDispatcher? = null
+
+        try {
+            composeTestRule.setContent {
+                MyApplicationTheme {
+                    val owner = androidx.activity.compose.LocalOnBackPressedDispatcherOwner.current
+                    androidx.compose.runtime.DisposableEffect(owner) {
+                        backDispatcher = owner?.onBackPressedDispatcher
+                        onDispose {}
+                    }
+                    SmartStudyApp(viewModel = vm)
+                }
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("dashboard_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            composeTestRule.onNodeWithTag("topbar_settings_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("settings_screen").fetchSemanticsNodes().isNotEmpty() &&
+                    vm.settingsState.value != null
+            }
+
+            // 1. Validation: blank name and coaching display settings_validation_errors without writing to Room.
+            composeTestRule.onNodeWithTag("settings_screen")
+                .performScrollToNode(hasTestTag("settings_name_input"))
+            composeTestRule.onNodeWithTag("settings_name_input").performTextReplacement("   ")
+            composeTestRule.onNodeWithTag("settings_screen")
+                .performScrollToNode(hasTestTag("settings_coaching_input"))
+            composeTestRule.onNodeWithTag("settings_coaching_input").performTextReplacement("   ")
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.settingsState.value?.draft?.schoolOrCoaching == "   "
+            }
+            composeTestRule.onNodeWithTag("settings_screen")
+                .performScrollToNode(hasTestTag("save_profile_button"))
+            composeTestRule.onNodeWithTag("save_profile_button")
+                .performScrollTo()
+                .assertIsDisplayed()
+                .performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.settingsState.value?.validationErrors?.isNotEmpty() == true &&
+                    composeTestRule.onAllNodesWithTag("settings_validation_errors").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("settings_validation_errors").assertIsDisplayed()
+            assertEquals("Initial Student", db.userProfileDao().getProfile()!!.displayName)
+            assertEquals(0L, vm.settingsSavedEvent.value)
+
+            // 2. Valid edit with paused IO -> Back & nav blocked, saving indicator visible, no premature snackbar.
+            composeTestRule.onNodeWithTag("settings_screen")
+                .performScrollToNode(hasTestTag("settings_name_input"))
+            composeTestRule.onNodeWithTag("settings_name_input").performTextReplacement("Confirmed Student")
+            composeTestRule.onNodeWithTag("settings_screen")
+                .performScrollToNode(hasTestTag("settings_coaching_input"))
+            composeTestRule.onNodeWithTag("settings_coaching_input").performTextReplacement("Allen Kota")
+
+            val enteredSave = CompletableDeferred<Unit>()
+            val releaseSave = CompletableDeferred<Unit>()
+            ioDispatcher.gateOnNextDispatch = enteredSave to releaseSave
+
+            composeTestRule.onNodeWithTag("settings_screen")
+                .performScrollToNode(hasTestTag("save_profile_button"))
+            composeTestRule.onNodeWithTag("save_profile_button")
+                .performScrollTo()
+                .assertIsDisplayed()
+                .performClick()
+            withTimeout(5_000L) { enteredSave.await() }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("settings_saving_indicator").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("save_profile_button").assertIsNotEnabled()
+            composeTestRule.onNodeWithTag("settings_name_input").assertIsNotEnabled()
+            composeTestRule.onNodeWithTag("settings_coaching_input").assertIsNotEnabled()
+            composeTestRule.onAllNodesWithText("Profile changes saved.").assertCountEquals(0)
+
+            // Back and tab switches are blocked while saving.
+            composeTestRule.runOnUiThread { backDispatcher!!.onBackPressed() }
+            composeTestRule.onNodeWithTag("topbar_analytics_button").performClick()
+            composeTestRule.onNodeWithTag("nav_planner").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("settings_screen").assertIsDisplayed()
+            composeTestRule.onAllNodesWithTag("settings_discard_dialog").assertCountEquals(0)
+
+            // Release save -> snackbar appears strictly after confirmed Room persistence.
+            releaseSave.complete(Unit)
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithText("Profile changes saved.").fetchSemanticsNodes().isNotEmpty()
+            }
+            assertEquals("Confirmed Student", db.userProfileDao().getProfile()!!.displayName)
+            assertEquals("Allen Kota", db.userProfileDao().getProfile()!!.schoolOrCoaching)
+            assertEquals(1L, vm.settingsSavedEvent.value)
+            assertFalse(vm.settingsState.value!!.isDirty)
+        } finally {
+            ioDispatcher.gateOnNextDispatch = null
+            store.clear()
+        }
+    }
+
+    @Test
+    fun settingsScreen_resetOnboardingConfirmsWhenDirtyAndKeepsDraftWhenResetFails() = runBlocking {
+        val db = createDatabase()
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        val today = LocalDate.now().toString()
+        seedDataset(db = db, tag = "SettingsUiReset", today = today)
+        val baseProfile = db.userProfileDao().getProfile()!!
+        db.userProfileDao().insertOrUpdate(
+            baseProfile.copy(
+                displayName = "Keep Name",
+                schoolOrCoaching = "Keep Coaching",
+                dailyTargetHours = 6.5f,
+                onboardingCompleted = true
+            )
+        )
+        val (vm, store) = createViewModel(repository = StudyRepository(db))
+
+        try {
+            composeTestRule.setContent {
+                MyApplicationTheme {
+                    SmartStudyApp(viewModel = vm)
+                }
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("dashboard_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            composeTestRule.onNodeWithTag("topbar_settings_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("settings_screen").fetchSemanticsNodes().isNotEmpty() &&
+                    vm.settingsState.value != null
+            }
+
+            composeTestRule.onNodeWithTag("settings_screen")
+                .performScrollToNode(hasTestTag("settings_name_input"))
+            composeTestRule.onNodeWithTag("settings_name_input").performTextReplacement("Dirty Before Reset")
+
+            // Clicking Re-run Onboarding while dirty requires confirmation.
+            composeTestRule.onNodeWithTag("settings_screen")
+                .performScrollToNode(hasTestTag("reset_onboarding_button"))
+            composeTestRule.onNodeWithTag("reset_onboarding_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("settings_discard_dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            // If reset is rejected (import active), draft must remain intact!
+            val importSession = coordinator.beginImport() as ImportBeginResult.Acquired
+            try {
+                composeTestRule.onNodeWithTag("settings_discard_confirm_button").performClick()
+                composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                    Shadows.shadowOf(Looper.getMainLooper()).idle()
+                    vm.settingsState.value?.persistenceError != null
+                }
+            } finally {
+                coordinator.endImportAfterFailureOrCancellation(importSession.session)
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.versionedSnapshotState.value is VersionedSnapshotState.Ready
+            }
+            assertEquals("Dirty Before Reset", vm.settingsState.value?.draft?.displayName)
+            assertTrue(db.userProfileDao().getProfile()!!.onboardingCompleted)
+
+            // Confirming reset when healthy navigates to Onboarding and clears the Settings draft.
+            val dismissNodes = composeTestRule.onAllNodesWithText("Dismiss").fetchSemanticsNodes()
+            if (dismissNodes.isNotEmpty()) {
+                composeTestRule.onNodeWithText("Dismiss").performClick()
+                composeTestRule.waitForIdle()
+            }
+            composeTestRule.onNodeWithTag("settings_screen")
+                .performScrollToNode(hasTestTag("reset_onboarding_button"))
+            composeTestRule.onNodeWithTag("reset_onboarding_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("settings_discard_dialog").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("settings_discard_confirm_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("onboarding_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+            assertNull(vm.settingsState.value)
+            assertFalse(db.userProfileDao().getProfile()!!.onboardingCompleted)
+        } finally {
+            store.clear()
+        }
+    }
+
+    @Test
+    fun settingsScreen_invalidatedSessionShowsReloadLatestAndImportLaunchClearsDraftAndKeys() = runBlocking {
+        val db = createDatabase()
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        val today = LocalDate.now().toString()
+        seedDataset(db = db, tag = "SettingsUiStale", today = today)
+        val baseProfile = db.userProfileDao().getProfile()!!
+        db.userProfileDao().insertOrUpdate(
+            baseProfile.copy(
+                displayName = "Original Student",
+                schoolOrCoaching = "Original Coaching",
+                dailyTargetHours = 6.5f,
+                onboardingCompleted = true
+            )
+        )
+        val savedState = SavedStateHandle()
+        val (vm, store) = createViewModel(repository = StudyRepository(db), savedStateHandle = savedState)
+
+        try {
+            composeTestRule.setContent {
+                MyApplicationTheme {
+                    SmartStudyApp(viewModel = vm)
+                }
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("dashboard_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            composeTestRule.onNodeWithTag("topbar_settings_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("settings_screen").fetchSemanticsNodes().isNotEmpty() &&
+                    vm.settingsState.value != null
+            }
+            composeTestRule.onNodeWithTag("settings_screen")
+                .performScrollToNode(hasTestTag("settings_name_input"))
+            composeTestRule.onNodeWithTag("settings_name_input").performTextReplacement("Stale UI Draft")
+
+            // Advance dataset generation to 1.
+            val commitSession = coordinator.beginImport() as ImportBeginResult.Acquired
+            coordinator.activateImportAndRunTransaction(db, commitSession.session) {
+                db.userProfileDao().insertOrUpdate(
+                    baseProfile.copy(
+                        displayName = "Post-Import Name",
+                        schoolOrCoaching = "Post-Import Coaching",
+                        dailyTargetHours = 8.0f,
+                        onboardingCompleted = true
+                    )
+                )
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.uiSnapshotState.value.snapshot?.generation == 1L
+            }
+
+            // Saving triggers StaleGeneration and renders invalidated UI (Reload Latest, not Retry).
+            composeTestRule.onNodeWithTag("settings_screen")
+                .performScrollToNode(hasTestTag("save_profile_button"))
+            composeTestRule.onNodeWithTag("save_profile_button")
+                .performScrollTo()
+                .assertIsDisplayed()
+                .performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.settingsState.value?.isSessionInvalidated == true &&
+                    composeTestRule.onAllNodesWithTag("settings_reload_latest_button").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("settings_reload_latest_button")
+                .performScrollTo()
+                .assertIsDisplayed()
+            composeTestRule.onAllNodesWithTag("settings_retry_button").assertCountEquals(0)
+            composeTestRule.onNodeWithTag("save_profile_button")
+                .performScrollTo()
+                .assertIsNotEnabled()
+            composeTestRule.onNodeWithText("Session Outdated").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("settings_name_input").assertIsNotEnabled()
+
+            // Clicking Reload Latest discards stale draft and loads post-import profile.
+            composeTestRule.onNodeWithTag("settings_reload_latest_button")
+                .performScrollTo()
+                .performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.settingsState.value?.isSessionInvalidated == false &&
+                    vm.settingsState.value?.draft?.displayName == "Post-Import Name"
+            }
+            composeTestRule.onNodeWithTag("settings_screen")
+                .performScrollToNode(hasTestTag("settings_name_input"))
+            composeTestRule.onNodeWithTag("settings_name_input").assertTextContains("Post-Import Name")
+
+            // Import launch clears Settings draft state and removes all settings_* SavedStateHandle keys.
+            assertTrue(savedState.keys().any { it.startsWith("settings_") })
+            composeTestRule.runOnUiThread { assertTrue(vm.requestImportLaunch()) }
+            composeTestRule.waitForIdle()
+            assertNull(vm.settingsState.value)
+            assertTrue(
+                "Expected all settings_* SavedStateHandle keys removed",
+                savedState.keys().none { it.startsWith("settings_") }
+            )
+        } finally {
+            store.clear()
+        }
+    }
 }
