@@ -272,6 +272,11 @@ data class TasksFilterState(
         get() = selectedCategory != "ALL" || selectedSubjectId != null
 }
 
+data class SubjectsFilterState(
+    val selectedSubjectId: String? = null,
+    val selectedClassLevel: String = "ALL"
+)
+
 sealed class StudyImportUiState {
     data object Idle : StudyImportUiState()
 
@@ -307,6 +312,11 @@ sealed class StudyImportUiState {
 data class MutationRejectionNotice(
     val eventId: Long,
     val rejection: MutationResult.Rejected
+)
+
+data class ChapterUpdateErrorNotice(
+    val eventId: Long,
+    val message: String
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -358,6 +368,7 @@ class StudyViewModel internal constructor(
                         syncOnboardingStateWithReadySnapshot(state.snapshot)
                         syncSettingsStateWithReadySnapshot(state.snapshot)
                         pruneStaleTasksSubjectFilter(state.snapshot.subjects)
+                        syncSubjectsFilterWithSnapshot(state.snapshot)
                         if (previous != null && state.snapshot.generation > previous.generation) {
                             clearObsoletePreImportFailedChatState(state.snapshot.generation)
                         }
@@ -452,6 +463,11 @@ class StudyViewModel internal constructor(
 
     private val _tasksFilterState = MutableStateFlow(TasksFilterState())
     val tasksFilterState: StateFlow<TasksFilterState> = _tasksFilterState.asStateFlow()
+
+    private val subjectsFilterLock = Any()
+    private var pendingPostImportSubjectsResetGeneration: Long? = null
+    private val _subjectsFilterState = MutableStateFlow(SubjectsFilterState())
+    val subjectsFilterState: StateFlow<SubjectsFilterState> = _subjectsFilterState.asStateFlow()
 
     private val _taskDialogState = MutableStateFlow<TaskDialogState?>(null)
     val taskDialogState: StateFlow<TaskDialogState?> = _taskDialogState.asStateFlow()
@@ -571,6 +587,10 @@ class StudyViewModel internal constructor(
     private val _mutationRejectionNotice = MutableStateFlow<MutationRejectionNotice?>(null)
     val mutationRejectionNotice: StateFlow<MutationRejectionNotice?> = _mutationRejectionNotice.asStateFlow()
 
+    private val chapterUpdateErrorSeq = AtomicLong(0L)
+    private val _chapterUpdateErrorNotice = MutableStateFlow<ChapterUpdateErrorNotice?>(null)
+    val chapterUpdateErrorNotice: StateFlow<ChapterUpdateErrorNotice?> = _chapterUpdateErrorNotice.asStateFlow()
+
     private val pomodoroImportLock = Any()
     private val chatStateLock = Any()
     private val importAdmissionActive = AtomicBoolean(false)
@@ -638,6 +658,7 @@ class StudyViewModel internal constructor(
         restoreSettingsFromSavedState()
         restoreSelectedDateFromSavedState()
         restoreTasksFilterFromSavedState()
+        restoreSubjectsFilterFromSavedState()
         if (autoInitialize) {
             ensureStartupInitialized()
         }
@@ -781,6 +802,19 @@ class StudyViewModel internal constructor(
         }
     }
 
+    private fun publishChapterUpdateError(message: String) {
+        _chapterUpdateErrorNotice.value = ChapterUpdateErrorNotice(
+            eventId = chapterUpdateErrorSeq.incrementAndGet(),
+            message = message
+        )
+    }
+
+    fun acknowledgeChapterUpdateError(eventId: Long) {
+        _chapterUpdateErrorNotice.update { current ->
+            if (current?.eventId == eventId) null else current
+        }
+    }
+
     private fun recordMutationOutcome(result: MutationResult<*>) {
         when (result) {
             is MutationResult.Success -> _lastMutationRejection.value = null
@@ -913,6 +947,149 @@ class StudyViewModel internal constructor(
             selectedCategory = safeCategory,
             selectedSubjectId = safeSubject
         )
+    }
+
+    fun setSubjectsFilterSubject(subjectId: String?) {
+        synchronized(subjectsFilterLock) {
+            if (pendingPostImportSubjectsResetGeneration != null ||
+                versionedSnapshotState.value is VersionedSnapshotState.SuppressedImportInProgress
+            ) {
+                return
+            }
+            val trimmed = subjectId?.trim()?.takeIf { it.isNotEmpty() }
+            val knownSubjects = _lastValidSnapshot.value?.subjects
+            val safeSubjectId = when {
+                knownSubjects == null -> trimmed
+                knownSubjects.isEmpty() -> null
+                trimmed == null -> knownSubjects.first().id
+                knownSubjects.any { it.id == trimmed } -> trimmed
+                else -> return
+            }
+            val next = _subjectsFilterState.value.copy(selectedSubjectId = safeSubjectId)
+            _subjectsFilterState.value = next
+            persistSubjectsFilterStateLocked(next)
+        }
+    }
+
+    fun setSubjectsClassLevelFilter(classLevel: String) {
+        synchronized(subjectsFilterLock) {
+            if (pendingPostImportSubjectsResetGeneration != null ||
+                versionedSnapshotState.value is VersionedSnapshotState.SuppressedImportInProgress
+            ) {
+                return
+            }
+            val normalized = classLevel.trim().uppercase()
+            val safeClass = if (normalized in ALLOWED_SUBJECT_CLASS_LEVELS) normalized else "ALL"
+            val next = _subjectsFilterState.value.copy(selectedClassLevel = safeClass)
+            _subjectsFilterState.value = next
+            persistSubjectsFilterStateLocked(next)
+        }
+    }
+
+    fun clearSubjectsClassLevelFilter() {
+        setSubjectsClassLevelFilter("ALL")
+    }
+
+    private fun syncSubjectsFilterWithSnapshot(snapshot: VersionedStudySnapshot) {
+        synchronized(subjectsFilterLock) {
+            val pendingGen = pendingPostImportSubjectsResetGeneration
+            if (pendingGen != null) {
+                if (snapshot.generation < pendingGen) {
+                    return
+                }
+                pendingPostImportSubjectsResetGeneration = null
+                val imported = SubjectsFilterState(
+                    selectedSubjectId = snapshot.subjects.firstOrNull()?.id,
+                    selectedClassLevel = "ALL"
+                )
+                _subjectsFilterState.value = imported
+                persistSubjectsFilterStateLocked(imported)
+                return
+            }
+            val current = _subjectsFilterState.value
+            val resolved = resolveSubjectsFilter(current, snapshot.subjects)
+            if (resolved != current) {
+                _subjectsFilterState.value = resolved
+                persistSubjectsFilterStateLocked(resolved)
+            }
+        }
+    }
+
+    private fun resetSubjectsFilterState(committedGeneration: Long? = null) {
+        synchronized(subjectsFilterLock) {
+            val lastSnapshot = _lastValidSnapshot.value
+            if (committedGeneration != null &&
+                lastSnapshot != null &&
+                lastSnapshot.generation >= committedGeneration
+            ) {
+                pendingPostImportSubjectsResetGeneration = null
+                val next = SubjectsFilterState(
+                    selectedSubjectId = lastSnapshot.subjects.firstOrNull()?.id,
+                    selectedClassLevel = "ALL"
+                )
+                _subjectsFilterState.value = next
+                persistSubjectsFilterStateLocked(next)
+            } else {
+                pendingPostImportSubjectsResetGeneration = committedGeneration
+                val cleared = SubjectsFilterState()
+                _subjectsFilterState.value = cleared
+                persistSubjectsFilterStateLocked(cleared)
+            }
+        }
+    }
+
+    private fun persistSubjectsFilterStateLocked(state: SubjectsFilterState) {
+        val subjectId = state.selectedSubjectId
+        if (subjectId == null) {
+            savedStateHandle.remove<String>(KEY_SUBJECTS_FILTER_SUBJECT_ID)
+        } else {
+            savedStateHandle[KEY_SUBJECTS_FILTER_SUBJECT_ID] = subjectId
+        }
+        if (state.selectedClassLevel == "ALL") {
+            savedStateHandle.remove<String>(KEY_SUBJECTS_FILTER_CLASS_LEVEL)
+        } else {
+            savedStateHandle[KEY_SUBJECTS_FILTER_CLASS_LEVEL] = state.selectedClassLevel
+        }
+    }
+
+    private fun restoreSubjectsFilterFromSavedState() {
+        synchronized(subjectsFilterLock) {
+            val storedSubject = savedStateHandle.get<String>(KEY_SUBJECTS_FILTER_SUBJECT_ID)
+            val trimmedSubject = storedSubject?.trim()
+            val safeSubject = if (!trimmedSubject.isNullOrEmpty()) {
+                if (trimmedSubject != storedSubject) {
+                    savedStateHandle[KEY_SUBJECTS_FILTER_SUBJECT_ID] = trimmedSubject
+                }
+                trimmedSubject
+            } else {
+                if (storedSubject != null) {
+                    savedStateHandle.remove<String>(KEY_SUBJECTS_FILTER_SUBJECT_ID)
+                }
+                null
+            }
+
+            val storedClass = savedStateHandle.get<String>(KEY_SUBJECTS_FILTER_CLASS_LEVEL)
+            val normalizedClass = storedClass?.trim()?.uppercase()
+            val safeClass = if (normalizedClass != null &&
+                normalizedClass in ALLOWED_SUBJECT_CLASS_LEVELS &&
+                normalizedClass != "ALL"
+            ) {
+                if (normalizedClass != storedClass) {
+                    savedStateHandle[KEY_SUBJECTS_FILTER_CLASS_LEVEL] = normalizedClass
+                }
+                normalizedClass
+            } else {
+                if (storedClass != null) {
+                    savedStateHandle.remove<String>(KEY_SUBJECTS_FILTER_CLASS_LEVEL)
+                }
+                "ALL"
+            }
+
+            _subjectsFilterState.value = SubjectsFilterState(
+                selectedSubjectId = safeSubject,
+                selectedClassLevel = safeClass
+            )
+        }
     }
 
     fun openCreateTaskDialog(
@@ -3309,13 +3486,31 @@ class StudyViewModel internal constructor(
         confidence: Int,
         expectedGeneration: Long
     ) {
+        val normalizedStatus = newStatus.trim().uppercase()
+        if (normalizedStatus !in ALLOWED_CHAPTER_STATUSES) return
+        val clampedConfidence = confidence.coerceIn(1, 5)
         val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
         val capturedGeneration = readySnapshot.generation
         viewModelScope.launch {
-            val updated = chapter.copy(status = newStatus, confidenceLevel = confidence)
-            recordMutationOutcome(
-                repository.updateChapterStatus(updated, expectedGeneration = capturedGeneration)
-            )
+            try {
+                val updated = chapter.copy(
+                    status = normalizedStatus,
+                    confidenceLevel = clampedConfidence
+                )
+                recordMutationOutcome(
+                    repository.updateChapterStatus(updated, expectedGeneration = capturedGeneration)
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (isFatalJvmError(t)) throw t
+                try {
+                    android.util.Log.w("StudyViewModel", "Chapter progress update failed", t)
+                } catch (_: RuntimeException) {
+                    // Safe fallback when android.util.Log is unmocked in JVM tests
+                }
+                publishChapterUpdateError("Couldn't save chapter progress. Please try again.")
+            }
         }
     }
 
@@ -4253,7 +4448,7 @@ class StudyViewModel internal constructor(
         }
     }
 
-    private fun clearTransientUiStateAfterImport() {
+    private fun clearTransientUiStateAfterImport(committedGeneration: Long? = null) {
         synchronized(chatStateLock) {
             resetAiChatStateLocked()
         }
@@ -4267,10 +4462,12 @@ class StudyViewModel internal constructor(
         _exportResult.value = null
         _lastMutationRejection.value = null
         _mutationRejectionNotice.value = null
+        _chapterUpdateErrorNotice.value = null
         val today = LocalDate.now().toString()
         _todayDate.value = today
         updateSelectedDateState(today)
         clearTasksFilters()
+        resetSubjectsFilterState(committedGeneration = committedGeneration)
         _selectedSlotTime.value = TaskPlannerManager.defaultDynamicTime()
     }
 
@@ -4565,7 +4762,7 @@ class StudyViewModel internal constructor(
             }
         } catch (ce: CancellationException) {
             if (!isCleared.get()) {
-                clearTransientUiStateAfterImport()
+                clearTransientUiStateAfterImport(committedGeneration = executeResult.resultingGeneration)
                 _importUiState.value = StudyImportUiState.Succeeded(
                     resultingGeneration = executeResult.resultingGeneration,
                     importedCounts = executeResult.importedCounts,
@@ -4586,7 +4783,7 @@ class StudyViewModel internal constructor(
             }
         }
         if (!isCleared.get()) {
-            clearTransientUiStateAfterImport()
+            clearTransientUiStateAfterImport(committedGeneration = executeResult.resultingGeneration)
             _importUiState.value = StudyImportUiState.Succeeded(
                 resultingGeneration = executeResult.resultingGeneration,
                 importedCounts = executeResult.importedCounts,
@@ -4673,7 +4870,7 @@ class StudyViewModel internal constructor(
                             repository.readVersionedSnapshot()
                         } catch (snapCe: CancellationException) {
                             if (!isCleared.get()) {
-                                clearTransientUiStateAfterImport()
+                                clearTransientUiStateAfterImport(committedGeneration = committedSuccess.resultingGeneration)
                                 _importUiState.value = StudyImportUiState.Succeeded(
                                     resultingGeneration = committedSuccess.resultingGeneration,
                                     importedCounts = committedSuccess.importedCounts,
@@ -4694,7 +4891,7 @@ class StudyViewModel internal constructor(
                             }
                         }
                         if (!isCleared.get()) {
-                            clearTransientUiStateAfterImport()
+                            clearTransientUiStateAfterImport(committedGeneration = committedSuccess.resultingGeneration)
                             _importUiState.value = StudyImportUiState.Succeeded(
                                 resultingGeneration = committedSuccess.resultingGeneration,
                                 importedCounts = committedSuccess.importedCounts,
@@ -5287,6 +5484,17 @@ class StudyViewModel internal constructor(
         private val ALLOWED_TASKS_FILTER_CATEGORIES =
             setOf("ALL") + TaskPlannerManager.ALLOWED_TASK_TYPES
 
+        private const val KEY_SUBJECTS_FILTER_SUBJECT_ID = "subjects_filter_subject_id"
+        private const val KEY_SUBJECTS_FILTER_CLASS_LEVEL = "subjects_filter_class_level"
+        private val ALLOWED_SUBJECT_CLASS_LEVELS = setOf("ALL", "11", "12")
+        internal val ALLOWED_CHAPTER_STATUSES = setOf(
+            "NOT_STARTED",
+            "THEORY_IN_PROGRESS",
+            "PRACTICE_PENDING",
+            "REVISION_PENDING",
+            "MASTERED"
+        )
+
         internal fun ceilMillisToSeconds(remainingMs: Long): Int {
             if (remainingMs <= 0L) return 0
             return ((remainingMs + 999L) / 1000L).toInt()
@@ -5328,6 +5536,24 @@ class StudyViewModel internal constructor(
             } else {
                 state
             }
+        }
+
+        internal fun resolveSubjectsFilter(
+            state: SubjectsFilterState,
+            subjects: List<SubjectEntity>
+        ): SubjectsFilterState {
+            val trimmedClass = state.selectedClassLevel.trim().uppercase()
+            val safeClass = if (trimmedClass in ALLOWED_SUBJECT_CLASS_LEVELS) trimmedClass else "ALL"
+            val trimmedSubject = state.selectedSubjectId?.trim()?.takeIf { it.isNotEmpty() }
+            val safeSubject = when {
+                subjects.isEmpty() -> null
+                trimmedSubject != null && subjects.any { it.id == trimmedSubject } -> trimmedSubject
+                else -> subjects.first().id
+            }
+            return SubjectsFilterState(
+                selectedSubjectId = safeSubject,
+                selectedClassLevel = safeClass
+            )
         }
 
         internal fun filterAndSortTasksForDate(

@@ -6965,4 +6965,373 @@ class StartupRecoveryViewModelTest {
             Dispatchers.resetMain()
         }
     }
+
+    @Test
+    fun subjectsFilter_persistsRestoresHandlesCorruptKeysPrunesAndResetsOnImport(): Unit = runBlocking {
+        val db = createDatabase()
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        val today = LocalDate.now()
+        seedUnreconciledDataset(db, tag = "SubjectsFilterPersist", today = today)
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val sharedHandle = SavedStateHandle()
+        val store1 = ViewModelStore()
+        val store2 = ViewModelStore()
+        val store3 = ViewModelStore()
+        val store4 = ViewModelStore()
+        var collectJob1: Job? = null
+        var collectJob2: Job? = null
+        var collectJob3: Job? = null
+        var collectJob4: Job? = null
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        CleanupTestSafDocumentsProvider.reset()
+        val providerInfo = ProviderInfo().apply {
+            authority = CLEANUP_TEST_SAF_AUTHORITY
+            packageName = context.packageName
+            name = CleanupTestSafDocumentsProvider::class.java.name
+            exported = true
+            grantUriPermissions = true
+            readPermission = android.Manifest.permission.MANAGE_DOCUMENTS
+            writePermission = android.Manifest.permission.MANAGE_DOCUMENTS
+        }
+        Robolectric.buildContentProvider(CleanupTestSafDocumentsProvider::class.java).create(providerInfo)
+        Shadows.shadowOf(context.packageManager).addResolveInfoForIntent(
+            Intent(DocumentsContract.PROVIDER_INTERFACE),
+            ResolveInfo().apply { this.providerInfo = providerInfo }
+        )
+
+        fun buildBackupJsonWithTwoSubjects(displayName: String): String {
+            val todayStr = today.toString()
+            val doc = StudyDataExportDocument(
+                formatVersion = 1,
+                formatId = StudyDataExportDocument.FORMAT_ID,
+                exportedAt = "2026-12-01T10:00:00Z",
+                exportedAtEpochMillis = 1_796_119_200_000L,
+                roomSchemaVersion = 2,
+                recordCounts = ExportRecordCounts(1, 2, 2, 1, 1, 1, 1),
+                data = ExportTablesData(
+                    userProfiles = listOf(
+                        ExportUserProfile(
+                            id = 1L,
+                            displayName = displayName,
+                            grade = "12",
+                            stream = "PCM",
+                            targetExams = "JEE_MAIN",
+                            targetYear = 2027,
+                            schoolOrCoaching = "Allen",
+                            dailyTargetHours = 8.0f,
+                            productiveTimeSlots = "MORNING",
+                            breakPreferenceMinutes = 15,
+                            streakCurrent = 3,
+                            streakLongest = 5,
+                            lastActiveDate = todayStr,
+                            onboardingCompleted = true
+                        )
+                    ),
+                    // Intentionally put "imported_first" before "physics" so stale pre-import
+                    // "physics" would wrongly stick if reset ran before the new snapshot arrived.
+                    subjects = listOf(
+                        ExportSubject("imported_first", "Imported First", "#10B981", "book", 1, 0, 5),
+                        ExportSubject("physics", "Physics", "#3B82F6", "bolt", 1, 0, 4)
+                    ),
+                    chapters = listOf(
+                        ExportChapter("ch_imp_1", "imported_first", "Genetics", "12", "HIGH", "NOT_STARTED", 3, ""),
+                        ExportChapter("ch_phys_1", "physics", "Electrostatics", "12", "HIGH", "NOT_STARTED", 3, "")
+                    ),
+                    tasks = listOf(
+                        ExportTask(
+                            id = 1L,
+                            subjectId = "imported_first",
+                            chapterId = "ch_imp_1",
+                            title = "Imported Task",
+                            description = "",
+                            taskType = "THEORY",
+                            priority = "HIGH",
+                            status = "PENDING",
+                            scheduledDate = todayStr,
+                            scheduledStartTime = "10:00",
+                            estimatedMinutes = 45,
+                            actualMinutesSpent = 0,
+                            isBacklog = false,
+                            backlogReferenceId = null,
+                            createdAt = 1_000L,
+                            completedAt = null
+                        )
+                    ),
+                    backlogs = listOf(
+                        ExportBacklog("bl1", "imported_first", "Genetics", "DNA", "HIGH", "MODERATE", 2.0f, 0f, "UNRESOLVED", null, "MISSED_DEADLINE", 2_000L)
+                    ),
+                    studyLogs = listOf(ExportStudyLog(1L, 1L, "imported_first", 30, todayStr, 3_000L)),
+                    chatMessages = listOf(ExportChatMessage(1L, "user", "Explain genetics", 4_000L))
+                )
+            )
+            return Moshi.Builder().build().adapter(StudyDataExportDocument::class.java).serializeNulls().toJson(doc)
+        }
+
+        try {
+            // 1. Seed a second subject so we verify non-first persistence & physics-specific reset.
+            db.subjectDao().insertAll(
+                listOf(
+                    SubjectEntity("physics", "Physics", "#3B82F6", "bolt", 5, 0, 4)
+                )
+            )
+            val vm1 = createViewModel(store1, repository, autoInitialize = false, savedStateHandle = sharedHandle)
+            collectJob1 = launch(start = CoroutineStart.UNDISPATCHED) { vm1.uiSnapshotState.collect {} }
+            awaitMainUntil {
+                vm1.uiSnapshotState.value.snapshot?.subjects?.any { it.id == "physics" } == true
+            }
+
+            vm1.setSubjectsFilterSubject("physics")
+            vm1.setSubjectsClassLevelFilter("12")
+            assertEquals("physics", vm1.subjectsFilterState.value.selectedSubjectId)
+            assertEquals("12", vm1.subjectsFilterState.value.selectedClassLevel)
+            assertEquals("physics", sharedHandle.get<String>("subjects_filter_subject_id"))
+            assertEquals("12", sharedHandle.get<String>("subjects_filter_class_level"))
+
+            // Unknown subject ID is ignored while a ready snapshot is known.
+            vm1.setSubjectsFilterSubject("does_not_exist")
+            assertEquals("physics", vm1.subjectsFilterState.value.selectedSubjectId)
+            assertEquals("physics", sharedHandle.get<String>("subjects_filter_subject_id"))
+
+            collectJob1.cancelAndJoin()
+            collectJob1 = null
+
+            // 2. Recreate ViewModel with shared SavedStateHandle -> subject & class survive.
+            val vm2 = createViewModel(store2, repository, autoInitialize = false, savedStateHandle = sharedHandle)
+            collectJob2 = launch(start = CoroutineStart.UNDISPATCHED) { vm2.uiSnapshotState.collect {} }
+            awaitMainUntil { vm2.versionedSnapshotState.value is VersionedSnapshotState.Ready }
+            assertEquals("physics", vm2.subjectsFilterState.value.selectedSubjectId)
+            assertEquals("12", vm2.subjectsFilterState.value.selectedClassLevel)
+
+            // 3. Writes during SuppressedImportInProgress are ignored without corrupting state.
+            val firstSubjectId = vm2.uiSnapshotState.value.snapshot!!.subjects.first().id
+            val beginResult = coordinator.beginImport() as ImportBeginResult.Acquired
+            awaitMainUntil {
+                vm2.versionedSnapshotState.value is VersionedSnapshotState.SuppressedImportInProgress
+            }
+            vm2.setSubjectsFilterSubject(firstSubjectId)
+            vm2.setSubjectsClassLevelFilter("11")
+            assertEquals("physics", vm2.subjectsFilterState.value.selectedSubjectId)
+            assertEquals("12", vm2.subjectsFilterState.value.selectedClassLevel)
+            coordinator.endImportAfterFailureOrCancellation(beginResult.session)
+            awaitMainUntil { vm2.versionedSnapshotState.value is VersionedSnapshotState.Ready }
+
+            // 4. Import-ordering regression: backup contains ["imported_first", "physics"].
+            // Pre-import selection was "physics" + "12". Post-import MUST resolve to "imported_first" + "ALL".
+            val backupUri = CleanupTestSafDocumentsProvider.putImmediateDocument(
+                docId = "phase3b5_import_order",
+                displayName = "phase3b5_order.json",
+                content = buildBackupJsonWithTwoSubjects("Phase3B5 Import").toByteArray(Charsets.UTF_8)
+            )
+            assertTrue(vm2.requestImportLaunch())
+            vm2.stageImportFromUri(backupUri)
+            awaitMainUntil {
+                vm2.importUiState.value is StudyImportUiState.PreviewReady ||
+                    vm2.importUiState.value is StudyImportUiState.Error
+            }
+            val stagedState = vm2.importUiState.value
+            assertTrue(
+                "Expected PreviewReady but got $stagedState",
+                stagedState is StudyImportUiState.PreviewReady
+            )
+            val currentGen = (vm2.versionedSnapshotState.value as VersionedSnapshotState.Ready).snapshot.generation
+            vm2.confirmStagedImport(expectedGeneration = currentGen)
+            awaitMainUntil {
+                vm2.importUiState.value is StudyImportUiState.Succeeded &&
+                    vm2.uiSnapshotState.value.snapshot?.subjects?.map { it.id } == listOf("imported_first", "physics")
+            }
+            assertEquals("imported_first", vm2.subjectsFilterState.value.selectedSubjectId)
+            assertEquals("ALL", vm2.subjectsFilterState.value.selectedClassLevel)
+            assertEquals("imported_first", sharedHandle.get<String>("subjects_filter_subject_id"))
+            assertNull(sharedHandle.get<String>("subjects_filter_class_level"))
+
+            // 5. Deleting the currently selected subject during a live Ready snapshot falls back cleanly.
+            val delSession = coordinator.beginImport() as ImportBeginResult.Acquired
+            coordinator.activateImportAndRunTransaction(db, delSession.session) {
+                db.chapterDao().deleteAll()
+                db.taskDao().deleteAll()
+                db.backlogDao().deleteAll()
+                db.studyLogDao().deleteAll()
+                db.subjectDao().deleteAll()
+                db.subjectDao().insertAll(
+                    listOf(
+                        SubjectEntity("remaining_sub", "Remaining Subject", "#123456", "book", 2, 0, 3)
+                    )
+                )
+            }
+            awaitMainUntil {
+                vm2.uiSnapshotState.value.snapshot?.subjects?.singleOrNull()?.id == "remaining_sub"
+            }
+            assertEquals("remaining_sub", vm2.subjectsFilterState.value.selectedSubjectId)
+            assertEquals("remaining_sub", sharedHandle.get<String>("subjects_filter_subject_id"))
+            collectJob2.cancelAndJoin()
+            collectJob2 = null
+
+            // 6. Corrupted SavedStateHandle values are normalized or cleaned safely.
+            val normalizedHandle = SavedStateHandle(
+                mapOf(
+                    "subjects_filter_subject_id" to "  remaining_sub  ",
+                    "subjects_filter_class_level" to " 11 "
+                )
+            )
+            val vm3 = createViewModel(store3, repository, autoInitialize = false, savedStateHandle = normalizedHandle)
+            collectJob3 = launch(start = CoroutineStart.UNDISPATCHED) { vm3.uiSnapshotState.collect {} }
+            awaitMainUntil { vm3.versionedSnapshotState.value is VersionedSnapshotState.Ready }
+            assertEquals("remaining_sub", vm3.subjectsFilterState.value.selectedSubjectId)
+            assertEquals("11", vm3.subjectsFilterState.value.selectedClassLevel)
+            assertEquals("remaining_sub", normalizedHandle.get<String>("subjects_filter_subject_id"))
+            assertEquals("11", normalizedHandle.get<String>("subjects_filter_class_level"))
+            collectJob3.cancelAndJoin()
+            collectJob3 = null
+
+            val corruptHandle = SavedStateHandle(
+                mapOf(
+                    "subjects_filter_subject_id" to "   ",
+                    "subjects_filter_class_level" to "BOGUS"
+                )
+            )
+            val vm4 = createViewModel(store4, repository, autoInitialize = false, savedStateHandle = corruptHandle)
+            collectJob4 = launch(start = CoroutineStart.UNDISPATCHED) { vm4.uiSnapshotState.collect {} }
+            awaitMainUntil { vm4.versionedSnapshotState.value is VersionedSnapshotState.Ready }
+            assertEquals("remaining_sub", vm4.subjectsFilterState.value.selectedSubjectId)
+            assertEquals("ALL", vm4.subjectsFilterState.value.selectedClassLevel)
+            assertEquals("remaining_sub", corruptHandle.get<String>("subjects_filter_subject_id"))
+            assertNull(corruptHandle.get<String>("subjects_filter_class_level"))
+        } finally {
+            collectJob1?.cancelAndJoin()
+            collectJob2?.cancelAndJoin()
+            collectJob3?.cancelAndJoin()
+            collectJob4?.cancelAndJoin()
+            store1.clear()
+            store2.clear()
+            store3.clear()
+            store4.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun updateChapterProgress_validatesBoundsHandlesNonFatalFailureAndRethrowsCancellation(): Unit = runBlocking {
+        val db = createDatabase()
+        seedUnreconciledDataset(db, tag = "ChapterProgressGuard", today = LocalDate.now())
+        val subjectId = db.subjectDao().getAllSubjectsSync().first().id
+        val chapter = ChapterEntity(
+            id = "ch_guard_1",
+            subjectId = subjectId,
+            name = "Thermodynamics",
+            classLevel = "11",
+            weightageInTargetExam = "HIGH",
+            status = "NOT_STARTED",
+            confidenceLevel = 3,
+            keyFormulaSummary = "dU = dQ - dW"
+        )
+        db.chapterDao().insertAll(listOf(chapter))
+
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store1 = ViewModelStore()
+        val store2 = ViewModelStore()
+        var collectJob1: Job? = null
+        var collectJob2: Job? = null
+
+        try {
+            val vm = createViewModel(store1, repository, autoInitialize = false)
+            collectJob1 = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            awaitMainUntil {
+                vm.uiSnapshotState.value.snapshot?.chapters?.any { it.id == "ch_guard_1" } == true
+            }
+
+            // 1. Invalid status is ignored safely without mutating DB or emitting error.
+            vm.updateChapterProgress(chapter, "INVALID_STATUS", 4, expectedGeneration = 0L)
+            vm.updateChapterProgress(chapter, "MASTERED", 4, expectedGeneration = 99L)
+            val afterInvalid = db.chapterDao().getAllChaptersSync().first { it.id == "ch_guard_1" }
+            assertEquals("NOT_STARTED", afterInvalid.status)
+            assertEquals(3, afterInvalid.confidenceLevel)
+            assertNull(vm.chapterUpdateErrorNotice.value)
+
+            // 2. Confidence values below 1 and above 5 are clamped to [1, 5], status normalized.
+            vm.updateChapterProgress(chapter, " theory_in_progress ", 0, expectedGeneration = 0L)
+            awaitMainUntil {
+                vm.uiSnapshotState.value.snapshot?.chapters?.firstOrNull { it.id == "ch_guard_1" }?.let {
+                    it.status == "THEORY_IN_PROGRESS" && it.confidenceLevel == 1
+                } == true
+            }
+            val afterLowClamp = db.chapterDao().getAllChaptersSync().first { it.id == "ch_guard_1" }
+            assertEquals("THEORY_IN_PROGRESS", afterLowClamp.status)
+            assertEquals(1, afterLowClamp.confidenceLevel)
+
+            vm.updateChapterProgress(afterLowClamp, "PRACTICE_PENDING", 9, expectedGeneration = 0L)
+            awaitMainUntil {
+                vm.uiSnapshotState.value.snapshot?.chapters?.firstOrNull { it.id == "ch_guard_1" }?.let {
+                    it.status == "PRACTICE_PENDING" && it.confidenceLevel == 5
+                } == true
+            }
+            val afterHighClamp = db.chapterDao().getAllChaptersSync().first { it.id == "ch_guard_1" }
+            assertEquals("PRACTICE_PENDING", afterHighClamp.status)
+            assertEquals(5, afterHighClamp.confidenceLevel)
+
+            // 3. SQLite ABORT error emits one-shot chapterUpdateErrorNotice and does not crash.
+            db.openHelper.writableDatabase.execSQL(
+                "CREATE TRIGGER fail_chapter_update BEFORE UPDATE ON chapters BEGIN SELECT RAISE(ABORT, 'disk_full_chapter'); END"
+            )
+            vm.updateChapterProgress(afterHighClamp, "MASTERED", 4, expectedGeneration = 0L)
+            awaitMainUntil { vm.chapterUpdateErrorNotice.value != null }
+            db.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_chapter_update")
+
+            val notice = vm.chapterUpdateErrorNotice.value!!
+            assertEquals("Couldn't save chapter progress. Please try again.", notice.message)
+            val afterAbort = db.chapterDao().getAllChaptersSync().first { it.id == "ch_guard_1" }
+            assertEquals("PRACTICE_PENDING", afterAbort.status)
+            assertEquals(5, afterAbort.confidenceLevel)
+
+            // Wrong eventId does not clear the active notice; matching eventId clears it.
+            vm.acknowledgeChapterUpdateError(notice.eventId - 1L)
+            assertNotNull(vm.chapterUpdateErrorNotice.value)
+            vm.acknowledgeChapterUpdateError(notice.eventId)
+            assertNull(vm.chapterUpdateErrorNotice.value)
+
+            collectJob1.cancelAndJoin()
+            collectJob1 = null
+
+            // 4. CancellationException is not turned into a chapter update error notice.
+            val vmCancel = createViewModel(store2, repository, autoInitialize = false)
+            collectJob2 = launch(start = CoroutineStart.UNDISPATCHED) { vmCancel.uiSnapshotState.collect {} }
+            awaitMainUntil {
+                vmCancel.uiSnapshotState.value.snapshot?.chapters?.any { it.id == "ch_guard_1" } == true
+            }
+            val enteredCancel = CompletableDeferred<Unit>()
+            val releaseCancel = CompletableDeferred<Unit>()
+            val cancelBaseline = ioDispatcher.totalDispatches
+            ioDispatcher.onBeforeDispatch = { num ->
+                if (num == cancelBaseline + 1) {
+                    enteredCancel.complete(Unit)
+                    releaseCancel.await()
+                }
+            }
+            vmCancel.updateChapterProgress(afterHighClamp, "MASTERED", 4, expectedGeneration = 0L)
+            // Pump StandardTestDispatcher so viewModelScope.launch enters TrackingIoDispatcher.
+            awaitMainUntil { ioDispatcher.totalDispatches >= cancelBaseline + 1 }
+            withTimeout(5_000L) { enteredCancel.await() }
+            store2.clear()
+            releaseCancel.complete(Unit)
+            ioDispatcher.onBeforeDispatch = null
+            ioDispatcher.awaitNextDispatchCompleted()
+            assertNull(vmCancel.chapterUpdateErrorNotice.value)
+            val afterCancel = db.chapterDao().getAllChaptersSync().first { it.id == "ch_guard_1" }
+            assertEquals("PRACTICE_PENDING", afterCancel.status)
+            assertEquals(5, afterCancel.confidenceLevel)
+        } finally {
+            ioDispatcher.onBeforeDispatch = null
+            collectJob1?.cancelAndJoin()
+            collectJob2?.cancelAndJoin()
+            store1.clear()
+            store2.clear()
+            Dispatchers.resetMain()
+        }
+    }
 }

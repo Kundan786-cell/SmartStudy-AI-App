@@ -138,11 +138,13 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
     val settingsState by viewModel.settingsState.collectAsStateWithLifecycle()
     val settingsSavedEvent by viewModel.settingsSavedEvent.collectAsStateWithLifecycle()
     val tasksFilterState by viewModel.tasksFilterState.collectAsStateWithLifecycle()
+    val subjectsFilterState by viewModel.subjectsFilterState.collectAsStateWithLifecycle()
     val isExportingData by viewModel.isExportingData.collectAsStateWithLifecycle()
     val isExportPickerPending by viewModel.isExportPickerPending.collectAsStateWithLifecycle()
     val exportResult by viewModel.exportResult.collectAsStateWithLifecycle()
     val importUiState by viewModel.importUiState.collectAsStateWithLifecycle()
     val mutationRejectionNotice by viewModel.mutationRejectionNotice.collectAsStateWithLifecycle()
+    val chapterUpdateErrorNotice by viewModel.chapterUpdateErrorNotice.collectAsStateWithLifecycle()
     val isImportModalOrTransitionActive = isImportOwningModalUi(
         importUiState = importUiState,
         isImportInProgress = uiState.isImportInProgress
@@ -219,6 +221,17 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
             duration = SnackbarDuration.Short
         )
         viewModel.acknowledgeMutationRejectionNotice(notice.eventId)
+    }
+
+    LaunchedEffect(chapterUpdateErrorNotice?.eventId) {
+        val notice = chapterUpdateErrorNotice ?: return@LaunchedEffect
+        snackbarHostState.currentSnackbarData?.dismiss()
+        snackbarHostState.showSnackbar(
+            message = notice.message,
+            actionLabel = appContext.getString(R.string.snackbar_action_dismiss),
+            duration = SnackbarDuration.Short
+        )
+        viewModel.acknowledgeChapterUpdateError(notice.eventId)
     }
 
     // Suppress Pomodoro dialog cleanly whenever Import owns modal or transition UI (without cancelling paused timer state).
@@ -719,6 +732,10 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                 ScreenTab.SUBJECTS -> SubjectsScreen(
                     subjects = snapshot.subjects,
                     chapters = snapshot.chapters,
+                    selectedSubjectId = subjectsFilterState.selectedSubjectId,
+                    selectedClassLevel = subjectsFilterState.selectedClassLevel,
+                    onSelectSubject = { viewModel.setSubjectsFilterSubject(it) },
+                    onSelectClassLevel = { viewModel.setSubjectsClassLevelFilter(it) },
                     onUpdateChapterProgress = { chapter, status, conf ->
                         dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
                             viewModel.updateChapterProgress(

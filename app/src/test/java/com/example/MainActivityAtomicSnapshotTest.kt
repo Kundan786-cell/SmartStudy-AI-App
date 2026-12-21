@@ -6,6 +6,7 @@ import android.os.Looper
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -17,11 +18,13 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasTestTag
@@ -72,6 +75,7 @@ import com.example.data.repository.StudyRepository
 import com.example.data.repository.TaskValidationResult
 import com.example.ui.screens.AiMentorScreen
 import com.example.ui.screens.PlannerScreen
+import com.example.ui.screens.SubjectsScreen
 import com.example.ui.theme.MyApplicationTheme
 import com.example.viewmodel.PomodoroClock
 import com.example.viewmodel.StudyUiSnapshotState
@@ -5124,5 +5128,282 @@ class MainActivityAtomicSnapshotTest {
         } finally {
             store.clear()
         }
+    }
+
+    @Test
+    fun subjectsScreen_physicsAbsentFallbackEmptyStatesAndClassReset() {
+        var subjectsState by mutableStateOf(emptyList<SubjectEntity>())
+        var chaptersState by mutableStateOf(emptyList<ChapterEntity>())
+        var selectedSubjectId by mutableStateOf<String?>("physics")
+        var selectedClassLevel by mutableStateOf("ALL")
+
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                SubjectsScreen(
+                    subjects = subjectsState,
+                    chapters = chaptersState,
+                    onUpdateChapterProgress = { _, _, _ -> },
+                    selectedSubjectId = selectedSubjectId,
+                    selectedClassLevel = selectedClassLevel,
+                    onSelectSubject = { selectedSubjectId = it },
+                    onSelectClassLevel = { selectedClassLevel = it }
+                )
+            }
+        }
+
+        // Empty State 1: no subjects at all.
+        composeTestRule.onNodeWithTag("subjects_empty_no_subjects").assertIsDisplayed()
+
+        // Fallback when hardcoded "physics" is absent: auto-selects first subject ("chemistry").
+        // Empty State 2: valid subject with no chapters.
+        composeTestRule.runOnIdle {
+            subjectsState = listOf(
+                SubjectEntity("chemistry", "Chemistry", "#06B6D4", "flask", 1, 0, 5),
+                SubjectEntity("biology", "Biology", "#10B981", "leaf", 1, 0, 4)
+            )
+            chaptersState = emptyList()
+        }
+        composeTestRule.onNodeWithTag("subject_tab_chemistry").assertIsSelected()
+        composeTestRule.onNodeWithTag("subjects_empty_no_chapters").assertIsDisplayed()
+
+        // Empty State 3: class filter excludes all chapters -> "Show All Classes" resets to ALL.
+        composeTestRule.runOnIdle {
+            chaptersState = listOf(
+                ChapterEntity(
+                    id = "ch_chem_11",
+                    subjectId = "chemistry",
+                    name = "Atomic Structure",
+                    classLevel = "11",
+                    weightageInTargetExam = "HIGH",
+                    status = "NOT_STARTED",
+                    confidenceLevel = 3,
+                    keyFormulaSummary = "E = h * nu"
+                )
+            )
+            selectedClassLevel = "12"
+        }
+        composeTestRule.onNodeWithTag("subjects_empty_class_filter").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("subjects_screen")
+            .performScrollToNode(hasTestTag("subjects_reset_class_filter_button"))
+        composeTestRule.onNodeWithTag("subjects_reset_class_filter_button")
+            .assertIsDisplayed()
+            .assertHeightIsAtLeast(48.dp)
+            .performClick()
+        composeTestRule.waitForIdle()
+        assertEquals("ALL", selectedClassLevel)
+        composeTestRule.onNodeWithTag("subjects_screen")
+            .performScrollToNode(hasTestTag("chapter_card_ch_chem_11"))
+        composeTestRule.onNodeWithTag("chapter_card_ch_chem_11").assertIsDisplayed()
+    }
+
+    @Test
+    fun subjectsScreen_persistsAcrossTabsAndRestoresAccordionState() {
+        val db = createDatabase()
+        runBlocking {
+            db.userProfileDao().insertOrUpdate(
+                UserProfileEntity(
+                    id = 1L,
+                    displayName = "Aarav",
+                    grade = "12th",
+                    stream = "PCM",
+                    targetExams = "JEE",
+                    targetYear = 2027,
+                    dailyTargetHours = 6.0f,
+                    onboardingCompleted = true,
+                    lastActiveDate = LocalDate.now().toString()
+                )
+            )
+            db.subjectDao().insertAll(
+                listOf(
+                    SubjectEntity("chemistry", "Chemistry", "#06B6D4", "flask", 1, 0, 5),
+                    SubjectEntity("biology", "Biology", "#10B981", "leaf", 1, 0, 4)
+                )
+            )
+            db.chapterDao().insertAll(
+                listOf(
+                    ChapterEntity("ch_c1", "chemistry", "Bonding", "11", "HIGH", "NOT_STARTED", 3, "VSEPR"),
+                    ChapterEntity("ch_b1", "biology", "Cell Biology", "12", "HIGH", "NOT_STARTED", 4, "ATP synthase")
+                )
+            )
+        }
+        val (vm, store) = createViewModel(repository = StudyRepository(db))
+        val restorationTester = StateRestorationTester(composeTestRule)
+
+        try {
+            restorationTester.setContent {
+                MyApplicationTheme {
+                    SmartStudyApp(viewModel = vm)
+                }
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("dashboard_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            // Navigate via topbar Subjects button.
+            composeTestRule.onNodeWithTag("topbar_subjects_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("subjects_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            // Select Biology, filter Class 12, and expand formula sheet.
+            composeTestRule.onNodeWithTag("subject_tab_biology").performClick()
+            composeTestRule.onNodeWithTag("subjects_screen")
+                .performScrollToNode(hasTestTag("subjects_class_chip_12"))
+            composeTestRule.onNodeWithTag("subjects_class_chip_12").performClick()
+            composeTestRule.onNodeWithTag("subjects_screen")
+                .performScrollToNode(hasTestTag("chapter_expand_button_ch_b1"))
+            composeTestRule.onNodeWithTag("chapter_expand_button_ch_b1").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("subjects_screen")
+                .performScrollToNode(hasTestTag("chapter_formula_sheet_ch_b1"))
+            composeTestRule.onNodeWithTag("chapter_formula_sheet_ch_b1").assertIsDisplayed()
+
+            // Switch to Planner and back to Subjects -> ViewModel preserves subject & class filter.
+            composeTestRule.onNodeWithTag("nav_planner").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("planner_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("topbar_subjects_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("subjects_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+            assertEquals("biology", vm.subjectsFilterState.value.selectedSubjectId)
+            assertEquals("12", vm.subjectsFilterState.value.selectedClassLevel)
+            composeTestRule.onNodeWithTag("subjects_screen")
+                .performScrollToNode(hasTestTag("subjects_tab_row"))
+            composeTestRule.onNodeWithTag("subject_tab_biology").assertIsSelected()
+            composeTestRule.onNodeWithTag("subjects_screen")
+                .performScrollToNode(hasTestTag("chapter_card_ch_b1"))
+            composeTestRule.onNodeWithTag("chapter_card_ch_b1").assertIsDisplayed()
+
+            // Re-expand if needed after tab disposal and verify StateRestorationTester preserves accordion.
+            if (composeTestRule.onAllNodesWithTag("chapter_formula_sheet_ch_b1").fetchSemanticsNodes().isEmpty()) {
+                composeTestRule.onNodeWithTag("subjects_screen")
+                    .performScrollToNode(hasTestTag("chapter_expand_button_ch_b1"))
+                composeTestRule.onNodeWithTag("chapter_expand_button_ch_b1").performClick()
+                composeTestRule.waitForIdle()
+            }
+            composeTestRule.onNodeWithTag("subjects_screen")
+                .performScrollToNode(hasTestTag("chapter_formula_sheet_ch_b1"))
+            composeTestRule.onNodeWithTag("chapter_formula_sheet_ch_b1").assertIsDisplayed()
+            restorationTester.emulateSavedInstanceStateRestore()
+            composeTestRule.waitForIdle()
+            assertEquals("biology", vm.subjectsFilterState.value.selectedSubjectId)
+            assertEquals("12", vm.subjectsFilterState.value.selectedClassLevel)
+            composeTestRule.onNodeWithTag("subjects_screen")
+                .performScrollToNode(hasTestTag("chapter_formula_sheet_ch_b1"))
+            composeTestRule.onNodeWithTag("chapter_formula_sheet_ch_b1").assertIsDisplayed()
+        } finally {
+            store.clear()
+        }
+    }
+
+    @Test
+    fun subjectsScreen_interactionsAccessibilityNonClickableBadgeAndCompactLayout() {
+        val subjects = listOf(
+            SubjectEntity("sub1", "Physics", "#3B82F6", "bolt", 1, 0, 5),
+            SubjectEntity("sub2", "Chemistry", "#06B6D4", "flask", 1, 0, 4),
+            SubjectEntity("sub3", "Mathematics", "#8B5CF6", "functions", 1, 0, 4),
+            SubjectEntity("sub4", "Biology", "#10B981", "leaf", 1, 0, 3),
+            SubjectEntity("sub5", "Computer Science", "#6366F1", "code", 1, 0, 2)
+        )
+        var chapter by mutableStateOf(
+            ChapterEntity(
+                id = "ch_compact_1",
+                subjectId = "sub1",
+                name = "Rotational Motion",
+                classLevel = "11",
+                weightageInTargetExam = "HIGH",
+                status = "NOT_STARTED",
+                confidenceLevel = 2,
+                keyFormulaSummary = "tau = I * alpha"
+            )
+        )
+        val recordedRatings = mutableListOf<Int>()
+        val recordedStatuses = mutableListOf<String>()
+
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                Box(modifier = Modifier.width(320.dp).height(640.dp)) {
+                    SubjectsScreen(
+                        subjects = subjects,
+                        chapters = listOf(chapter),
+                        onUpdateChapterProgress = { updated, nextStatus, rating ->
+                            recordedRatings.add(rating)
+                            recordedStatuses.add(nextStatus)
+                            chapter = updated.copy(status = nextStatus, confidenceLevel = rating)
+                        }
+                    )
+                }
+            }
+        }
+
+        // Scrollable LazyRow supports 5 subjects on compact 320.dp width.
+        composeTestRule.onNodeWithTag("subject_tab_sub1")
+            .assertIsSelected()
+            .assertHeightIsAtLeast(48.dp)
+        composeTestRule.onNodeWithTag("subjects_tab_row")
+            .performScrollToNode(hasTestTag("subject_tab_sub5"))
+        composeTestRule.onNodeWithTag("subject_tab_sub5")
+            .assertIsDisplayed()
+            .assertHeightIsAtLeast(48.dp)
+
+        // Class badge is strictly non-clickable.
+        composeTestRule.onNodeWithTag("subjects_screen")
+            .performScrollToNode(hasTestTag("chapter_card_ch_compact_1"))
+        composeTestRule.onAllNodes(
+            hasTestTag("chapter_class_badge_ch_compact_1") and hasClickAction()
+        ).assertCountEquals(0)
+
+        // Expand/collapse contentDescription toggles dynamically.
+        composeTestRule.onNodeWithTag("subjects_screen")
+            .performScrollToNode(hasTestTag("chapter_expand_button_ch_compact_1"))
+        composeTestRule.onNodeWithContentDescription("Expand formula sheet for Rotational Motion")
+            .assertIsDisplayed()
+            .performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("subjects_screen")
+            .performScrollToNode(hasTestTag("chapter_formula_sheet_ch_compact_1"))
+        composeTestRule.onNodeWithTag("chapter_formula_sheet_ch_compact_1").assertIsDisplayed()
+        composeTestRule.onNodeWithContentDescription("Collapse formula sheet for Rotational Motion")
+            .assertIsDisplayed()
+
+        // Star buttons 1..5 have >= 48dp touch targets and pass exact rating.
+        (1..5).forEach { star ->
+            composeTestRule.onNodeWithTag("subjects_screen")
+                .performScrollToNode(hasTestTag("chapter_confidence_star_ch_compact_1_$star"))
+            composeTestRule.onNodeWithTag("chapter_confidence_star_ch_compact_1_$star")
+                .assertWidthIsAtLeast(48.dp)
+                .assertHeightIsAtLeast(48.dp)
+                .performClick()
+            composeTestRule.waitForIdle()
+        }
+        assertEquals(listOf(1, 2, 3, 4, 5), recordedRatings.take(5))
+        composeTestRule.onNodeWithTag("chapter_confidence_star_ch_compact_1_5").assertIsSelected()
+
+        // Status button has >= 48dp touch target and cycles through all 5 statuses.
+        recordedStatuses.clear()
+        composeTestRule.onNodeWithTag("subjects_screen")
+            .performScrollToNode(hasTestTag("chapter_status_button_ch_compact_1"))
+        repeat(5) {
+            composeTestRule.onNodeWithTag("chapter_status_button_ch_compact_1")
+                .assertHeightIsAtLeast(48.dp)
+                .performClick()
+            composeTestRule.waitForIdle()
+        }
+        assertEquals(
+            listOf(
+                "THEORY_IN_PROGRESS",
+                "PRACTICE_PENDING",
+                "REVISION_PENDING",
+                "MASTERED",
+                "NOT_STARTED"
+            ),
+            recordedStatuses
+        )
     }
 }

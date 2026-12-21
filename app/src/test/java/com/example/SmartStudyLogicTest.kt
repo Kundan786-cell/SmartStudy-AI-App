@@ -19,6 +19,7 @@ import com.example.data.repository.TaskPlannerManager
 import com.example.data.repository.TaskValidationResult
 import com.example.ui.screens.formatPlannerTaskDurationLabel
 import com.example.viewmodel.StudyViewModel
+import com.example.viewmodel.SubjectsFilterState
 import com.example.viewmodel.TasksFilterState
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -3553,6 +3554,53 @@ class SmartStudyLogicTest {
         assertEquals("REVISION", pruned.selectedCategory)
         assertNull(pruned.selectedSubjectId)
         assertTrue(pruned.hasActiveFilters)
+    }
+
+    @Test
+    fun testResolveSubjectsFilterFallbackEmptyAndClassValidation() {
+        val subjects = listOf(
+            SubjectEntity(id = "chemistry", name = "Chemistry", colorHex = "#000000", iconName = "flask", totalChapters = 10, completedChapters = 0, priorityScore = 5),
+            SubjectEntity(id = "biology", name = "Biology", colorHex = "#000000", iconName = "leaf", totalChapters = 8, completedChapters = 0, priorityScore = 4)
+        )
+
+        // Empty subjects always resolves to null subject while normalizing class level.
+        val emptyResolved = StudyViewModel.resolveSubjectsFilter(
+            SubjectsFilterState(selectedSubjectId = "physics", selectedClassLevel = "INVALID"),
+            emptyList()
+        )
+        assertNull(emptyResolved.selectedSubjectId)
+        assertEquals("ALL", emptyResolved.selectedClassLevel)
+
+        // Missing hardcoded "physics" falls back deterministically to the first available subject.
+        val noPhysicsResolved = StudyViewModel.resolveSubjectsFilter(
+            SubjectsFilterState(selectedSubjectId = "physics", selectedClassLevel = "11"),
+            subjects
+        )
+        assertEquals("chemistry", noPhysicsResolved.selectedSubjectId)
+        assertEquals("11", noPhysicsResolved.selectedClassLevel)
+
+        // Valid non-first subject is preserved without jumping back to index 0.
+        val validNonFirst = StudyViewModel.resolveSubjectsFilter(
+            SubjectsFilterState(selectedSubjectId = "biology", selectedClassLevel = " 12 "),
+            subjects
+        )
+        assertEquals("biology", validNonFirst.selectedSubjectId)
+        assertEquals("12", validNonFirst.selectedClassLevel)
+
+        // Blank, deleted, or whitespace-only subject ID falls back to the first available subject.
+        val staleResolved = StudyViewModel.resolveSubjectsFilter(
+            SubjectsFilterState(selectedSubjectId = "deleted_subject", selectedClassLevel = " "),
+            subjects
+        )
+        assertEquals("chemistry", staleResolved.selectedSubjectId)
+        assertEquals("ALL", staleResolved.selectedClassLevel)
+
+        val blankSubject = StudyViewModel.resolveSubjectsFilter(
+            SubjectsFilterState(selectedSubjectId = "   ", selectedClassLevel = "13"),
+            subjects
+        )
+        assertEquals("chemistry", blankSubject.selectedSubjectId)
+        assertEquals("ALL", blankSubject.selectedClassLevel)
     }
 }
 
