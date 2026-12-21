@@ -407,19 +407,23 @@ class RoomDataIntegrityTest {
         assertEquals("MASTERED", preservedStudentChapter.status)
         assertEquals(5, preservedStudentChapter.confidenceLevel)
 
-        // Transition another physics chapter to MASTERED via updateChapterStatus -> subject count increments atomically
+        // Transition another physics chapter to MASTERED via targeted chapter methods -> subject count increments atomically
         val wepChapter = database.chapterDao().getChaptersForSubjectSync("physics")
             .first { it.id == "phy_11_wep" }
-        repository.updateChapterStatus(wepChapter.copy(status = "MASTERED", confidenceLevel = 5), expectedGeneration = currentGeneration()).requireSuccess()
+        repository.setChapterStatus(wepChapter.id, "MASTERED", expectedGeneration = currentGeneration()).requireSuccess()
+        repository.updateChapterConfidence(wepChapter.id, 5, expectedGeneration = currentGeneration()).requireSuccess()
 
         val updatedPhysics = database.subjectDao().getSubjectById("physics")!!
         assertEquals(9, updatedPhysics.totalChapters)
         assertEquals(5, updatedPhysics.completedChapters)
 
-        // Revert phy_11_wep back -> subject count decrements atomically
-        repository.updateChapterStatus(wepChapter.copy(status = "REVISION_PENDING", confidenceLevel = 4), expectedGeneration = currentGeneration()).requireSuccess()
+        // Revert phy_11_wep back -> subject count decrements atomically while preserving confidence
+        repository.setChapterStatus(wepChapter.id, "REVISION_PENDING", expectedGeneration = currentGeneration()).requireSuccess()
+        assertEquals(5, database.chapterDao().getChapterByIdSync(wepChapter.id)!!.confidenceLevel)
+        repository.updateChapterConfidence(wepChapter.id, 4, expectedGeneration = currentGeneration()).requireSuccess()
         val revertedPhysics = database.subjectDao().getSubjectById("physics")!!
         assertEquals(4, revertedPhysics.completedChapters)
+        assertEquals(4, database.chapterDao().getChapterByIdSync(wepChapter.id)!!.confidenceLevel)
     }
 
     @Test

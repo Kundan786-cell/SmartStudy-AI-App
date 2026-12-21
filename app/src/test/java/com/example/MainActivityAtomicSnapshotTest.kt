@@ -611,8 +611,11 @@ class MainActivityAtomicSnapshotTest {
                     "markBacklogCleared" to {
                         vm.markBacklogCleared(gen1Backlog, passedGeneration)
                     },
-                    "updateChapterProgress" to {
-                        vm.updateChapterProgress(gen1Chapter, "MASTERED", 5, passedGeneration)
+                    "setChapterConfidence" to {
+                        vm.setChapterConfidence(gen1Chapter.id, 5, passedGeneration)
+                    },
+                    "advanceChapterStatus" to {
+                        vm.advanceChapterStatus(gen1Chapter.id, passedGeneration)
                     },
                     "sendChatMessage" to {
                         vm.sendChatMessage("Stale question", passedGeneration)
@@ -633,7 +636,7 @@ class MainActivityAtomicSnapshotTest {
                         vm.startPomodoroForTask(gen1Task, expectedGeneration = passedGeneration, durationMinutes = 25)
                     }
                 )
-                assertEquals(15, actions.size)
+                assertEquals(16, actions.size)
                 actions.forEach { (name, invokeAction) ->
                     invokeAction()
                     mainDispatcher.scheduler.runCurrent()
@@ -5142,7 +5145,8 @@ class MainActivityAtomicSnapshotTest {
                 SubjectsScreen(
                     subjects = subjectsState,
                     chapters = chaptersState,
-                    onUpdateChapterProgress = { _, _, _ -> },
+                    onSetChapterConfidence = { _, _ -> },
+                    onAdvanceChapterStatus = { _ -> },
                     selectedSubjectId = selectedSubjectId,
                     selectedClassLevel = selectedClassLevel,
                     onSelectSubject = { selectedSubjectId = it },
@@ -5332,10 +5336,16 @@ class MainActivityAtomicSnapshotTest {
                     SubjectsScreen(
                         subjects = subjects,
                         chapters = listOf(chapter),
-                        onUpdateChapterProgress = { updated, nextStatus, rating ->
+                        onSetChapterConfidence = { id, rating ->
+                            assertEquals(chapter.id, id)
                             recordedRatings.add(rating)
+                            chapter = chapter.copy(confidenceLevel = rating)
+                        },
+                        onAdvanceChapterStatus = { id ->
+                            assertEquals(chapter.id, id)
+                            val nextStatus = StudyRepository.nextChapterStatus(chapter.status)
                             recordedStatuses.add(nextStatus)
-                            chapter = updated.copy(status = nextStatus, confidenceLevel = rating)
+                            chapter = chapter.copy(status = nextStatus)
                         }
                     )
                 }
@@ -5405,5 +5415,78 @@ class MainActivityAtomicSnapshotTest {
             ),
             recordedStatuses
         )
+    }
+
+    @Test
+    fun subjectsScreen_mainActivityWiresIndependentConfidenceAndStatusIntents() {
+        val db = createDatabase()
+        runBlocking {
+            db.userProfileDao().insertOrUpdate(
+                UserProfileEntity(
+                    id = 1L,
+                    displayName = "Aarav",
+                    grade = "12th",
+                    stream = "PCM",
+                    targetExams = "JEE",
+                    targetYear = 2027,
+                    dailyTargetHours = 6.0f,
+                    onboardingCompleted = true,
+                    lastActiveDate = LocalDate.now().toString()
+                )
+            )
+            db.subjectDao().insertAll(
+                listOf(
+                    SubjectEntity("physics", "Physics", "#3B82F6", "bolt", 1, 0, 5)
+                )
+            )
+            db.chapterDao().insertAll(
+                listOf(
+                    ChapterEntity("ch_wire_1", "physics", "Electrostatics", "12", "HIGH", "NOT_STARTED", 2, "E = kq/r^2")
+                )
+            )
+        }
+        val (vm, store) = createViewModel(repository = StudyRepository(db))
+
+        try {
+            composeTestRule.setContent {
+                MyApplicationTheme {
+                    SmartStudyApp(viewModel = vm)
+                }
+            }
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("dashboard_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("topbar_subjects_button").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("subjects_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            composeTestRule.onNodeWithTag("subjects_screen")
+                .performScrollToNode(hasTestTag("chapter_confidence_star_ch_wire_1_5"))
+            composeTestRule.onNodeWithTag("chapter_confidence_star_ch_wire_1_5").performClick()
+            composeTestRule.onNodeWithTag("subjects_screen")
+                .performScrollToNode(hasTestTag("chapter_status_button_ch_wire_1"))
+            composeTestRule.onNodeWithTag("chapter_status_button_ch_wire_1").performClick()
+
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                val ch = runBlocking { db.chapterDao().getChapterByIdSync("ch_wire_1") }
+                val starSelected = runCatching {
+                    composeTestRule.onNodeWithTag("chapter_confidence_star_ch_wire_1_5").assertIsSelected()
+                    true
+                }.getOrDefault(false)
+                val statusUpdated = runCatching {
+                    composeTestRule.onNodeWithTag("chapter_status_button_ch_wire_1").assertTextContains("In Theory")
+                    true
+                }.getOrDefault(false)
+                ch?.confidenceLevel == 5 && ch.status == "THEORY_IN_PROGRESS" && starSelected && statusUpdated
+            }
+            composeTestRule.onNodeWithTag("chapter_confidence_star_ch_wire_1_5").assertIsSelected()
+            composeTestRule.onNodeWithTag("chapter_status_button_ch_wire_1").assertTextContains("In Theory")
+        } finally {
+            store.clear()
+        }
     }
 }

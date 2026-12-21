@@ -53,6 +53,8 @@ import androidx.annotation.VisibleForTesting
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.file.Files
@@ -590,6 +592,7 @@ class StudyViewModel internal constructor(
     private val chapterUpdateErrorSeq = AtomicLong(0L)
     private val _chapterUpdateErrorNotice = MutableStateFlow<ChapterUpdateErrorNotice?>(null)
     val chapterUpdateErrorNotice: StateFlow<ChapterUpdateErrorNotice?> = _chapterUpdateErrorNotice.asStateFlow()
+    private val chapterMutationMutex = Mutex()
 
     private val pomodoroImportLock = Any()
     private val chatStateLock = Any()
@@ -3480,37 +3483,55 @@ class StudyViewModel internal constructor(
         }
     }
 
-    fun updateChapterProgress(
-        chapter: ChapterEntity,
-        newStatus: String,
+    private fun enqueueChapterMutation(
+        expectedGeneration: Long,
+        action: suspend (capturedGeneration: Long) -> MutationResult<*>
+    ) {
+        val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
+        val capturedGeneration = readySnapshot.generation
+        viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            chapterMutationMutex.withLock {
+                try {
+                    recordMutationOutcome(action(capturedGeneration))
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    if (isFatalJvmError(t)) throw t
+                    try {
+                        android.util.Log.w("StudyViewModel", "Chapter progress update failed", t)
+                    } catch (_: RuntimeException) {
+                        // Safe fallback when android.util.Log is unmocked in JVM tests
+                    }
+                    publishChapterUpdateError("Couldn't save chapter progress. Please try again.")
+                }
+            }
+        }
+    }
+
+    fun setChapterConfidence(
+        chapterId: String,
         confidence: Int,
         expectedGeneration: Long
     ) {
-        val normalizedStatus = newStatus.trim().uppercase()
-        if (normalizedStatus !in ALLOWED_CHAPTER_STATUSES) return
         val clampedConfidence = confidence.coerceIn(1, 5)
-        val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
-        val capturedGeneration = readySnapshot.generation
-        viewModelScope.launch {
-            try {
-                val updated = chapter.copy(
-                    status = normalizedStatus,
-                    confidenceLevel = clampedConfidence
-                )
-                recordMutationOutcome(
-                    repository.updateChapterStatus(updated, expectedGeneration = capturedGeneration)
-                )
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                if (isFatalJvmError(t)) throw t
-                try {
-                    android.util.Log.w("StudyViewModel", "Chapter progress update failed", t)
-                } catch (_: RuntimeException) {
-                    // Safe fallback when android.util.Log is unmocked in JVM tests
-                }
-                publishChapterUpdateError("Couldn't save chapter progress. Please try again.")
-            }
+        enqueueChapterMutation(expectedGeneration) { capturedGeneration ->
+            repository.updateChapterConfidence(
+                chapterId = chapterId,
+                confidenceLevel = clampedConfidence,
+                expectedGeneration = capturedGeneration
+            )
+        }
+    }
+
+    fun advanceChapterStatus(
+        chapterId: String,
+        expectedGeneration: Long
+    ) {
+        enqueueChapterMutation(expectedGeneration) { capturedGeneration ->
+            repository.advanceChapterStatus(
+                chapterId = chapterId,
+                expectedGeneration = capturedGeneration
+            )
         }
     }
 
@@ -5487,13 +5508,6 @@ class StudyViewModel internal constructor(
         private const val KEY_SUBJECTS_FILTER_SUBJECT_ID = "subjects_filter_subject_id"
         private const val KEY_SUBJECTS_FILTER_CLASS_LEVEL = "subjects_filter_class_level"
         private val ALLOWED_SUBJECT_CLASS_LEVELS = setOf("ALL", "11", "12")
-        internal val ALLOWED_CHAPTER_STATUSES = setOf(
-            "NOT_STARTED",
-            "THEORY_IN_PROGRESS",
-            "PRACTICE_PENDING",
-            "REVISION_PENDING",
-            "MASTERED"
-        )
 
         internal fun ceilMillisToSeconds(remainingMs: Long): Int {
             if (remainingMs <= 0L) return 0

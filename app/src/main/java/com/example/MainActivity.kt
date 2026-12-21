@@ -736,12 +736,19 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                     selectedClassLevel = subjectsFilterState.selectedClassLevel,
                     onSelectSubject = { viewModel.setSubjectsFilterSubject(it) },
                     onSelectClassLevel = { viewModel.setSubjectsClassLevelFilter(it) },
-                    onUpdateChapterProgress = { chapter, status, conf ->
+                    onSetChapterConfidence = { chapterId, confidence ->
                         dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
-                            viewModel.updateChapterProgress(
-                                chapter = chapter,
-                                newStatus = status,
-                                confidence = conf,
+                            viewModel.setChapterConfidence(
+                                chapterId = chapterId,
+                                confidence = confidence,
+                                expectedGeneration = gen
+                            )
+                        }
+                    },
+                    onAdvanceChapterStatus = { chapterId ->
+                        dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
+                            viewModel.advanceChapterStatus(
+                                chapterId = chapterId,
                                 expectedGeneration = gen
                             )
                         }

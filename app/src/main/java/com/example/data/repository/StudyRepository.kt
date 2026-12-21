@@ -341,22 +341,63 @@ class StudyRepository internal constructor(
 
     fun getAllChapters(): Flow<List<ChapterEntity>> = chapterDao.getAllChapters()
 
-    suspend fun updateChapterStatus(
-        chapter: ChapterEntity,
+    suspend fun updateChapterConfidence(
+        chapterId: String,
+        confidenceLevel: Int,
         expectedGeneration: Long
-    ): MutationResult<Unit> = withContext(ioDispatcher) {
+    ): MutationResult<Boolean> = withContext(ioDispatcher) {
+        val clampedConfidence = confidenceLevel.coerceIn(1, 5)
         coordinator.withMutation(database, expectedGeneration) {
             database.withTransaction {
-                chapterDao.updateChapter(chapter)
-                val subject = subjectDao.getSubjectById(chapter.subjectId)
-                if (subject != null) {
-                    val subjectChapters = chapterDao.getChaptersForSubjectSync(chapter.subjectId)
-                    val reconciled = SyllabusData.reconcileSubjectWithChapters(subject, subjectChapters)
-                    if (reconciled != subject) {
-                        subjectDao.updateSubject(reconciled)
-                    }
-                }
+                chapterDao.updateChapterConfidence(chapterId, clampedConfidence) > 0
             }
+        }
+    }
+
+    suspend fun advanceChapterStatus(
+        chapterId: String,
+        expectedGeneration: Long
+    ): MutationResult<Boolean> = withContext(ioDispatcher) {
+        coordinator.withMutation(database, expectedGeneration) {
+            database.withTransaction {
+                val current = chapterDao.getChapterByIdSync(chapterId) ?: return@withTransaction false
+                val nextStatus = nextChapterStatus(current.status)
+                val updatedRows = chapterDao.updateChapterStatusOnly(chapterId, nextStatus)
+                if (updatedRows > 0 && current.status != nextStatus) {
+                    reconcileSubjectForChapter(current.subjectId)
+                }
+                updatedRows > 0
+            }
+        }
+    }
+
+    suspend fun setChapterStatus(
+        chapterId: String,
+        newStatus: String,
+        expectedGeneration: Long
+    ): MutationResult<Boolean> = withContext(ioDispatcher) {
+        val normalizedStatus = newStatus.trim().uppercase()
+        coordinator.withMutation(database, expectedGeneration) {
+            if (normalizedStatus !in ALLOWED_CHAPTER_STATUSES) {
+                return@withMutation false
+            }
+            database.withTransaction {
+                val current = chapterDao.getChapterByIdSync(chapterId) ?: return@withTransaction false
+                val updatedRows = chapterDao.updateChapterStatusOnly(chapterId, normalizedStatus)
+                if (updatedRows > 0 && current.status != normalizedStatus) {
+                    reconcileSubjectForChapter(current.subjectId)
+                }
+                updatedRows > 0
+            }
+        }
+    }
+
+    private suspend fun reconcileSubjectForChapter(subjectId: String) {
+        val subject = subjectDao.getSubjectById(subjectId) ?: return
+        val subjectChapters = chapterDao.getChaptersForSubjectSync(subjectId)
+        val reconciled = SyllabusData.reconcileSubjectWithChapters(subject, subjectChapters)
+        if (reconciled != subject) {
+            subjectDao.updateSubject(reconciled)
         }
     }
 
@@ -943,8 +984,8 @@ class StudyRepository internal constructor(
         }
     }
 
-    private companion object {
-        val SNAPSHOT_TABLE_NAMES = arrayOf(
+    companion object {
+        private val SNAPSHOT_TABLE_NAMES = arrayOf(
             "user_profile",
             "subjects",
             "chapters",
@@ -953,5 +994,21 @@ class StudyRepository internal constructor(
             "backlogs",
             "chat_messages"
         )
+
+        internal val ALLOWED_CHAPTER_STATUSES: Set<String> = setOf(
+            "NOT_STARTED",
+            "THEORY_IN_PROGRESS",
+            "PRACTICE_PENDING",
+            "REVISION_PENDING",
+            "MASTERED"
+        )
+
+        internal fun nextChapterStatus(currentStatus: String): String = when (currentStatus) {
+            "NOT_STARTED" -> "THEORY_IN_PROGRESS"
+            "THEORY_IN_PROGRESS" -> "PRACTICE_PENDING"
+            "PRACTICE_PENDING" -> "REVISION_PENDING"
+            "REVISION_PENDING" -> "MASTERED"
+            else -> "NOT_STARTED"
+        }
     }
 }

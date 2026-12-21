@@ -69,8 +69,14 @@ interface ChapterDao {
     @Query("DELETE FROM chapters")
     suspend fun deleteAll()
 
-    @Update
-    suspend fun updateChapter(chapter: ChapterEntity)
+    @Query("SELECT * FROM chapters WHERE id = :id LIMIT 1")
+    suspend fun getChapterByIdSync(id: String): ChapterEntity?
+
+    @Query("UPDATE chapters SET confidenceLevel = :confidenceLevel WHERE id = :id")
+    suspend fun updateChapterConfidence(id: String, confidenceLevel: Int): Int
+
+    @Query("UPDATE chapters SET status = :status WHERE id = :id")
+    suspend fun updateChapterStatusOnly(id: String, status: String): Int
 }
 
 @Dao

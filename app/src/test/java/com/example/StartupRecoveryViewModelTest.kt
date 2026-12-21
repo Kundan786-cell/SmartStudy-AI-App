@@ -7214,7 +7214,7 @@ class StartupRecoveryViewModelTest {
     }
 
     @Test
-    fun updateChapterProgress_validatesBoundsHandlesNonFatalFailureAndRethrowsCancellation(): Unit = runBlocking {
+    fun chapterMutations_clampRejectStaleHandleDbErrorContinueQueueAndIgnoreDeleted(): Unit = runBlocking {
         val db = createDatabase()
         seedUnreconciledDataset(db, tag = "ChapterProgressGuard", today = LocalDate.now())
         val subjectId = db.subjectDao().getAllSubjectsSync().first().id
@@ -7234,75 +7234,270 @@ class StartupRecoveryViewModelTest {
         val repository = StudyRepository(db, ioDispatcher)
         val (signalingMain, awaitMainUntil) = createSignalingMain()
         Dispatchers.setMain(signalingMain)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            awaitMainUntil {
+                vm.uiSnapshotState.value.snapshot?.chapters?.any { it.id == "ch_guard_1" } == true
+            }
+
+            // 1. Stale generation rejected without mutating DB or emitting chapterUpdateErrorNotice.
+            vm.setChapterConfidence("ch_guard_1", 5, expectedGeneration = 99L)
+            vm.advanceChapterStatus("ch_guard_1", expectedGeneration = 99L)
+            val afterStale = db.chapterDao().getChapterByIdSync("ch_guard_1")!!
+            assertEquals("NOT_STARTED", afterStale.status)
+            assertEquals(3, afterStale.confidenceLevel)
+            assertNull(vm.chapterUpdateErrorNotice.value)
+            assertTrue(vm.lastMutationRejection.value is MutationResult.Rejected.StaleGeneration)
+
+            // 2. Confidence clamping [1, 5].
+            vm.setChapterConfidence("ch_guard_1", 0, expectedGeneration = 0L)
+            awaitMainUntil {
+                vm.uiSnapshotState.value.snapshot?.chapters?.firstOrNull { it.id == "ch_guard_1" }?.confidenceLevel == 1
+            }
+            vm.setChapterConfidence("ch_guard_1", 9, expectedGeneration = 0L)
+            awaitMainUntil {
+                vm.uiSnapshotState.value.snapshot?.chapters?.firstOrNull { it.id == "ch_guard_1" }?.confidenceLevel == 5
+            }
+            assertEquals(5, db.chapterDao().getChapterByIdSync("ch_guard_1")!!.confidenceLevel)
+
+            // 3. Deleted chapter ID is a silent no-op with no error notice (sentinel confirms both completed in FIFO).
+            vm.setChapterConfidence("deleted_ch_id", 4, expectedGeneration = 0L)
+            vm.advanceChapterStatus("deleted_ch_id", expectedGeneration = 0L)
+            vm.setChapterConfidence("ch_guard_1", 4, expectedGeneration = 0L)
+            awaitMainUntil {
+                vm.uiSnapshotState.value.snapshot?.chapters?.firstOrNull { it.id == "ch_guard_1" }?.confidenceLevel == 4
+            }
+            vm.setChapterConfidence("ch_guard_1", 5, expectedGeneration = 0L)
+            awaitMainUntil {
+                vm.uiSnapshotState.value.snapshot?.chapters?.firstOrNull { it.id == "ch_guard_1" }?.confidenceLevel == 5
+            }
+            assertNull(vm.chapterUpdateErrorNotice.value)
+
+            // 4. Non-fatal SQLite ABORT error emits one-shot notice, releases mutex, and queued Tap 2 succeeds.
+            db.openHelper.writableDatabase.execSQL(
+                "CREATE TRIGGER fail_chapter_update BEFORE UPDATE ON chapters BEGIN SELECT RAISE(ABORT, 'disk_full_chapter'); END"
+            )
+            val enteredFail = CompletableDeferred<Unit>()
+            val releaseFail = CompletableDeferred<Unit>()
+            val enteredTap2 = CompletableDeferred<Unit>()
+            val releaseTap2 = CompletableDeferred<Unit>()
+            val failBaseline = ioDispatcher.totalDispatches
+            ioDispatcher.onBeforeDispatch = { num ->
+                if (num == failBaseline + 1) {
+                    enteredFail.complete(Unit)
+                    releaseFail.await()
+                } else if (num > failBaseline + 1 && vm.chapterUpdateErrorNotice.value != null) {
+                    if (enteredTap2.complete(Unit)) {
+                        releaseTap2.await()
+                    }
+                }
+            }
+            vm.advanceChapterStatus("ch_guard_1", expectedGeneration = 0L)
+            awaitMainUntil { ioDispatcher.totalDispatches >= failBaseline + 1 }
+            withTimeout(5_000L) { enteredFail.await() }
+            // Queue Tap 2 behind Tap 1 while the DB trigger fails Tap 1.
+            vm.advanceChapterStatus("ch_guard_1", expectedGeneration = 0L)
+            releaseFail.complete(Unit)
+            // Tap 1 hits SQLite ABORT, emits notice, releases mutex; Tap 2 enters IO dispatch and pauses.
+            awaitMainUntil { vm.chapterUpdateErrorNotice.value != null }
+            withTimeout(5_000L) { enteredTap2.await() }
+            val notice = vm.chapterUpdateErrorNotice.value!!
+            assertEquals("Couldn't save chapter progress. Please try again.", notice.message)
+            // Wrong eventId does not clear; matching eventId clears.
+            vm.acknowledgeChapterUpdateError(notice.eventId - 1L)
+            assertNotNull(vm.chapterUpdateErrorNotice.value)
+            vm.acknowledgeChapterUpdateError(notice.eventId)
+            assertNull(vm.chapterUpdateErrorNotice.value)
+
+            // Drop trigger before queued Tap 2 executes its UPDATE so Tap 2 succeeds deterministically.
+            db.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_chapter_update")
+            ioDispatcher.onBeforeDispatch = null
+            releaseTap2.complete(Unit)
+            awaitMainUntil {
+                vm.uiSnapshotState.value.snapshot?.chapters?.firstOrNull { it.id == "ch_guard_1" }?.status == "THEORY_IN_PROGRESS"
+            }
+            val afterTap2 = db.chapterDao().getChapterByIdSync("ch_guard_1")!!
+            assertEquals("THEORY_IN_PROGRESS", afterTap2.status)
+            assertEquals(5, afterTap2.confidenceLevel)
+            assertNull(vm.chapterUpdateErrorNotice.value)
+        } finally {
+            ioDispatcher.onBeforeDispatch = null
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun chapterMutations_serializeRapidConfidenceAndStatusUpdatesInFifoOrder(): Unit = runBlocking {
+        val db = createDatabase()
+        seedUnreconciledDataset(db, tag = "ChapterFifo", today = LocalDate.now())
+        val subjectId = db.subjectDao().getAllSubjectsSync().first().id
+        val chapter = ChapterEntity(
+            id = "ch_fifo_1",
+            subjectId = subjectId,
+            name = "Optics",
+            classLevel = "12",
+            weightageInTargetExam = "HIGH",
+            status = "NOT_STARTED",
+            confidenceLevel = 2,
+            keyFormulaSummary = "1/f = 1/v - 1/u"
+        )
+        db.chapterDao().insertAll(listOf(chapter))
+
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            awaitMainUntil {
+                vm.uiSnapshotState.value.snapshot?.chapters?.any { it.id == "ch_fifo_1" } == true
+            }
+
+            // Scenario 1: confidence 2 -> 5 followed immediately by status advance preserves both.
+            val entered1 = CompletableDeferred<Unit>()
+            val release1 = CompletableDeferred<Unit>()
+            val base1 = ioDispatcher.totalDispatches
+            ioDispatcher.onBeforeDispatch = { num ->
+                if (num == base1 + 1) {
+                    entered1.complete(Unit)
+                    release1.await()
+                }
+            }
+            vm.setChapterConfidence("ch_fifo_1", 5, expectedGeneration = 0L)
+            vm.advanceChapterStatus("ch_fifo_1", expectedGeneration = 0L)
+            withTimeout(5_000L) { entered1.await() }
+            release1.complete(Unit)
+            awaitMainUntil {
+                vm.uiSnapshotState.value.snapshot?.chapters?.firstOrNull { it.id == "ch_fifo_1" }?.let {
+                    it.confidenceLevel == 5 && it.status == "THEORY_IN_PROGRESS"
+                } == true
+            }
+            ioDispatcher.onBeforeDispatch = null
+            val afterS1 = db.chapterDao().getChapterByIdSync("ch_fifo_1")!!
+            assertEquals(5, afterS1.confidenceLevel)
+            assertEquals("THEORY_IN_PROGRESS", afterS1.status)
+
+            // Scenario 2: two rapid status advances move THEORY_IN_PROGRESS -> PRACTICE_PENDING -> REVISION_PENDING.
+            val entered2 = CompletableDeferred<Unit>()
+            val release2 = CompletableDeferred<Unit>()
+            val base2 = ioDispatcher.totalDispatches
+            ioDispatcher.onBeforeDispatch = { num ->
+                if (num == base2 + 1) {
+                    entered2.complete(Unit)
+                    release2.await()
+                }
+            }
+            vm.advanceChapterStatus("ch_fifo_1", expectedGeneration = 0L)
+            vm.advanceChapterStatus("ch_fifo_1", expectedGeneration = 0L)
+            withTimeout(5_000L) { entered2.await() }
+            release2.complete(Unit)
+            awaitMainUntil {
+                vm.uiSnapshotState.value.snapshot?.chapters?.firstOrNull { it.id == "ch_fifo_1" }?.status == "REVISION_PENDING"
+            }
+            ioDispatcher.onBeforeDispatch = null
+            assertEquals("REVISION_PENDING", db.chapterDao().getChapterByIdSync("ch_fifo_1")!!.status)
+            assertEquals(5, db.chapterDao().getChapterByIdSync("ch_fifo_1")!!.confidenceLevel)
+
+            // Scenario 3: two rapid confidence updates (4 then 3) strictly preserve FIFO last-tap-wins (3).
+            val entered3 = CompletableDeferred<Unit>()
+            val release3 = CompletableDeferred<Unit>()
+            val base3 = ioDispatcher.totalDispatches
+            ioDispatcher.onBeforeDispatch = { num ->
+                if (num == base3 + 1) {
+                    entered3.complete(Unit)
+                    release3.await()
+                }
+            }
+            vm.setChapterConfidence("ch_fifo_1", 4, expectedGeneration = 0L)
+            vm.setChapterConfidence("ch_fifo_1", 3, expectedGeneration = 0L)
+            withTimeout(5_000L) { entered3.await() }
+            release3.complete(Unit)
+            awaitMainUntil {
+                vm.uiSnapshotState.value.snapshot?.chapters?.firstOrNull { it.id == "ch_fifo_1" }?.confidenceLevel == 3
+            }
+            ioDispatcher.onBeforeDispatch = null
+            assertEquals(3, db.chapterDao().getChapterByIdSync("ch_fifo_1")!!.confidenceLevel)
+            assertEquals("REVISION_PENDING", db.chapterDao().getChapterByIdSync("ch_fifo_1")!!.status)
+        } finally {
+            ioDispatcher.onBeforeDispatch = null
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun chapterMutations_importBetweenQueuedUpdatesAndViewModelClearCancelSafely(): Unit = runBlocking {
+        val db = createDatabase()
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        seedUnreconciledDataset(db, tag = "ChapterImportQueue", today = LocalDate.now())
+        val subjectId = db.subjectDao().getAllSubjectsSync().first().id
+        val chapter = ChapterEntity(
+            id = "ch_queue_1",
+            subjectId = subjectId,
+            name = "Waves",
+            classLevel = "11",
+            weightageInTargetExam = "MEDIUM",
+            status = "NOT_STARTED",
+            confidenceLevel = 2,
+            keyFormulaSummary = "v = f * lambda"
+        )
+        db.chapterDao().insertAll(listOf(chapter))
+
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
         val store1 = ViewModelStore()
         val store2 = ViewModelStore()
         var collectJob1: Job? = null
         var collectJob2: Job? = null
 
         try {
-            val vm = createViewModel(store1, repository, autoInitialize = false)
-            collectJob1 = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            val vm1 = createViewModel(store1, repository, autoInitialize = false)
+            collectJob1 = launch(start = CoroutineStart.UNDISPATCHED) { vm1.uiSnapshotState.collect {} }
             awaitMainUntil {
-                vm.uiSnapshotState.value.snapshot?.chapters?.any { it.id == "ch_guard_1" } == true
+                vm1.uiSnapshotState.value.snapshot?.chapters?.any { it.id == "ch_queue_1" } == true
             }
 
-            // 1. Invalid status is ignored safely without mutating DB or emitting error.
-            vm.updateChapterProgress(chapter, "INVALID_STATUS", 4, expectedGeneration = 0L)
-            vm.updateChapterProgress(chapter, "MASTERED", 4, expectedGeneration = 99L)
-            val afterInvalid = db.chapterDao().getAllChaptersSync().first { it.id == "ch_guard_1" }
-            assertEquals("NOT_STARTED", afterInvalid.status)
-            assertEquals(3, afterInvalid.confidenceLevel)
-            assertNull(vm.chapterUpdateErrorNotice.value)
-
-            // 2. Confidence values below 1 and above 5 are clamped to [1, 5], status normalized.
-            vm.updateChapterProgress(chapter, " theory_in_progress ", 0, expectedGeneration = 0L)
-            awaitMainUntil {
-                vm.uiSnapshotState.value.snapshot?.chapters?.firstOrNull { it.id == "ch_guard_1" }?.let {
-                    it.status == "THEORY_IN_PROGRESS" && it.confidenceLevel == 1
-                } == true
+            // Scenario 5: import starts between Tap 1 and queued Tap 2 -> Tap 2 rejected without mutating DB.
+            // Because StandardTestDispatcher is not pumped after queueing Tap 1 + Tap 2, Tap 1 commits
+            // confidence=5 and releases coordinator.mutex on IO while still holding chapterMutationMutex
+            // awaiting Main resumption — so beginImport() executes strictly between Tap 1 and Tap 2.
+            vm1.setChapterConfidence("ch_queue_1", 5, expectedGeneration = 0L)
+            vm1.advanceChapterStatus("ch_queue_1", expectedGeneration = 0L)
+            withTimeout(5_000L) {
+                while (db.chapterDao().getChapterByIdSync("ch_queue_1")?.confidenceLevel != 5) {
+                    kotlinx.coroutines.yield()
+                }
             }
-            val afterLowClamp = db.chapterDao().getAllChaptersSync().first { it.id == "ch_guard_1" }
-            assertEquals("THEORY_IN_PROGRESS", afterLowClamp.status)
-            assertEquals(1, afterLowClamp.confidenceLevel)
+            val importSession = (coordinator.beginImport() as ImportBeginResult.Acquired).session
+            awaitMainUntil { vm1.lastMutationRejection.value is MutationResult.Rejected.ImportInProgress }
+            coordinator.endImportAfterFailureOrCancellation(importSession)
 
-            vm.updateChapterProgress(afterLowClamp, "PRACTICE_PENDING", 9, expectedGeneration = 0L)
-            awaitMainUntil {
-                vm.uiSnapshotState.value.snapshot?.chapters?.firstOrNull { it.id == "ch_guard_1" }?.let {
-                    it.status == "PRACTICE_PENDING" && it.confidenceLevel == 5
-                } == true
-            }
-            val afterHighClamp = db.chapterDao().getAllChaptersSync().first { it.id == "ch_guard_1" }
-            assertEquals("PRACTICE_PENDING", afterHighClamp.status)
-            assertEquals(5, afterHighClamp.confidenceLevel)
-
-            // 3. SQLite ABORT error emits one-shot chapterUpdateErrorNotice and does not crash.
-            db.openHelper.writableDatabase.execSQL(
-                "CREATE TRIGGER fail_chapter_update BEFORE UPDATE ON chapters BEGIN SELECT RAISE(ABORT, 'disk_full_chapter'); END"
-            )
-            vm.updateChapterProgress(afterHighClamp, "MASTERED", 4, expectedGeneration = 0L)
-            awaitMainUntil { vm.chapterUpdateErrorNotice.value != null }
-            db.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_chapter_update")
-
-            val notice = vm.chapterUpdateErrorNotice.value!!
-            assertEquals("Couldn't save chapter progress. Please try again.", notice.message)
-            val afterAbort = db.chapterDao().getAllChaptersSync().first { it.id == "ch_guard_1" }
-            assertEquals("PRACTICE_PENDING", afterAbort.status)
-            assertEquals(5, afterAbort.confidenceLevel)
-
-            // Wrong eventId does not clear the active notice; matching eventId clears it.
-            vm.acknowledgeChapterUpdateError(notice.eventId - 1L)
-            assertNotNull(vm.chapterUpdateErrorNotice.value)
-            vm.acknowledgeChapterUpdateError(notice.eventId)
-            assertNull(vm.chapterUpdateErrorNotice.value)
+            val afterImportBlock = db.chapterDao().getChapterByIdSync("ch_queue_1")!!
+            assertEquals(5, afterImportBlock.confidenceLevel)
+            assertEquals("NOT_STARTED", afterImportBlock.status)
+            assertNotNull(vm1.mutationRejectionNotice.value)
 
             collectJob1.cancelAndJoin()
             collectJob1 = null
 
-            // 4. CancellationException is not turned into a chapter update error notice.
-            val vmCancel = createViewModel(store2, repository, autoInitialize = false)
-            collectJob2 = launch(start = CoroutineStart.UNDISPATCHED) { vmCancel.uiSnapshotState.collect {} }
+            // Scenario 10: ViewModel clear cancels queued Tap 2 and releases lock cleanly without error notice.
+            val vm2 = createViewModel(store2, repository, autoInitialize = false)
+            collectJob2 = launch(start = CoroutineStart.UNDISPATCHED) { vm2.uiSnapshotState.collect {} }
             awaitMainUntil {
-                vmCancel.uiSnapshotState.value.snapshot?.chapters?.any { it.id == "ch_guard_1" } == true
+                vm2.uiSnapshotState.value.snapshot?.chapters?.any { it.id == "ch_queue_1" } == true
             }
             val enteredCancel = CompletableDeferred<Unit>()
             val releaseCancel = CompletableDeferred<Unit>()
@@ -7313,18 +7508,26 @@ class StartupRecoveryViewModelTest {
                     releaseCancel.await()
                 }
             }
-            vmCancel.updateChapterProgress(afterHighClamp, "MASTERED", 4, expectedGeneration = 0L)
-            // Pump StandardTestDispatcher so viewModelScope.launch enters TrackingIoDispatcher.
-            awaitMainUntil { ioDispatcher.totalDispatches >= cancelBaseline + 1 }
+            vm2.setChapterConfidence("ch_queue_1", 1, expectedGeneration = 0L)
+            vm2.advanceChapterStatus("ch_queue_1", expectedGeneration = 0L)
             withTimeout(5_000L) { enteredCancel.await() }
             store2.clear()
             releaseCancel.complete(Unit)
             ioDispatcher.onBeforeDispatch = null
             ioDispatcher.awaitNextDispatchCompleted()
-            assertNull(vmCancel.chapterUpdateErrorNotice.value)
-            val afterCancel = db.chapterDao().getAllChaptersSync().first { it.id == "ch_guard_1" }
-            assertEquals("PRACTICE_PENDING", afterCancel.status)
+
+            assertNull(vm2.chapterUpdateErrorNotice.value)
+            val afterCancel = db.chapterDao().getChapterByIdSync("ch_queue_1")!!
             assertEquals(5, afterCancel.confidenceLevel)
+            assertEquals("NOT_STARTED", afterCancel.status)
+            // Verify coordinator lock is completely released after ViewModel clear and follow-up mutation succeeds.
+            val checkSession = (coordinator.beginImport() as ImportBeginResult.Acquired).session
+            coordinator.endImportAfterFailureOrCancellation(checkSession)
+            val followUp = repository.advanceChapterStatus("ch_queue_1", expectedGeneration = 0L)
+            assertEquals(MutationResult.Success(true, 0L), followUp)
+            val afterFollowUp = db.chapterDao().getChapterByIdSync("ch_queue_1")!!
+            assertEquals(5, afterFollowUp.confidenceLevel)
+            assertEquals("THEORY_IN_PROGRESS", afterFollowUp.status)
         } finally {
             ioDispatcher.onBeforeDispatch = null
             collectJob1?.cancelAndJoin()

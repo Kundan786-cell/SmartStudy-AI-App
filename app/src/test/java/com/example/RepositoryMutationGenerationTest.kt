@@ -263,13 +263,24 @@ class RepositoryMutationGenerationTest {
         )
         assertEquals("Updated Aspirant", db.userProfileDao().getProfile()!!.displayName)
 
-        // 4. updateChapterStatus
+        // 4. Targeted chapter mutations: confidence + status advance + explicit setChapterStatus
         val chapter1 = db.chapterDao().getAllChaptersSync().first { it.id == "ch_Idle_1" }
         assertEquals(
-            MutationResult.Success(Unit, 0L),
-            repository.updateChapterStatus(chapter1.copy(status = "MASTERED", confidenceLevel = 5), gen)
+            MutationResult.Success(true, 0L),
+            repository.updateChapterConfidence(chapter1.id, 5, gen)
+        )
+        assertEquals(
+            MutationResult.Success(true, 0L),
+            repository.setChapterStatus(chapter1.id, "MASTERED", gen)
         )
         assertEquals(2, db.subjectDao().getSubjectById("physics")!!.completedChapters)
+        assertEquals(
+            MutationResult.Success(true, 0L),
+            repository.advanceChapterStatus(chapter1.id, gen)
+        )
+        assertEquals("NOT_STARTED", db.chapterDao().getChapterByIdSync(chapter1.id)!!.status)
+        assertEquals(5, db.chapterDao().getChapterByIdSync(chapter1.id)!!.confidenceLevel)
+        assertEquals(1, db.subjectDao().getSubjectById("physics")!!.completedChapters)
 
         // 5. addTask
         val addResult = repository.addTask(
@@ -413,7 +424,9 @@ class RepositoryMutationGenerationTest {
         assertEquals(rejected, repository.reconcileSubjectCounts(0L))
         assertEquals(rejected, repository.reconcileStreakForToday(0L, today))
         assertEquals(rejected, repository.updateProfile(existingProfile.copy(displayName = "Nope"), 0L))
-        assertEquals(rejected, repository.updateChapterStatus(existingChapter.copy(status = "MASTERED"), 0L))
+        assertEquals(rejected, repository.updateChapterConfidence(existingChapter.id, 5, 0L))
+        assertEquals(rejected, repository.advanceChapterStatus(existingChapter.id, 0L))
+        assertEquals(rejected, repository.setChapterStatus(existingChapter.id, "MASTERED", 0L))
         assertEquals(
             rejected,
             repository.addTask(
@@ -488,7 +501,10 @@ class RepositoryMutationGenerationTest {
         assertEquals(expectedStale, repository.reconcileSubjectCounts(0L))
         assertEquals(expectedStale, repository.reconcileStreakForToday(0L, today))
         assertEquals(expectedStale, repository.updateProfile(oldProfile.copy(displayName = "Stale Profile"), 0L))
-        assertEquals(expectedStale, repository.updateChapterStatus(oldChapter.copy(status = "MASTERED"), 0L))
+        assertEquals(expectedStale, repository.updateChapterConfidence(oldChapter.id, 5, 0L))
+        assertEquals(expectedStale, repository.advanceChapterStatus(oldChapter.id, 0L))
+        assertEquals(expectedStale, repository.setChapterStatus(oldChapter.id, "MASTERED", 0L))
+        assertEquals(expectedStale, repository.setChapterStatus(oldChapter.id, "INVALID_STATUS", 0L))
         assertEquals(
             expectedStale,
             repository.addTask(
@@ -1228,5 +1244,53 @@ class RepositoryMutationGenerationTest {
 
         assertTrue(job.isCancelled)
         assertEquals(beforeMessages, db.chatDao().getAllMessagesSync())
+    }
+
+    @Test
+    fun chapterTargetedMutations_concurrentUpdatesMetadataPreservationClampingAndDeletedNoOp() = runBlocking {
+        val db = createDatabase(queryExecutorThreads = 4)
+        seedBaselineData(db, tag = "TargetedChapter")
+        val repository = StudyRepository(db, Dispatchers.IO)
+        val gen = 0L
+
+        val target = db.chapterDao().getAllChaptersSync().first { it.id == "ch_TargetedChapter_1" }
+        val originalFormula = target.keyFormulaSummary
+        val initialConfidence = target.confidenceLevel
+
+        // Set status right before MASTERED, then run confidence + advance concurrently.
+        assertEquals(
+            MutationResult.Success(true, gen),
+            repository.setChapterStatus(target.id, " revision_pending ", gen)
+        )
+        val confDeferred = async(Dispatchers.IO) {
+            repository.updateChapterConfidence(target.id, 5, gen)
+        }
+        val statusDeferred = async(Dispatchers.IO) {
+            repository.advanceChapterStatus(target.id, gen)
+        }
+        assertEquals(MutationResult.Success(true, gen), confDeferred.await())
+        assertEquals(MutationResult.Success(true, gen), statusDeferred.await())
+
+        val afterConcurrent = db.chapterDao().getChapterByIdSync(target.id)!!
+        assertEquals("MASTERED", afterConcurrent.status)
+        assertEquals(5, afterConcurrent.confidenceLevel)
+        assertEquals(originalFormula, afterConcurrent.keyFormulaSummary)
+        assertEquals(2, db.subjectDao().getSubjectById("physics")!!.completedChapters)
+
+        // Clamping [1, 5] and invalid status safety.
+        assertEquals(MutationResult.Success(true, gen), repository.updateChapterConfidence(target.id, 0, gen))
+        assertEquals(1, db.chapterDao().getChapterByIdSync(target.id)!!.confidenceLevel)
+        assertEquals(MutationResult.Success(true, gen), repository.updateChapterConfidence(target.id, 9, gen))
+        assertEquals(5, db.chapterDao().getChapterByIdSync(target.id)!!.confidenceLevel)
+        assertEquals(MutationResult.Success(false, gen), repository.setChapterStatus(target.id, "BOGUS", gen))
+        assertEquals("MASTERED", db.chapterDao().getChapterByIdSync(target.id)!!.status)
+
+        // Deleted chapter ID is a silent no-op across all targeted repository methods.
+        val beforeSubjects = db.subjectDao().getAllSubjectsSync()
+        assertEquals(MutationResult.Success(false, gen), repository.updateChapterConfidence("missing_ch", 3, gen))
+        assertEquals(MutationResult.Success(false, gen), repository.advanceChapterStatus("missing_ch", gen))
+        assertEquals(MutationResult.Success(false, gen), repository.setChapterStatus("missing_ch", "MASTERED", gen))
+        assertEquals(beforeSubjects, db.subjectDao().getAllSubjectsSync())
+        assertTrue(initialConfidence in 1..5)
     }
 }

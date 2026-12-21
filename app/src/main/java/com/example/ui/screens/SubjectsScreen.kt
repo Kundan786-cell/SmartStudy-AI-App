@@ -48,20 +48,13 @@ private fun subjectAccentColor(subjectId: String): Color = when (subjectId.lower
     else -> IndigoPrimary
 }
 
-private fun nextChapterStatus(currentStatus: String): String = when (currentStatus) {
-    "NOT_STARTED" -> "THEORY_IN_PROGRESS"
-    "THEORY_IN_PROGRESS" -> "PRACTICE_PENDING"
-    "PRACTICE_PENDING" -> "REVISION_PENDING"
-    "REVISION_PENDING" -> "MASTERED"
-    else -> "NOT_STARTED"
-}
-
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SubjectsScreen(
     subjects: List<SubjectEntity>,
     chapters: List<ChapterEntity>,
-    onUpdateChapterProgress: (ChapterEntity, String, Int) -> Unit,
+    onSetChapterConfidence: (chapterId: String, confidence: Int) -> Unit,
+    onAdvanceChapterStatus: (chapterId: String) -> Unit,
     selectedSubjectId: String? = null,
     selectedClassLevel: String = "ALL",
     onSelectSubject: ((String?) -> Unit)? = null,
@@ -549,7 +542,7 @@ fun SubjectsScreen(
                                                 val isFilled = star <= chapter.confidenceLevel
                                                 IconButton(
                                                     onClick = {
-                                                        onUpdateChapterProgress(chapter, chapter.status, star)
+                                                        onSetChapterConfidence(chapter.id, star)
                                                     },
                                                     modifier = Modifier
                                                         .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
@@ -571,11 +564,7 @@ fun SubjectsScreen(
 
                                     FilledTonalButton(
                                         onClick = {
-                                            onUpdateChapterProgress(
-                                                chapter,
-                                                nextChapterStatus(chapter.status),
-                                                chapter.confidenceLevel
-                                            )
+                                            onAdvanceChapterStatus(chapter.id)
                                         },
                                         modifier = Modifier
                                             .align(Alignment.CenterVertically)
