@@ -321,6 +321,11 @@ data class ChapterUpdateErrorNotice(
     val message: String
 )
 
+data class TaskUpdateErrorNotice(
+    val eventId: Long,
+    val message: String
+)
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class StudyViewModel internal constructor(
     application: Application,
@@ -594,6 +599,11 @@ class StudyViewModel internal constructor(
     val chapterUpdateErrorNotice: StateFlow<ChapterUpdateErrorNotice?> = _chapterUpdateErrorNotice.asStateFlow()
     private val chapterMutationMutex = Mutex()
 
+    private val taskUpdateErrorSeq = AtomicLong(0L)
+    private val _taskUpdateErrorNotice = MutableStateFlow<TaskUpdateErrorNotice?>(null)
+    val taskUpdateErrorNotice: StateFlow<TaskUpdateErrorNotice?> = _taskUpdateErrorNotice.asStateFlow()
+    private val taskMutationMutex = Mutex()
+
     private val pomodoroImportLock = Any()
     private val chatStateLock = Any()
     private val importAdmissionActive = AtomicBoolean(false)
@@ -814,6 +824,19 @@ class StudyViewModel internal constructor(
 
     fun acknowledgeChapterUpdateError(eventId: Long) {
         _chapterUpdateErrorNotice.update { current ->
+            if (current?.eventId == eventId) null else current
+        }
+    }
+
+    private fun publishTaskUpdateError(message: String) {
+        _taskUpdateErrorNotice.value = TaskUpdateErrorNotice(
+            eventId = taskUpdateErrorSeq.incrementAndGet(),
+            message = message
+        )
+    }
+
+    fun acknowledgeTaskUpdateError(eventId: Long) {
+        _taskUpdateErrorNotice.update { current ->
             if (current?.eventId == eventId) null else current
         }
     }
@@ -2909,46 +2932,74 @@ class StudyViewModel internal constructor(
         }
     }
 
-    fun toggleTask(task: TaskEntity, expectedGeneration: Long) {
-        val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
-        val capturedGeneration = readySnapshot.generation
-        viewModelScope.launch {
-            recordMutationOutcome(
-                repository.toggleTaskCompletion(task, expectedGeneration = capturedGeneration)
-            )
-        }
-    }
-
-    fun deleteTask(task: TaskEntity, expectedGeneration: Long) {
-        val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
-        deleteTaskWithReadySnapshot(task, readySnapshot)
-    }
-
-    private fun deleteTaskWithReadySnapshot(
-        task: TaskEntity,
-        readySnapshot: VersionedStudySnapshot
+    private fun enqueueTaskMutation(
+        expectedGeneration: Long,
+        errorMessage: String,
+        action: suspend (capturedGeneration: Long) -> MutationResult<Boolean>,
+        onSucceeded: ((Boolean) -> Unit)? = null
     ) {
+        val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
         val capturedGeneration = readySnapshot.generation
-        synchronized(pomodoroImportLock) {
-            val activeTask = _activePomodoroTask.value
-            val fingerprint = savedPomodoroTaskFingerprint
-            if ((activeTask != null && activeTask.id == task.id) ||
-                (fingerprint != null && fingerprint.id == task.id)
-            ) {
-                val preservedSubject = activeTask?.subjectId?.takeIf { it.isNotBlank() }
-                    ?: fingerprint?.subjectId?.takeIf { it.isNotBlank() }
-                    ?: _activePomodoroSubjectId.value.ifBlank { "general" }
-                _activePomodoroSubjectId.value = preservedSubject
-                _activePomodoroTask.value = null
-                savedPomodoroTaskFingerprint = null
-                persistPomodoroStateLocked()
+        viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            taskMutationMutex.withLock {
+                try {
+                    val result = action(capturedGeneration)
+                    recordMutationOutcome(result)
+                    if (result is MutationResult.Success) {
+                        onSucceeded?.invoke(result.value)
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    if (isFatalJvmError(t)) throw t
+                    try {
+                        android.util.Log.w("StudyViewModel", "Task mutation failed", t)
+                    } catch (_: RuntimeException) {
+                        // Safe fallback when android.util.Log is unmocked in JVM tests
+                    }
+                    publishTaskUpdateError(errorMessage)
+                }
             }
         }
-        viewModelScope.launch {
-            recordMutationOutcome(
-                repository.deleteTask(task, expectedGeneration = capturedGeneration)
-            )
-        }
+    }
+
+    fun toggleTask(taskId: Long, expectedGeneration: Long) {
+        enqueueTaskMutation(
+            expectedGeneration = expectedGeneration,
+            errorMessage = "Couldn't update task status. Please try again.",
+            action = { capturedGeneration ->
+                repository.toggleTaskCompletion(taskId, expectedGeneration = capturedGeneration)
+            }
+        )
+    }
+
+    fun deleteTask(taskId: Long, expectedGeneration: Long) {
+        enqueueTaskMutation(
+            expectedGeneration = expectedGeneration,
+            errorMessage = "Couldn't delete task. Please try again.",
+            action = { capturedGeneration ->
+                repository.deleteTask(taskId, expectedGeneration = capturedGeneration)
+            },
+            onSucceeded = { _ ->
+                // Detach only after DB transaction succeeds (or confirms task is already absent)
+                // and only if Pomodoro still references this exact task ID.
+                synchronized(pomodoroImportLock) {
+                    val activeTask = _activePomodoroTask.value
+                    val fingerprint = savedPomodoroTaskFingerprint
+                    if ((activeTask != null && activeTask.id == taskId) ||
+                        (fingerprint != null && fingerprint.id == taskId)
+                    ) {
+                        val preservedSubject = activeTask?.subjectId?.takeIf { it.isNotBlank() }
+                            ?: fingerprint?.subjectId?.takeIf { it.isNotBlank() }
+                            ?: _activePomodoroSubjectId.value.ifBlank { "general" }
+                        _activePomodoroSubjectId.value = preservedSubject
+                        _activePomodoroTask.value = null
+                        savedPomodoroTaskFingerprint = null
+                        persistPomodoroStateLocked()
+                    }
+                }
+            }
+        )
     }
 
     fun setBacklogDailyBufferHours(hours: Float) {
@@ -4484,6 +4535,7 @@ class StudyViewModel internal constructor(
         _lastMutationRejection.value = null
         _mutationRejectionNotice.value = null
         _chapterUpdateErrorNotice.value = null
+        _taskUpdateErrorNotice.value = null
         val today = LocalDate.now().toString()
         _todayDate.value = today
         updateSelectedDateState(today)

@@ -491,21 +491,21 @@ class StudyRepository internal constructor(
     }
 
     suspend fun toggleTaskCompletion(
-        task: TaskEntity,
+        taskId: Long,
         expectedGeneration: Long,
         today: LocalDate = LocalDate.now()
-    ): MutationResult<Unit> = withContext(ioDispatcher) {
+    ): MutationResult<Boolean> = withContext(ioDispatcher) {
         coordinator.withMutation(database, expectedGeneration) {
-            BacklogRecoveryManager.toggleTaskCompletion(taskSyncStore, task, today)
+            BacklogRecoveryManager.toggleTaskCompletion(taskSyncStore, taskId, today)
         }
     }
 
     suspend fun deleteTask(
-        task: TaskEntity,
+        taskId: Long,
         expectedGeneration: Long
-    ): MutationResult<Unit> = withContext(ioDispatcher) {
+    ): MutationResult<Boolean> = withContext(ioDispatcher) {
         coordinator.withMutation(database, expectedGeneration) {
-            BacklogRecoveryManager.deleteTaskSafely(taskSyncStore, task)
+            BacklogRecoveryManager.deleteTaskSafely(taskSyncStore, taskId)
         }
     }
 

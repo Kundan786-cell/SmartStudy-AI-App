@@ -308,8 +308,8 @@ class RepositoryMutationGenerationTest {
         // 7. toggleTaskCompletion
         val editedTask = db.taskDao().getTaskById(addedTaskId)!!
         assertEquals(
-            MutationResult.Success(Unit, 0L),
-            repository.toggleTaskCompletion(editedTask, expectedGeneration = gen, today = today)
+            MutationResult.Success(true, 0L),
+            repository.toggleTaskCompletion(addedTaskId, expectedGeneration = gen, today = today)
         )
         assertEquals("COMPLETED", db.taskDao().getTaskById(addedTaskId)!!.status)
 
@@ -326,8 +326,8 @@ class RepositoryMutationGenerationTest {
 
         // 10. deleteTask
         assertEquals(
-            MutationResult.Success(Unit, 0L),
-            repository.deleteTask(db.taskDao().getTaskById(addedTaskId)!!, expectedGeneration = gen)
+            MutationResult.Success(true, 0L),
+            repository.deleteTask(addedTaskId, expectedGeneration = gen)
         )
         assertNull(db.taskDao().getTaskById(addedTaskId))
 
@@ -435,8 +435,8 @@ class RepositoryMutationGenerationTest {
             )
         )
         assertEquals(rejected, repository.updateTask(existingTask.copy(title = "Nope"), 0L))
-        assertEquals(rejected, repository.toggleTaskCompletion(existingTask, 0L, today))
-        assertEquals(rejected, repository.deleteTask(existingTask, 0L))
+        assertEquals(rejected, repository.toggleTaskCompletion(existingTask.id, 0L, today))
+        assertEquals(rejected, repository.deleteTask(existingTask.id, 0L))
         assertEquals(
             rejected,
             repository.addBacklog(
@@ -513,8 +513,8 @@ class RepositoryMutationGenerationTest {
             )
         )
         assertEquals(expectedStale, repository.updateTask(oldTask.copy(title = "Stale Edit"), 0L))
-        assertEquals(expectedStale, repository.toggleTaskCompletion(oldTask, 0L, today))
-        assertEquals(expectedStale, repository.deleteTask(oldTask, 0L))
+        assertEquals(expectedStale, repository.toggleTaskCompletion(oldTask.id, 0L, today))
+        assertEquals(expectedStale, repository.deleteTask(oldTask.id, 0L))
         assertEquals(
             expectedStale,
             repository.addBacklog(
@@ -1293,4 +1293,25 @@ class RepositoryMutationGenerationTest {
         assertEquals(beforeSubjects, db.subjectDao().getAllSubjectsSync())
         assertTrue(initialConfidence in 1..5)
     }
+
+    @Test
+    fun deletedTaskToggleAndDeleteReturnFalseWithoutSideEffects() = runBlocking {
+        val db = createDatabase(queryExecutorThreads = 4)
+        seedBaselineData(db, tag = "DeletedTaskNoOp")
+        val repository = StudyRepository(db, Dispatchers.IO)
+        val today = LocalDate.of(2026, 3, 21)
+        val gen = 0L
+
+        val beforeLogs = db.studyLogDao().getAllLogsSync()
+        val beforeProfile = db.userProfileDao().getProfile()
+        val beforeBacklogs = db.backlogDao().getAllBacklogsSync()
+
+        assertEquals(MutationResult.Success(false, gen), repository.toggleTaskCompletion(999_999L, gen, today))
+        assertEquals(MutationResult.Success(false, gen), repository.deleteTask(999_999L, gen))
+
+        assertEquals(beforeLogs, db.studyLogDao().getAllLogsSync())
+        assertEquals(beforeProfile, db.userProfileDao().getProfile())
+        assertEquals(beforeBacklogs, db.backlogDao().getAllBacklogsSync())
+    }
 }
+

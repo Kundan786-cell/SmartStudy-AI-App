@@ -916,12 +916,11 @@ object BacklogRecoveryManager {
 
     suspend fun toggleTaskCompletion(
         store: StudyTaskSyncStore,
-        task: TaskEntity,
+        taskId: Long,
         today: LocalDate = LocalDate.now()
-    ) {
-        store.withTransaction {
-            val currentTask = store.getTaskById(task.id) ?: task
-            val markingCompleted = currentTask.status != "COMPLETED"
+    ): Boolean = store.withTransaction {
+        val currentTask = store.getTaskById(taskId) ?: return@withTransaction false
+        val markingCompleted = currentTask.status != "COMPLETED"
             val newStatus = if (markingCompleted) "COMPLETED" else "PENDING"
             val existingLogs = store.getLogsForTask(currentTask.id)
             val loggedMinutes = existingLogs.sumOf { it.sessionMinutes.coerceAtLeast(0) }
@@ -1007,8 +1006,8 @@ object BacklogRecoveryManager {
                     }
                 }
             }
+            true
         }
-    }
 
     suspend fun recordStudySession(
         store: StudyTaskSyncStore,
@@ -1207,17 +1206,18 @@ object BacklogRecoveryManager {
     }
 
     /**
-     * Atomically deletes [task] while preserving all historical [StudyLogEntity] records
-     * (detaching their `taskId` to `null` so study minutes, charts, and streaks remain intact
-     * without dangling task IDs) and reconciling any linked [BacklogEntity] status and
-     * `scheduledRecoveryDate` from remaining active tasks.
+     * Atomically deletes the task identified by [taskId] while preserving all historical
+     * [StudyLogEntity] records (detaching their `taskId` to `null` so study minutes, charts, and
+     * streaks remain intact without dangling task IDs) and reconciling any linked [BacklogEntity]
+     * status and `scheduledRecoveryDate` from remaining active tasks.
+     *
+     * Returns `false` without side effects if no task with [taskId] exists.
      */
     suspend fun deleteTaskSafely(
         store: StudyTaskSyncStore,
-        task: TaskEntity
-    ) {
-        store.withTransaction {
-            val currentTask = store.getTaskById(task.id) ?: return@withTransaction
+        taskId: Long
+    ): Boolean = store.withTransaction {
+        val currentTask = store.getTaskById(taskId) ?: return@withTransaction false
 
             store.detachLogsFromTask(currentTask.id)
             store.deleteTask(currentTask)
@@ -1263,8 +1263,8 @@ object BacklogRecoveryManager {
                     }
                 }
             }
+            true
         }
-    }
 
     /**
      * Atomically deletes [backlog] ONLY when no tasks reference it and no recovery progress exists.

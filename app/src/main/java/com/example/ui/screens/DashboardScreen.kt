@@ -42,7 +42,7 @@ fun DashboardScreen(
     loggedMinutesByTaskId: Map<Long, Int> = emptyMap(),
     backlogs: List<BacklogEntity>,
     chapters: List<ChapterEntity>,
-    onToggleTask: (TaskEntity) -> Unit,
+    onToggleTask: (Long) -> Unit,
     onStartPomodoro: (TaskEntity?) -> Unit,
     onNavigateToBacklogs: () -> Unit,
     onNavigateToAiMentor: () -> Unit,
@@ -442,7 +442,7 @@ fun DashboardScreen(
                     ) {
                         Checkbox(
                             checked = isCompleted,
-                            onCheckedChange = { onToggleTask(task) },
+                            onCheckedChange = { onToggleTask(task.id) },
                             colors = CheckboxDefaults.colors(
                                 checkedColor = StatusSuccess,
                                 uncheckedColor = MaterialTheme.colorScheme.onSurfaceVariant

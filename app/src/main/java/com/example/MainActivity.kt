@@ -145,6 +145,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
     val importUiState by viewModel.importUiState.collectAsStateWithLifecycle()
     val mutationRejectionNotice by viewModel.mutationRejectionNotice.collectAsStateWithLifecycle()
     val chapterUpdateErrorNotice by viewModel.chapterUpdateErrorNotice.collectAsStateWithLifecycle()
+    val taskUpdateErrorNotice by viewModel.taskUpdateErrorNotice.collectAsStateWithLifecycle()
     val isImportModalOrTransitionActive = isImportOwningModalUi(
         importUiState = importUiState,
         isImportInProgress = uiState.isImportInProgress
@@ -232,6 +233,17 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
             duration = SnackbarDuration.Short
         )
         viewModel.acknowledgeChapterUpdateError(notice.eventId)
+    }
+
+    LaunchedEffect(taskUpdateErrorNotice?.eventId) {
+        val notice = taskUpdateErrorNotice ?: return@LaunchedEffect
+        snackbarHostState.currentSnackbarData?.dismiss()
+        snackbarHostState.showSnackbar(
+            message = notice.message,
+            actionLabel = appContext.getString(R.string.snackbar_action_dismiss),
+            duration = SnackbarDuration.Short
+        )
+        viewModel.acknowledgeTaskUpdateError(notice.eventId)
     }
 
     // Suppress Pomodoro dialog cleanly whenever Import owns modal or transition UI (without cancelling paused timer state).
@@ -624,9 +636,9 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                     loggedMinutesByTaskId = uiState.loggedMinutesByTaskId,
                     backlogs = snapshot.backlogs,
                     chapters = snapshot.chapters,
-                    onToggleTask = { task ->
+                    onToggleTask = { taskId ->
                         dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
-                            viewModel.toggleTask(task, expectedGeneration = gen)
+                            viewModel.toggleTask(taskId, expectedGeneration = gen)
                         }
                     },
                     onStartPomodoro = { task ->
@@ -654,9 +666,9 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                     onSelectDate = { viewModel.setSelectedDate(it) },
                     tasks = uiState.tasksForSelectedDate,
                     loggedMinutesByTaskId = uiState.loggedMinutesByTaskId,
-                    onToggleTask = { task ->
+                    onToggleTask = { taskId ->
                         dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
-                            viewModel.toggleTask(task, expectedGeneration = gen)
+                            viewModel.toggleTask(taskId, expectedGeneration = gen)
                         }
                     },
                     onStartPomodoro = { task ->
@@ -698,14 +710,14 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                     onSelectCategory = { viewModel.setTasksCategoryFilter(it) },
                     onSelectSubject = { viewModel.setTasksSubjectFilter(it) },
                     onClearFilters = { viewModel.clearTasksFilters() },
-                    onToggleTask = { task ->
+                    onToggleTask = { taskId ->
                         dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
-                            viewModel.toggleTask(task, expectedGeneration = gen)
+                            viewModel.toggleTask(taskId, expectedGeneration = gen)
                         }
                     },
-                    onDeleteTask = { task ->
+                    onDeleteTask = { taskId ->
                         dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
-                            viewModel.deleteTask(task, expectedGeneration = gen)
+                            viewModel.deleteTask(taskId, expectedGeneration = gen)
                         }
                     },
                     onStartPomodoro = { task ->

@@ -714,7 +714,7 @@ class StudyDataImportViewModelTest {
 
             // Stale gen=0 callback after import rejects cleanly and does not mutate new gen=1 data
             val importedTask = refreshedUi.allTasks.single()
-            vm.toggleTask(importedTask, expectedGeneration = 0L)
+            vm.toggleTask(importedTask.id, expectedGeneration = 0L)
             mainDispatcher.scheduler.runCurrent()
             assertEquals(
                 MutationResult.Rejected.StaleGeneration(expected = 0L, actual = 1L),

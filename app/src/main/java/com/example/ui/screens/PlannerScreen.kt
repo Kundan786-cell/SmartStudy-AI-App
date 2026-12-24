@@ -63,7 +63,7 @@ fun PlannerScreen(
     onSelectDate: (String) -> Unit,
     tasks: List<TaskEntity>,
     loggedMinutesByTaskId: Map<Long, Int> = emptyMap(),
-    onToggleTask: (TaskEntity) -> Unit,
+    onToggleTask: (Long) -> Unit,
     onStartPomodoro: (TaskEntity?) -> Unit,
     onAddTaskClick: () -> Unit,
     onAddTaskAtSlot: (date: String, time: String) -> Unit = { _, _ -> onAddTaskClick() },
@@ -543,7 +543,7 @@ fun PlannerScreen(
 private fun PlannerTaskCard(
     task: TaskEntity,
     loggedMinutes: Int = 0,
-    onToggleTask: (TaskEntity) -> Unit,
+    onToggleTask: (Long) -> Unit,
     onEditTask: (TaskEntity) -> Unit,
     onStartPomodoro: (TaskEntity?) -> Unit
 ) {
@@ -571,7 +571,7 @@ private fun PlannerTaskCard(
         ) {
             Checkbox(
                 checked = isCompleted,
-                onCheckedChange = { onToggleTask(task) },
+                onCheckedChange = { onToggleTask(task.id) },
                 colors = CheckboxDefaults.colors(checkedColor = StatusSuccess)
             )
             Spacer(modifier = Modifier.width(6.dp))

@@ -39,8 +39,8 @@ fun TasksScreen(
     tasks: List<TaskEntity>,
     subjects: List<SubjectEntity>,
     loggedMinutesByTaskId: Map<Long, Int> = emptyMap(),
-    onToggleTask: (TaskEntity) -> Unit,
-    onDeleteTask: (TaskEntity) -> Unit,
+    onToggleTask: (Long) -> Unit,
+    onDeleteTask: (Long) -> Unit,
     onStartPomodoro: (TaskEntity?) -> Unit,
     onOpenCreateTask: () -> Unit,
     onEditTask: (TaskEntity) -> Unit,
@@ -280,7 +280,7 @@ fun TasksScreen(
                             ) {
                                 Checkbox(
                                     checked = isCompleted,
-                                    onCheckedChange = { onToggleTask(task) },
+                                    onCheckedChange = { onToggleTask(task.id) },
                                     colors = CheckboxDefaults.colors(checkedColor = StatusSuccess)
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
@@ -371,7 +371,7 @@ fun TasksScreen(
                                             )
                                         }
                                     }
-                                    IconButton(onClick = { onDeleteTask(task) }) {
+                                    IconButton(onClick = { onDeleteTask(task.id) }) {
                                         Icon(
                                             imageVector = Icons.Default.DeleteOutline,
                                             contentDescription = "Delete",

@@ -3175,7 +3175,7 @@ class StartupRecoveryViewModelTest {
             )
             assertTrue(pomoResult is MutationResult.Success)
             val toggleResult = repository.toggleTaskCompletion(
-                task = db.taskDao().getTaskById(initialTask.id)!!,
+                taskId = initialTask.id,
                 expectedGeneration = 0L,
                 today = today
             )
@@ -3200,7 +3200,7 @@ class StartupRecoveryViewModelTest {
             // Concurrent deletion before edit transaction must NOT recreate task and must show error.
             vm.openEditTaskDialog(finalTask, expectedGeneration = 0L)
             vm.updateTaskDraftTitle("Should Not Recreate")
-            val deleteResult = repository.deleteTask(finalTask, expectedGeneration = 0L)
+            val deleteResult = repository.deleteTask(finalTask.id, expectedGeneration = 0L)
             assertTrue(deleteResult is MutationResult.Success)
 
             vm.submitTaskDialog()
@@ -3429,7 +3429,7 @@ class StartupRecoveryViewModelTest {
         )
         assertTrue(pomoResult is MutationResult.Success)
         val toggleResult = repository.toggleTaskCompletion(
-            task = db.taskDao().getTaskById(initialTask.id)!!,
+            taskId = initialTask.id,
             expectedGeneration = 0L,
             today = today
         )
@@ -7530,6 +7530,349 @@ class StartupRecoveryViewModelTest {
             assertEquals("THEORY_IN_PROGRESS", afterFollowUp.status)
         } finally {
             ioDispatcher.onBeforeDispatch = null
+            collectJob1?.cancelAndJoin()
+            collectJob2?.cancelAndJoin()
+            store1.clear()
+            store2.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun taskMutations_serializeDoubleToggleToggleDeleteAndDeleteToggleInFifoOrder(): Unit = runBlocking {
+        val db = createDatabase(queryExecutorThreads = 4)
+        val today = LocalDate.now()
+        seedUnreconciledDataset(db, tag = "TaskFifo", today = today)
+        db.openHelper.writableDatabase.execSQL(
+            "CREATE TABLE test_task_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, new_status TEXT NOT NULL)"
+        )
+        db.openHelper.writableDatabase.execSQL(
+            "CREATE TRIGGER trg_task_status AFTER UPDATE OF status ON tasks " +
+                "BEGIN INSERT INTO test_task_events(new_status) VALUES (NEW.status); END"
+        )
+        fun readTaskEventStatuses(): List<String> {
+            val out = mutableListOf<String>()
+            db.openHelper.readableDatabase.query("SELECT new_status FROM test_task_events ORDER BY seq ASC").use { c ->
+                while (c.moveToNext()) out.add(c.getString(0))
+            }
+            return out
+        }
+        fun clearTaskEvents() {
+            db.openHelper.writableDatabase.execSQL("DELETE FROM test_task_events")
+        }
+
+        val taskA = db.taskDao().insertTask(
+            TaskEntity(subjectId = "physics", title = "Double Toggle", scheduledDate = today.toString(), estimatedMinutes = 30)
+        )
+        val taskB = db.taskDao().insertTask(
+            TaskEntity(subjectId = "physics", title = "Toggle Then Delete", scheduledDate = today.toString(), estimatedMinutes = 40)
+        )
+        val taskC = db.taskDao().insertTask(
+            TaskEntity(subjectId = "physics", title = "Delete Then Toggle", scheduledDate = today.toString(), estimatedMinutes = 50)
+        )
+        val sentinelId = db.taskDao().insertTask(
+            TaskEntity(subjectId = "physics", title = "Sentinel", scheduledDate = today.toString(), estimatedMinutes = 15)
+        )
+
+        val repository = StudyRepository(db, Dispatchers.IO)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+        var blockerJob: Job? = null
+        var blockerRelease: CompletableDeferred<Unit>? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            awaitMainUntil {
+                vm.uiSnapshotState.value.snapshot?.tasks?.any { it.id == sentinelId } == true
+            }
+
+            // Scenario 6: rapid double-toggle executes PENDING -> COMPLETED -> PENDING in strict FIFO order.
+            val entered1 = CompletableDeferred<Unit>()
+            val release1 = CompletableDeferred<Unit>().also { blockerRelease = it }
+            blockerJob = launch(Dispatchers.IO) {
+                db.withTransaction {
+                    entered1.complete(Unit)
+                    release1.await()
+                }
+            }
+            withTimeout(5_000L) { entered1.await() }
+            vm.toggleTask(taskA, expectedGeneration = 0L)
+            vm.toggleTask(taskA, expectedGeneration = 0L)
+            release1.complete(Unit)
+            blockerJob.join()
+            blockerJob = null
+            awaitMainUntil { readTaskEventStatuses().size >= 2 }
+            assertEquals(listOf("COMPLETED", "PENDING"), readTaskEventStatuses())
+            assertEquals("PENDING", db.taskDao().getTaskById(taskA)!!.status)
+            assertTrue(db.studyLogDao().getAllLogsSync().none { it.taskId == taskA })
+            clearTaskEvents()
+
+            // Scenario 7: toggle followed by delete runs toggle first (creates log) then delete (detaches log & removes row).
+            val entered2 = CompletableDeferred<Unit>()
+            val release2 = CompletableDeferred<Unit>().also { blockerRelease = it }
+            blockerJob = launch(Dispatchers.IO) {
+                db.withTransaction {
+                    entered2.complete(Unit)
+                    release2.await()
+                }
+            }
+            withTimeout(5_000L) { entered2.await() }
+            vm.toggleTask(taskB, expectedGeneration = 0L)
+            vm.deleteTask(taskB, expectedGeneration = 0L)
+            release2.complete(Unit)
+            blockerJob.join()
+            blockerJob = null
+            awaitMainUntil {
+                vm.uiSnapshotState.value.snapshot?.tasks?.none { it.id == taskB } == true
+            }
+            assertEquals(listOf("COMPLETED"), readTaskEventStatuses())
+            assertNull(db.taskDao().getTaskById(taskB))
+            val detachedLogs = db.studyLogDao().getAllLogsSync().filter { it.sessionMinutes == 40 && it.taskId == null }
+            assertEquals(1, detachedLogs.size)
+            assertTrue(db.studyLogDao().getLogsForTask(taskB).isEmpty())
+            clearTaskEvents()
+
+            // Scenario 8: delete followed by toggle removes task first; queued toggle is a safe no-op with zero phantom log.
+            val logsBeforeC = db.studyLogDao().getAllLogsSync()
+            val profileBeforeC = db.userProfileDao().getProfile()
+            val entered3 = CompletableDeferred<Unit>()
+            val release3 = CompletableDeferred<Unit>().also { blockerRelease = it }
+            blockerJob = launch(Dispatchers.IO) {
+                db.withTransaction {
+                    entered3.complete(Unit)
+                    release3.await()
+                }
+            }
+            withTimeout(5_000L) { entered3.await() }
+            vm.deleteTask(taskC, expectedGeneration = 0L)
+            vm.toggleTask(taskC, expectedGeneration = 0L)
+            vm.toggleTask(sentinelId, expectedGeneration = 0L)
+            release3.complete(Unit)
+            blockerJob.join()
+            blockerJob = null
+            awaitMainUntil {
+                vm.uiSnapshotState.value.snapshot?.tasks?.firstOrNull { it.id == sentinelId }?.status == "COMPLETED"
+            }
+            assertNull(db.taskDao().getTaskById(taskC))
+            assertTrue(db.studyLogDao().getLogsForTask(taskC).isEmpty())
+            assertTrue(db.studyLogDao().getAllLogsSync().none { it.sessionMinutes == 50 })
+            assertEquals(logsBeforeC.size + 1, db.studyLogDao().getAllLogsSync().size) // only sentinel log added
+            assertEquals(profileBeforeC?.streakCurrent, db.userProfileDao().getProfile()?.streakCurrent)
+            assertNull(vm.taskUpdateErrorNotice.value)
+            assertNull(vm.lastMutationRejection.value)
+            assertEquals(listOf("COMPLETED"), readTaskEventStatuses())
+        } finally {
+            blockerRelease?.complete(Unit)
+            blockerJob?.cancelAndJoin()
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun taskMutations_abortErrorRecoversQueueAndPreservesPomodoroUntilSuccessfulDelete(): Unit = runBlocking {
+        val db = createDatabase(queryExecutorThreads = 4)
+        val today = LocalDate.now()
+        seedUnreconciledDataset(db, tag = "TaskAbortPomo", today = today)
+        val pomoTaskId = db.taskDao().insertTask(
+            TaskEntity(subjectId = "physics", title = "Pomo Delete Target", scheduledDate = today.toString(), estimatedMinutes = 25)
+        )
+        val otherTaskId = db.taskDao().insertTask(
+            TaskEntity(subjectId = "chemistry", title = "Other Pomo Task", scheduledDate = today.toString(), estimatedMinutes = 25)
+        )
+        val pomoTask = db.taskDao().getTaskById(pomoTaskId)!!
+        val otherTask = db.taskDao().getTaskById(otherTaskId)!!
+
+        val repository = StudyRepository(db, Dispatchers.IO)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+        var blockerJob: Job? = null
+        var blockerRelease: CompletableDeferred<Unit>? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            awaitMainUntil {
+                vm.uiSnapshotState.value.snapshot?.tasks?.any { it.id == otherTaskId } == true
+            }
+
+            // Start Pomodoro on pomoTaskId.
+            vm.startPomodoroForTask(pomoTask, expectedGeneration = 0L, durationMinutes = 25)
+            assertEquals(pomoTaskId, vm.activePomodoroTask.value?.id)
+
+            // Scenario 11a: SQLite ABORT on DELETE emits one-shot notice, preserves task & active Pomodoro, releases mutex.
+            db.openHelper.writableDatabase.execSQL(
+                "CREATE TRIGGER fail_task_delete BEFORE DELETE ON tasks BEGIN SELECT RAISE(ABORT, 'disk_full_delete'); END"
+            )
+            vm.deleteTask(pomoTaskId, expectedGeneration = 0L)
+            awaitMainUntil { vm.taskUpdateErrorNotice.value != null }
+            val deleteNotice = vm.taskUpdateErrorNotice.value!!
+            assertEquals("Couldn't delete task. Please try again.", deleteNotice.message)
+            vm.acknowledgeTaskUpdateError(deleteNotice.eventId - 1L)
+            assertNotNull(vm.taskUpdateErrorNotice.value)
+            vm.acknowledgeTaskUpdateError(deleteNotice.eventId)
+            assertNull(vm.taskUpdateErrorNotice.value)
+            assertNotNull("Failed delete must keep task row", db.taskDao().getTaskById(pomoTaskId))
+            assertEquals("Failed delete must preserve active Pomodoro task", pomoTaskId, vm.activePomodoroTask.value?.id)
+
+            // Drop trigger; follow-up delete while user switches Pomodoro to otherTask must NOT detach otherTask!
+            db.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_task_delete")
+            val enteredSwitch = CompletableDeferred<Unit>()
+            val releaseSwitch = CompletableDeferred<Unit>().also { blockerRelease = it }
+            blockerJob = launch(Dispatchers.IO) {
+                db.withTransaction {
+                    enteredSwitch.complete(Unit)
+                    releaseSwitch.await()
+                }
+            }
+            withTimeout(5_000L) { enteredSwitch.await() }
+            vm.deleteTask(pomoTaskId, expectedGeneration = 0L)
+            vm.startPomodoroForTask(otherTask, expectedGeneration = 0L, durationMinutes = 25)
+            releaseSwitch.complete(Unit)
+            blockerJob.join()
+            blockerJob = null
+            awaitMainUntil {
+                vm.uiSnapshotState.value.snapshot?.tasks?.none { it.id == pomoTaskId } == true
+            }
+            assertNull(db.taskDao().getTaskById(pomoTaskId))
+            assertEquals("Delayed delete must NOT detach unrelated Pomodoro task", otherTaskId, vm.activePomodoroTask.value?.id)
+            assertNull(vm.taskUpdateErrorNotice.value)
+
+            // Scenario 11b: SQLite ABORT on toggle UPDATE emits notice and releases mutex for queued/subsequent toggle.
+            db.openHelper.writableDatabase.execSQL(
+                "CREATE TRIGGER fail_task_update BEFORE UPDATE ON tasks BEGIN SELECT RAISE(ABORT, 'disk_full_update'); END"
+            )
+            vm.toggleTask(otherTaskId, expectedGeneration = 0L)
+            awaitMainUntil { vm.taskUpdateErrorNotice.value != null }
+            val toggleNotice = vm.taskUpdateErrorNotice.value!!
+            assertEquals("Couldn't update task status. Please try again.", toggleNotice.message)
+            vm.acknowledgeTaskUpdateError(toggleNotice.eventId)
+            assertNull(vm.taskUpdateErrorNotice.value)
+            assertEquals("PENDING", db.taskDao().getTaskById(otherTaskId)!!.status)
+            db.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_task_update")
+
+            // Follow-up toggle succeeds cleanly; deleting active otherTask after success detaches Pomodoro cleanly.
+            vm.toggleTask(otherTaskId, expectedGeneration = 0L)
+            awaitMainUntil {
+                vm.uiSnapshotState.value.snapshot?.tasks?.firstOrNull { it.id == otherTaskId }?.status == "COMPLETED"
+            }
+            vm.deleteTask(otherTaskId, expectedGeneration = 0L)
+            awaitMainUntil {
+                vm.uiSnapshotState.value.snapshot?.tasks?.none { it.id == otherTaskId } == true &&
+                    vm.activePomodoroTask.value == null
+            }
+            assertNull(db.taskDao().getTaskById(otherTaskId))
+            assertNull(vm.activePomodoroTask.value)
+            assertNull(vm.taskUpdateErrorNotice.value)
+        } finally {
+            blockerRelease?.complete(Unit)
+            blockerJob?.cancelAndJoin()
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun taskMutations_importBetweenQueuedOpsAndViewModelClearPreservePomodoroAndReleaseLock(): Unit = runBlocking {
+        val db = createDatabase(queryExecutorThreads = 4)
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        val today = LocalDate.now()
+        seedUnreconciledDataset(db, tag = "TaskImportClear", today = today)
+        val firstDeleteId = db.taskDao().insertTask(
+            TaskEntity(subjectId = "physics", title = "First Delete", scheduledDate = today.toString(), estimatedMinutes = 20)
+        )
+        val pomoTaskId = db.taskDao().insertTask(
+            TaskEntity(subjectId = "physics", title = "Protected Pomo Task", scheduledDate = today.toString(), estimatedMinutes = 30)
+        )
+        val pomoTask = db.taskDao().getTaskById(pomoTaskId)!!
+
+        val repository = StudyRepository(db, Dispatchers.IO)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store1 = ViewModelStore()
+        val store2 = ViewModelStore()
+        var collectJob1: Job? = null
+        var collectJob2: Job? = null
+        var blockerJob: Job? = null
+        var blockerRelease: CompletableDeferred<Unit>? = null
+
+        try {
+            // Scenario 9: import starts between queued Tap 1 (delete firstDeleteId) and Tap 2 (delete pomoTaskId).
+            val vm1 = createViewModel(store1, repository, autoInitialize = false)
+            collectJob1 = launch(start = CoroutineStart.UNDISPATCHED) { vm1.uiSnapshotState.collect {} }
+            awaitMainUntil {
+                vm1.uiSnapshotState.value.snapshot?.tasks?.any { it.id == pomoTaskId } == true
+            }
+            vm1.startPomodoroForTask(pomoTask, expectedGeneration = 0L, durationMinutes = 25)
+
+            // Do not pump StandardTestDispatcher after queueing Tap 1 + Tap 2: Tap 1 commits deletion of
+            // firstDeleteId and releases coordinator.mutex while awaiting Main resumption holding taskMutationMutex.
+            vm1.deleteTask(firstDeleteId, expectedGeneration = 0L)
+            vm1.deleteTask(pomoTaskId, expectedGeneration = 0L)
+            withTimeout(5_000L) {
+                while (db.taskDao().getTaskById(firstDeleteId) != null) {
+                    kotlinx.coroutines.yield()
+                }
+            }
+            val importSession = (coordinator.beginImport() as ImportBeginResult.Acquired).session
+            awaitMainUntil { vm1.lastMutationRejection.value is MutationResult.Rejected.ImportInProgress }
+            coordinator.endImportAfterFailureOrCancellation(importSession)
+
+            assertNull(db.taskDao().getTaskById(firstDeleteId))
+            assertNotNull("Import-rejected queued delete must keep task", db.taskDao().getTaskById(pomoTaskId))
+            assertEquals("Import-rejected queued delete must NOT detach Pomodoro", pomoTaskId, vm1.activePomodoroTask.value?.id)
+            assertNotNull(vm1.mutationRejectionNotice.value)
+            assertNull(vm1.taskUpdateErrorNotice.value)
+
+            collectJob1.cancelAndJoin()
+            collectJob1 = null
+
+            // Scenario 12: ViewModel.clear() cancels queued delete & toggle cleanly without detaching Pomodoro or leaking lock.
+            val vm2 = createViewModel(store2, repository, autoInitialize = false)
+            collectJob2 = launch(start = CoroutineStart.UNDISPATCHED) { vm2.uiSnapshotState.collect {} }
+            awaitMainUntil {
+                vm2.uiSnapshotState.value.snapshot?.tasks?.any { it.id == pomoTaskId } == true
+            }
+            vm2.startPomodoroForTask(pomoTask, expectedGeneration = 0L, durationMinutes = 25)
+            val logsBeforeClear = db.studyLogDao().getAllLogsSync()
+
+            val enteredClear = CompletableDeferred<Unit>()
+            val releaseClear = CompletableDeferred<Unit>().also { blockerRelease = it }
+            blockerJob = launch(Dispatchers.IO) {
+                db.withTransaction {
+                    enteredClear.complete(Unit)
+                    releaseClear.await()
+                }
+            }
+            withTimeout(5_000L) { enteredClear.await() }
+            vm2.deleteTask(pomoTaskId, expectedGeneration = 0L)
+            vm2.toggleTask(pomoTaskId, expectedGeneration = 0L)
+            store2.clear()
+            releaseClear.complete(Unit)
+            blockerJob.join()
+            blockerJob = null
+
+            assertNull(vm2.taskUpdateErrorNotice.value)
+            assertEquals("Cancelled delete must NOT detach Pomodoro", pomoTaskId, vm2.activePomodoroTask.value?.id)
+            assertNotNull(db.taskDao().getTaskById(pomoTaskId))
+            assertEquals("PENDING", db.taskDao().getTaskById(pomoTaskId)!!.status)
+            assertEquals(logsBeforeClear, db.studyLogDao().getAllLogsSync())
+
+            // Coordinator lock is completely free and follow-up toggle succeeds cleanly.
+            val checkSession = (coordinator.beginImport() as ImportBeginResult.Acquired).session
+            coordinator.endImportAfterFailureOrCancellation(checkSession)
+            assertEquals(MutationResult.Success(true, 0L), repository.toggleTaskCompletion(pomoTaskId, 0L, today))
+            assertEquals("COMPLETED", db.taskDao().getTaskById(pomoTaskId)!!.status)
+        } finally {
+            blockerRelease?.complete(Unit)
+            blockerJob?.cancelAndJoin()
             collectJob1?.cancelAndJoin()
             collectJob2?.cancelAndJoin()
             store1.clear()

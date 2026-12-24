@@ -27,6 +27,7 @@ import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.StateRestorationTester
@@ -600,10 +601,10 @@ class MainActivityAtomicSnapshotTest {
                         vm.createTask("physics", "StaleTask", "", "PRACTICE", "HIGH", today, "11:00", 30, passedGeneration)
                     },
                     "toggleTask" to {
-                        vm.toggleTask(gen1Task, passedGeneration)
+                        vm.toggleTask(gen1Task.id, passedGeneration)
                     },
                     "deleteTask" to {
-                        vm.deleteTask(gen1Task, passedGeneration)
+                        vm.deleteTask(gen1Task.id, passedGeneration)
                     },
                     "addBacklog" to {
                         vm.addBacklog("physics", "Electrostatics", "Gauss Law", "CRITICAL", "HARD", 2f, "MISSED_DEADLINE", passedGeneration)
@@ -710,7 +711,7 @@ class MainActivityAtomicSnapshotTest {
             // Even if called directly during Loading, strict methods never manufacture a generation or launch writes
             vm.openCreateTaskDialog(expectedGeneration = 0L, date = today)
             vm.startPomodoroForTask(dbTask, expectedGeneration = 0L, durationMinutes = 25)
-            vm.toggleTask(dbTask, expectedGeneration = 0L)
+            vm.toggleTask(dbTask.id, expectedGeneration = 0L)
             mainDispatcher.scheduler.runCurrent()
             assertNull(vm.taskDialogState.value)
             assertFalse(vm.hasActivePomodoroSession.value)
@@ -729,7 +730,7 @@ class MainActivityAtomicSnapshotTest {
                 var strictInvoked = false
                 val dispatchedNull = dispatchWithDisplayedGeneration(null) { gen ->
                     strictInvoked = true
-                    vm.toggleTask(dbTask, expectedGeneration = gen)
+                    vm.toggleTask(dbTask.id, expectedGeneration = gen)
                 }
                 assertFalse(dispatchedNull)
                 assertFalse(strictInvoked)
@@ -800,7 +801,7 @@ class MainActivityAtomicSnapshotTest {
             val dispatchesBeforeDelete = ioDispatcher.dispatchCount.get()
 
             // Simulate user click on stale gen=0L delete button
-            vm.deleteTask(activeTask, expectedGeneration = 0L)
+            vm.deleteTask(activeTask.id, expectedGeneration = 0L)
             mainDispatcher.scheduler.runCurrent()
 
             // Verify zero IO write dispatch, task still in DB, active task still attached, session unchanged, rejection recorded
@@ -820,7 +821,7 @@ class MainActivityAtomicSnapshotTest {
             // Companion check: PENDING import also rejects before detaching active Pomodoro task
             val pendingSession = (coordinator.beginImport() as ImportBeginResult.Acquired).session
             mainDispatcher.scheduler.runCurrent()
-            vm.deleteTask(activeTask, expectedGeneration = 1L)
+            vm.deleteTask(activeTask.id, expectedGeneration = 1L)
             mainDispatcher.scheduler.runCurrent()
 
             assertNotNull(db.taskDao().getTaskById(activeTaskId))
@@ -5489,4 +5490,118 @@ class MainActivityAtomicSnapshotTest {
             store.clear()
         }
     }
+
+    @Test
+    @Config(sdk = [36], application = Application::class, qualifiers = "w411dp-h891dp")
+    fun taskScreens_mainActivityWiresIdBasedToggleAndDeleteAcrossDashboardPlannerAndTasks() {
+        val db = createDatabase()
+        val today = LocalDate.now().toString()
+        val taskId = runBlocking {
+            db.userProfileDao().insertOrUpdate(
+                UserProfileEntity(
+                    id = 1L,
+                    displayName = "Aarav",
+                    grade = "12th",
+                    stream = "PCM",
+                    targetExams = "JEE",
+                    targetYear = 2027,
+                    dailyTargetHours = 6.0f,
+                    onboardingCompleted = true,
+                    lastActiveDate = today
+                )
+            )
+            db.subjectDao().insertAll(
+                listOf(SubjectEntity("physics", "Physics", "#3B82F6", "bolt", 1, 0, 5))
+            )
+            db.taskDao().insertTask(
+                TaskEntity(
+                    subjectId = "physics",
+                    title = "Wired Task Item",
+                    status = "PENDING",
+                    scheduledDate = today,
+                    scheduledStartTime = "08:00",
+                    estimatedMinutes = 30
+                )
+            )
+        }
+        val (vm, store) = createViewModel(repository = StudyRepository(db))
+
+        try {
+            composeTestRule.setContent {
+                MyApplicationTheme {
+                    SmartStudyApp(viewModel = vm)
+                }
+            }
+
+            // 1. DashboardScreen toggle: PENDING -> COMPLETED
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("dashboard_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("dashboard_screen")
+                .performScrollToNode(hasTestTag("task_checkbox_$taskId"))
+            composeTestRule.onNodeWithTag("task_checkbox_$taskId").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                runBlocking { db.taskDao().getTaskById(taskId)?.status == "COMPLETED" }
+            }
+
+            // 2. PlannerScreen toggle: COMPLETED -> PENDING
+            composeTestRule.onNodeWithTag("nav_planner").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("planner_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("planner_timeline_list")
+                .performScrollToNode(hasTestTag("timeline_task_$taskId"))
+            composeTestRule.onNode(
+                hasAnyAncestor(hasTestTag("timeline_task_$taskId")) and
+                    androidx.compose.ui.test.isToggleable()
+            ).performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                runBlocking { db.taskDao().getTaskById(taskId)?.status == "PENDING" }
+            }
+
+            // 3. TasksScreen toggle (PENDING -> COMPLETED) and delete
+            composeTestRule.onNodeWithTag("nav_tasks").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("tasks_screen").fetchSemanticsNodes().isNotEmpty() &&
+                    composeTestRule.onAllNodesWithTag("task_card_$taskId").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNode(
+                hasAnyAncestor(hasTestTag("task_card_$taskId")) and
+                    androidx.compose.ui.test.isToggleable()
+            ).performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                runBlocking { db.taskDao().getTaskById(taskId)?.status == "COMPLETED" } &&
+                    composeTestRule.onAllNodes(
+                        hasAnyAncestor(hasTestTag("task_card_$taskId")) and
+                            hasContentDescription("Pomodoro")
+                    ).fetchSemanticsNodes().isEmpty()
+            }
+            composeTestRule.waitForIdle()
+            val deleteNode = composeTestRule.onNode(
+                hasAnyAncestor(hasTestTag("task_card_$taskId")) and
+                    hasContentDescription("Delete")
+            )
+            deleteNode.assertIsDisplayed()
+            deleteNode.performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                runBlocking { db.taskDao().getTaskById(taskId) == null }
+            }
+            assertNull(vm.taskDialogState.value)
+            assertNull(vm.lastMutationRejection.value)
+            assertNull(vm.taskUpdateErrorNotice.value)
+            val remainingLogs = runBlocking { db.studyLogDao().getAllLogsSync() }
+            assertEquals(1, remainingLogs.size)
+            assertNull(remainingLogs.single().taskId)
+        } finally {
+            store.clear()
+        }
+    }
 }
+

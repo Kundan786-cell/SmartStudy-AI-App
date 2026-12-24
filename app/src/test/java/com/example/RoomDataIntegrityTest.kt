@@ -219,7 +219,7 @@ class RoomDataIntegrityTest {
         repository.recordStudySession(taskId, "physics", 25, expectedGeneration = currentGeneration(), today = yesterday).requireSuccess()
         // Student marks the task completed today without a new today session
         val taskAfterYesterday = database.taskDao().getTaskById(taskId)!!
-        repository.toggleTaskCompletion(taskAfterYesterday, expectedGeneration = currentGeneration(), today = today).requireSuccess()
+        repository.toggleTaskCompletion(taskAfterYesterday.id, expectedGeneration = currentGeneration(), today = today).requireSuccess()
 
         val todayTasks = database.taskDao().getTasksForDate(today.toString()).first()
         val todayLogs = database.studyLogDao().getLogsForDate(today.toString()).first()
@@ -358,7 +358,7 @@ class RoomDataIntegrityTest {
 
         // Delete task 1: log is preserved with taskId = null; backlog updates scheduledRecoveryDate -> 2026-03-13
         val task1 = database.taskDao().getTaskById(task1Id)!!
-        repository.deleteTask(task1, expectedGeneration = currentGeneration()).requireSuccess()
+        repository.deleteTask(task1.id, expectedGeneration = currentGeneration()).requireSuccess()
 
         assertNull(database.taskDao().getTaskById(task1Id))
         val logsAfterDelete = database.studyLogDao().getAllLogsSync()
@@ -373,7 +373,7 @@ class RoomDataIntegrityTest {
 
         // Delete remaining task 2: backlog reverts cleanly from SCHEDULED -> UNRESOLVED with null date
         val task2 = database.taskDao().getTaskById(task2Id)!!
-        repository.deleteTask(task2, expectedGeneration = currentGeneration()).requireSuccess()
+        repository.deleteTask(task2.id, expectedGeneration = currentGeneration()).requireSuccess()
 
         val backlogAfterSecondDelete = database.backlogDao().getBacklogById(backlog.id)!!
         assertEquals("UNRESOLVED", backlogAfterSecondDelete.status)
@@ -646,7 +646,7 @@ class RoomDataIntegrityTest {
         repository.recordStudySession(partialTaskId, "physics", 35, expectedGeneration = currentGeneration(), today = today).requireSuccess()
         val refreshedPartial = database.taskDao().getTaskById(partialTaskId)!!
         assertEquals(60, refreshedPartial.actualMinutesSpent)
-        repository.toggleTaskCompletion(refreshedPartial, expectedGeneration = currentGeneration(), today = today).requireSuccess()
+        repository.toggleTaskCompletion(refreshedPartial.id, expectedGeneration = currentGeneration(), today = today).requireSuccess()
 
         val clearedBacklog = database.backlogDao().getBacklogById(backlogPartial.id)!!
         assertEquals("CLEARED", clearedBacklog.status)
@@ -823,30 +823,30 @@ class RoomDataIntegrityTest {
             assertEquals("chemistry", viewModel.activePomodoroSubjectId.value)
 
             // Deleting a DIFFERENT task must not affect the active Pomodoro session
-            viewModel.deleteTask(otherTask, expectedGeneration = displayedGeneration)
+            viewModel.deleteTask(otherTask.id, expectedGeneration = displayedGeneration)
             mainDispatcher.scheduler.runCurrent()
             assertEquals(activeTaskId, viewModel.activePomodoroTask.value?.id)
             assertEquals("chemistry", viewModel.activePomodoroSubjectId.value)
             assertTrue(viewModel.isPomodoroRunning.value)
             assertEquals(23 * 60, viewModel.pomodoroRemainingSeconds.value)
 
-            // Delete the ACTIVE Pomodoro task -> timer keeps running, remaining/total preserved, subject preserved, task detached
-            viewModel.deleteTask(activeTask, expectedGeneration = displayedGeneration)
-            mainDispatcher.scheduler.runCurrent()
-            assertNull("Active task association must be detached", viewModel.activePomodoroTask.value)
-            assertEquals("chemistry", viewModel.activePomodoroSubjectId.value)
-            assertTrue("Running timer must NOT stop", viewModel.isPomodoroRunning.value)
-            assertEquals(25 * 60, viewModel.pomodoroTotalSeconds.value)
-            assertEquals(23 * 60, viewModel.pomodoroRemainingSeconds.value)
-
-            // Wait for Room deletion coroutine on IO before finishing session
+            // Delete the ACTIVE Pomodoro task -> timer keeps running, remaining/total preserved, subject preserved,
+            // and task detaches strictly after the Room delete transaction succeeds.
+            viewModel.deleteTask(activeTask.id, expectedGeneration = displayedGeneration)
             withTimeout(5_000L) {
-                while (database.taskDao().getTaskById(activeTaskId) != null) {
+                while (database.taskDao().getTaskById(activeTaskId) != null ||
+                    viewModel.activePomodoroTask.value != null
+                ) {
                     mainDispatcher.scheduler.runCurrent()
                     kotlinx.coroutines.yield()
                 }
             }
             assertNull("Deleted task should be removed from Room", database.taskDao().getTaskById(activeTaskId))
+            assertNull("Active task association must be detached", viewModel.activePomodoroTask.value)
+            assertEquals("chemistry", viewModel.activePomodoroSubjectId.value)
+            assertTrue("Running timer must NOT stop", viewModel.isPomodoroRunning.value)
+            assertEquals(25 * 60, viewModel.pomodoroTotalSeconds.value)
+            assertEquals(23 * 60, viewModel.pomodoroRemainingSeconds.value)
 
             // Finish the Pomodoro session after deletion and await confirmed persistence
             viewModel.finishPomodoroSession()
@@ -1057,7 +1057,7 @@ class RoomDataIntegrityTest {
         val afterPomodoroTask = database.taskDao().getTaskById(partialTaskId)!!
         assertEquals(35, afterPomodoroTask.actualMinutesSpent)
 
-        repository.toggleTaskCompletion(afterPomodoroTask, expectedGeneration = currentGeneration(), today = today).requireSuccess()
+        repository.toggleTaskCompletion(afterPomodoroTask.id, expectedGeneration = currentGeneration(), today = today).requireSuccess()
         val updatedBacklog = database.backlogDao().getBacklogById(backlog.id)!!
         assertEquals(1.0f, updatedBacklog.recoveredHours, 0.001f)
         assertEquals("PARTIALLY_RECOVERED", updatedBacklog.status)
@@ -1130,11 +1130,11 @@ class RoomDataIntegrityTest {
         )
 
         val taskB = database.taskDao().getTaskById(taskBId)!!
-        repository.toggleTaskCompletion(taskB, expectedGeneration = currentGeneration(), today = today).requireSuccess()
+        repository.toggleTaskCompletion(taskB.id, expectedGeneration = currentGeneration(), today = today).requireSuccess()
         assertEquals(1.5f, database.backlogDao().getBacklogById(backlog.id)!!.recoveredHours, 0.001f)
 
         // Uncheck Task B -> historical log MUST remain in SQLite; only Task B's 60m is reversed
-        repository.toggleTaskCompletion(database.taskDao().getTaskById(taskBId)!!, expectedGeneration = currentGeneration(), today = today).requireSuccess()
+        repository.toggleTaskCompletion(taskBId, expectedGeneration = currentGeneration(), today = today).requireSuccess()
         val preservedLogs = database.studyLogDao().getLogsForTask(taskBId)
         assertEquals(1, preservedLogs.size)
         assertEquals(60, preservedLogs[0].sessionMinutes)
@@ -1146,7 +1146,7 @@ class RoomDataIntegrityTest {
         assertEquals(today.toString(), backlogAfterUncheck.scheduledRecoveryDate)
 
         // Re-check Task B -> exact credit restored once
-        repository.toggleTaskCompletion(database.taskDao().getTaskById(taskBId)!!, expectedGeneration = currentGeneration(), today = today).requireSuccess()
+        repository.toggleTaskCompletion(taskBId, expectedGeneration = currentGeneration(), today = today).requireSuccess()
         assertEquals(1.5f, database.backlogDao().getBacklogById(backlog.id)!!.recoveredHours, 0.001f)
         assertEquals(1, database.studyLogDao().getLogsForTask(taskBId).size)
     }
@@ -1216,17 +1216,17 @@ class RoomDataIntegrityTest {
             expectedGeneration = currentGeneration()
         ).requireSuccess()
 
-        repository.toggleTaskCompletion(database.taskDao().getTaskById(id12)!!, expectedGeneration = currentGeneration(), today = today).requireSuccess()
+        repository.toggleTaskCompletion(id12, expectedGeneration = currentGeneration(), today = today).requireSuccess()
         assertEquals("2026-03-14", database.backlogDao().getBacklogById(backlog.id)!!.scheduledRecoveryDate)
 
-        repository.toggleTaskCompletion(database.taskDao().getTaskById(id12)!!, expectedGeneration = currentGeneration(), today = today).requireSuccess()
+        repository.toggleTaskCompletion(id12, expectedGeneration = currentGeneration(), today = today).requireSuccess()
         assertEquals("2026-03-12", database.backlogDao().getBacklogById(backlog.id)!!.scheduledRecoveryDate)
 
-        repository.toggleTaskCompletion(database.taskDao().getTaskById(id12)!!, expectedGeneration = currentGeneration(), today = today).requireSuccess()
-        repository.toggleTaskCompletion(database.taskDao().getTaskById(id14)!!, expectedGeneration = currentGeneration(), today = today).requireSuccess()
+        repository.toggleTaskCompletion(id12, expectedGeneration = currentGeneration(), today = today).requireSuccess()
+        repository.toggleTaskCompletion(id14, expectedGeneration = currentGeneration(), today = today).requireSuccess()
         assertEquals("2026-03-16", database.backlogDao().getBacklogById(backlog.id)!!.scheduledRecoveryDate)
 
-        repository.toggleTaskCompletion(database.taskDao().getTaskById(id16)!!, expectedGeneration = currentGeneration(), today = today).requireSuccess()
+        repository.toggleTaskCompletion(id16, expectedGeneration = currentGeneration(), today = today).requireSuccess()
         val exhaustedActive = database.backlogDao().getBacklogById(backlog.id)!!
         assertEquals("PARTIALLY_RECOVERED", exhaustedActive.status)
         assertNull(exhaustedActive.scheduledRecoveryDate)
@@ -1286,8 +1286,15 @@ class RoomDataIntegrityTest {
             assertFalse(viewModel.isPomodoroRunning.value)
             assertEquals(35 * 60, viewModel.pomodoroRemainingSeconds.value)
 
-            viewModel.deleteTask(task, expectedGeneration = displayedGeneration)
-            mainDispatcher.scheduler.runCurrent()
+            viewModel.deleteTask(task.id, expectedGeneration = displayedGeneration)
+            withTimeout(5_000L) {
+                while (database.taskDao().getTaskById(taskId) != null ||
+                    viewModel.activePomodoroTask.value != null
+                ) {
+                    mainDispatcher.scheduler.runCurrent()
+                    kotlinx.coroutines.yield()
+                }
+            }
 
             assertNull(viewModel.activePomodoroTask.value)
             assertEquals("physics", viewModel.activePomodoroSubjectId.value)
@@ -1350,8 +1357,16 @@ class RoomDataIntegrityTest {
                 .snapshot.generation
             viewModel.startPomodoroForTask(secondTask, expectedGeneration = secondGeneration)
             viewModel.togglePomodoroPause()
-            viewModel.deleteTask(secondTask, expectedGeneration = secondGeneration)
-            mainDispatcher.scheduler.runCurrent()
+            viewModel.deleteTask(secondTask.id, expectedGeneration = secondGeneration)
+            withTimeout(5_000L) {
+                while (database.taskDao().getTaskById(secondTaskId) != null ||
+                    viewModel.activePomodoroTask.value != null
+                ) {
+                    mainDispatcher.scheduler.runCurrent()
+                    kotlinx.coroutines.yield()
+                }
+            }
+            assertNull(viewModel.activePomodoroTask.value)
             assertTrue(viewModel.hasActivePomodoroSession.value)
 
             viewModel.dismissPomodoro()
@@ -1438,7 +1453,7 @@ class RoomDataIntegrityTest {
         composeTestRule.runOnIdle {
             val readyGeneration = (viewModel.versionedSnapshotState.value as VersionedSnapshotState.Ready)
                 .snapshot.generation
-            viewModel.deleteTask(seededTask, expectedGeneration = readyGeneration)
+            viewModel.deleteTask(seededTask.id, expectedGeneration = readyGeneration)
         }
         composeTestRule.waitForIdle()
 
@@ -2023,7 +2038,7 @@ class RoomDataIntegrityTest {
                 ),
                 expectedGeneration = currentGeneration(repo1)
             ).requireSuccess()
-            repo1.toggleTaskCompletion(db1.taskDao().getTaskById(taskId)!!, expectedGeneration = currentGeneration(repo1), today = today).requireSuccess()
+            repo1.toggleTaskCompletion(taskId, expectedGeneration = currentGeneration(repo1), today = today).requireSuccess()
             val completedInDb1 = db1.taskDao().getTaskById(taskId)!!
             assertNotNull(completedInDb1.completedAt)
             assertEquals(1.5f, db1.backlogDao().getBacklogById(backlog.id)!!.recoveredHours, 0.001f)
@@ -2041,7 +2056,7 @@ class RoomDataIntegrityTest {
                 val repo2 = StudyRepository(db2)
                 val reopenedTask = db2.taskDao().getTaskById(taskId)!!
                 assertEquals(45, reopenedTask.estimatedMinutes)
-                repo2.toggleTaskCompletion(reopenedTask, expectedGeneration = currentGeneration(repo2), today = today).requireSuccess()
+                repo2.toggleTaskCompletion(reopenedTask.id, expectedGeneration = currentGeneration(repo2), today = today).requireSuccess()
 
                 assertTrue(
                     "Synthetic completion log must be deleted cleanly after DB reopen and duration edit",
@@ -2052,7 +2067,7 @@ class RoomDataIntegrityTest {
                 assertEquals("PARTIALLY_RECOVERED", backlogAfterUncomplete.status)
 
                 // Re-completing credits the updated 45m (0.75h -> 1.25h total) cleanly
-                repo2.toggleTaskCompletion(db2.taskDao().getTaskById(taskId)!!, expectedGeneration = currentGeneration(repo2), today = today).requireSuccess()
+                repo2.toggleTaskCompletion(taskId, expectedGeneration = currentGeneration(repo2), today = today).requireSuccess()
                 assertEquals(listOf(45), db2.studyLogDao().getLogsForTask(taskId).map { it.sessionMinutes })
                 assertEquals(1.25f, db2.backlogDao().getBacklogById(backlog.id)!!.recoveredHours, 0.001f)
             } finally {
@@ -2099,9 +2114,9 @@ class RoomDataIntegrityTest {
             expectedGeneration = currentGeneration()
         ).requireSuccess()
         repository.recordStudySession(pomodoroTaskId, "chemistry", 30, expectedGeneration = currentGeneration(), today = today).requireSuccess()
-        repository.toggleTaskCompletion(database.taskDao().getTaskById(pomodoroTaskId)!!, expectedGeneration = currentGeneration(), today = today).requireSuccess()
+        repository.toggleTaskCompletion(pomodoroTaskId, expectedGeneration = currentGeneration(), today = today).requireSuccess()
         assertEquals(0.75f, database.backlogDao().getBacklogById(backlog.id)!!.recoveredHours, 0.001f)
-        repository.toggleTaskCompletion(database.taskDao().getTaskById(pomodoroTaskId)!!, expectedGeneration = currentGeneration(), today = today).requireSuccess()
+        repository.toggleTaskCompletion(pomodoroTaskId, expectedGeneration = currentGeneration(), today = today).requireSuccess()
         assertEquals(listOf(30), database.studyLogDao().getLogsForTask(pomodoroTaskId).map { it.sessionMinutes })
         assertEquals(0.25f, database.backlogDao().getBacklogById(backlog.id)!!.recoveredHours, 0.001f)
 
@@ -2139,9 +2154,9 @@ class RoomDataIntegrityTest {
         )
 
         repeat(2) {
-            repository.toggleTaskCompletion(database.taskDao().getTaskById(multiLogTaskId)!!, expectedGeneration = currentGeneration(), today = today).requireSuccess()
+            repository.toggleTaskCompletion(multiLogTaskId, expectedGeneration = currentGeneration(), today = today).requireSuccess()
             assertEquals(1.0f, database.backlogDao().getBacklogById(backlog.id)!!.recoveredHours, 0.001f)
-            repository.toggleTaskCompletion(database.taskDao().getTaskById(multiLogTaskId)!!, expectedGeneration = currentGeneration(), today = today).requireSuccess()
+            repository.toggleTaskCompletion(multiLogTaskId, expectedGeneration = currentGeneration(), today = today).requireSuccess()
             assertEquals(0.25f, database.backlogDao().getBacklogById(backlog.id)!!.recoveredHours, 0.001f)
             assertEquals(listOf(20, 25), database.studyLogDao().getLogsForTask(multiLogTaskId).map { it.sessionMinutes }.sorted())
         }
@@ -2167,8 +2182,8 @@ class RoomDataIntegrityTest {
                 timestamp = 123_456L
             )
         )
-        repository.toggleTaskCompletion(database.taskDao().getTaskById(sameDayExternalLogTaskId)!!, expectedGeneration = currentGeneration(), today = today).requireSuccess()
-        repository.toggleTaskCompletion(database.taskDao().getTaskById(sameDayExternalLogTaskId)!!, expectedGeneration = currentGeneration(), today = today).requireSuccess()
+        repository.toggleTaskCompletion(sameDayExternalLogTaskId, expectedGeneration = currentGeneration(), today = today).requireSuccess()
+        repository.toggleTaskCompletion(sameDayExternalLogTaskId, expectedGeneration = currentGeneration(), today = today).requireSuccess()
         assertEquals(listOf(40), database.studyLogDao().getLogsForTask(sameDayExternalLogTaskId).map { it.sessionMinutes })
     }
 
@@ -2221,7 +2236,7 @@ class RoomDataIntegrityTest {
             ).requireSuccess()
 
             // Complete on Day 1 -> synthetic 60m log + completedAt persisted
-            repo1.toggleTaskCompletion(db1.taskDao().getTaskById(taskId)!!, expectedGeneration = currentGeneration(repo1), today = day1).requireSuccess()
+            repo1.toggleTaskCompletion(taskId, expectedGeneration = currentGeneration(repo1), today = day1).requireSuccess()
             val completedDay1 = db1.taskDao().getTaskById(taskId)!!
             val completedAtTimestamp = completedDay1.completedAt!!
             assertEquals(1.5f, db1.backlogDao().getBacklogById(backlog.id)!!.recoveredHours, 0.001f)
@@ -2244,7 +2259,7 @@ class RoomDataIntegrityTest {
                 assertEquals(45, reopened.estimatedMinutes)
                 assertEquals(25, reopened.actualMinutesSpent)
 
-                repo2.toggleTaskCompletion(reopened, expectedGeneration = currentGeneration(repo2), today = day2).requireSuccess()
+                repo2.toggleTaskCompletion(reopened.id, expectedGeneration = currentGeneration(repo2), today = day2).requireSuccess()
                 val logsAfterUncomplete = db2.studyLogDao().getLogsForTask(taskId)
                 assertEquals(1, logsAfterUncomplete.size)
                 assertEquals(25, logsAfterUncomplete.single().sessionMinutes)
@@ -2254,11 +2269,11 @@ class RoomDataIntegrityTest {
 
                 // Repeated completion & uncompletion preserves genuine 25m Pomodoro and never duplicates logs/credit
                 repeat(2) {
-                    repo2.toggleTaskCompletion(db2.taskDao().getTaskById(taskId)!!, expectedGeneration = currentGeneration(repo2), today = day2).requireSuccess()
+                    repo2.toggleTaskCompletion(taskId, expectedGeneration = currentGeneration(repo2), today = day2).requireSuccess()
                     assertEquals(listOf(25), db2.studyLogDao().getLogsForTask(taskId).map { it.sessionMinutes })
                     assertEquals(0.5f + 25f / 60f, db2.backlogDao().getBacklogById(backlog.id)!!.recoveredHours, 0.001f)
 
-                    repo2.toggleTaskCompletion(db2.taskDao().getTaskById(taskId)!!, expectedGeneration = currentGeneration(repo2), today = day2).requireSuccess()
+                    repo2.toggleTaskCompletion(taskId, expectedGeneration = currentGeneration(repo2), today = day2).requireSuccess()
                     assertEquals(listOf(25), db2.studyLogDao().getLogsForTask(taskId).map { it.sessionMinutes })
                     assertEquals(0.5f, db2.backlogDao().getBacklogById(backlog.id)!!.recoveredHours, 0.001f)
                 }
@@ -2308,13 +2323,13 @@ class RoomDataIntegrityTest {
         ).requireSuccess()
 
         // Complete on Day 1 -> streak = 2, 1 synthetic 50m log
-        repository.toggleTaskCompletion(database.taskDao().getTaskById(taskId)!!, expectedGeneration = currentGeneration(), today = day1).requireSuccess()
+        repository.toggleTaskCompletion(taskId, expectedGeneration = currentGeneration(), today = day1).requireSuccess()
         assertEquals(listOf(50), database.studyLogDao().getLogsForTask(taskId).map { it.sessionMinutes })
         assertEquals(2, database.userProfileDao().getProfile()!!.streakCurrent)
         assertEquals(day1.toString(), database.userProfileDao().getProfile()!!.lastActiveDate)
 
         // Uncomplete on Day 2 -> Day 1 synthetic log removed & streak restored cleanly to Day 0
-        repository.toggleTaskCompletion(database.taskDao().getTaskById(taskId)!!, expectedGeneration = currentGeneration(), today = day2).requireSuccess()
+        repository.toggleTaskCompletion(taskId, expectedGeneration = currentGeneration(), today = day2).requireSuccess()
         assertTrue(database.studyLogDao().getLogsForTask(taskId).isEmpty())
         assertEquals(1, database.userProfileDao().getProfile()!!.streakCurrent)
         assertEquals(day0.toString(), database.userProfileDao().getProfile()!!.lastActiveDate)
@@ -3897,7 +3912,77 @@ class RoomDataIntegrityTest {
             )
         }
     }
+
+    @Test
+    fun deletedTaskToggleAndDeleteLeaveNoPhantomLogsStreakOrBacklogMutationsInRoom() = runBlocking {
+        val today = LocalDate.of(2026, 3, 21)
+        val initialProfile = UserProfileEntity(
+            id = 1L,
+            displayName = "NoPhantom",
+            onboardingCompleted = true,
+            streakCurrent = 3,
+            streakLongest = 6,
+            lastActiveDate = today.minusDays(1).toString()
+        )
+        database.userProfileDao().insertOrUpdate(initialProfile)
+        val backlog = BacklogEntity(
+            id = "bl_room_deleted_task",
+            subjectId = "physics",
+            chapterName = "Waves",
+            topicTitle = "Beats",
+            estimatedHoursToClear = 2.0f,
+            recoveredHours = 0.0f,
+            status = "SCHEDULED",
+            scheduledRecoveryDate = today.toString()
+        )
+        database.backlogDao().insertBacklog(backlog)
+
+        val normalTaskId = repository.addTask(
+            TaskEntity(
+                subjectId = "physics",
+                title = "Normal Deleted Task",
+                scheduledDate = today.toString(),
+                estimatedMinutes = 45
+            ),
+            expectedGeneration = currentGeneration()
+        ).requireSuccess()
+        val backlogTaskId = repository.addTask(
+            TaskEntity(
+                subjectId = "physics",
+                title = "Backlog Deleted Task",
+                scheduledDate = today.toString(),
+                estimatedMinutes = 60,
+                isBacklog = true,
+                backlogReferenceId = backlog.id
+            ),
+            expectedGeneration = currentGeneration()
+        ).requireSuccess()
+
+        // Delete both tasks in Room.
+        assertEquals(true, repository.deleteTask(normalTaskId, currentGeneration()).requireSuccess())
+        assertEquals(true, repository.deleteTask(backlogTaskId, currentGeneration()).requireSuccess())
+        val backlogAfterDeletes = database.backlogDao().getBacklogById(backlog.id)!!
+        val profileBeforeToggles = database.userProfileDao().getProfile()!!
+        val logsBeforeToggles = database.studyLogDao().getAllLogsSync()
+
+        // Toggle deleted normal task -> no-op, zero phantom logs, streak untouched.
+        assertEquals(
+            MutationResult.Success(false, currentGeneration()),
+            repository.toggleTaskCompletion(normalTaskId, currentGeneration(), today)
+        )
+        // Toggle deleted backlog task -> no-op, zero phantom logs, backlog untouched.
+        assertEquals(
+            MutationResult.Success(false, currentGeneration()),
+            repository.toggleTaskCompletion(backlogTaskId, currentGeneration(), today)
+        )
+        // Delete missing task -> no-op.
+        assertEquals(
+            MutationResult.Success(false, currentGeneration()),
+            repository.deleteTask(backlogTaskId, currentGeneration())
+        )
+
+        assertEquals(logsBeforeToggles, database.studyLogDao().getAllLogsSync())
+        assertEquals(profileBeforeToggles, database.userProfileDao().getProfile())
+        assertEquals(backlogAfterDeletes, database.backlogDao().getBacklogById(backlog.id))
+    }
 }
-
-
-

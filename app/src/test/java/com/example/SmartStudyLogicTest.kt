@@ -1938,7 +1938,7 @@ class SmartStudyLogicTest {
         )
 
         // Step 1: Complete the backlog task with 25 minutes
-        BacklogRecoveryManager.toggleTaskCompletion(store, task, today)
+        BacklogRecoveryManager.toggleTaskCompletion(store, task.id, today)
 
         val afterCompleteBacklog = store.backlogsMap.getValue(backlog.id)
         assertEquals(25f / 60f, afterCompleteBacklog.recoveredHours, 0.001f)
@@ -1997,7 +1997,7 @@ class SmartStudyLogicTest {
         assertEquals(0f, storeA.backlogsMap.getValue(backlogA.id).recoveredHours, 0.001f)
 
         // 2. Complete task -> 25m credited to backlog, still 1 study log
-        BacklogRecoveryManager.toggleTaskCompletion(storeA, storeA.tasksMap.getValue(taskA.id), today)
+        BacklogRecoveryManager.toggleTaskCompletion(storeA, taskA.id, today)
         assertEquals(25f / 60f, storeA.backlogsMap.getValue(backlogA.id).recoveredHours, 0.001f)
         assertEquals(1, storeA.logsList.size)
 
@@ -2009,12 +2009,12 @@ class SmartStudyLogicTest {
         assertEquals(listOf(25, 25), storeA.logsList.map { it.sessionMinutes })
 
         // 4. Uncomplete then re-complete -> both study logs preserved, recoveredHours stays 50m (never 75m or 100m!)
-        BacklogRecoveryManager.toggleTaskCompletion(storeA, storeA.tasksMap.getValue(taskA.id), today)
+        BacklogRecoveryManager.toggleTaskCompletion(storeA, taskA.id, today)
         assertEquals("PENDING", storeA.tasksMap.getValue(taskA.id).status)
         assertEquals(0f, storeA.backlogsMap.getValue(backlogA.id).recoveredHours, 0.001f)
         assertEquals(2, storeA.logsList.size)
 
-        BacklogRecoveryManager.toggleTaskCompletion(storeA, storeA.tasksMap.getValue(taskA.id), today)
+        BacklogRecoveryManager.toggleTaskCompletion(storeA, taskA.id, today)
         assertEquals("COMPLETED", storeA.tasksMap.getValue(taskA.id).status)
         assertEquals(50f / 60f, storeA.backlogsMap.getValue(backlogA.id).recoveredHours, 0.001f)
         assertEquals(2, storeA.logsList.size)
@@ -2027,15 +2027,15 @@ class SmartStudyLogicTest {
             initialTasks = listOf(taskB),
             initialBacklogs = listOf(backlogB)
         )
-        BacklogRecoveryManager.toggleTaskCompletion(storeB, taskB, today)
+        BacklogRecoveryManager.toggleTaskCompletion(storeB, taskB.id, today)
         BacklogRecoveryManager.recordStudySession(storeB, taskB.id, "chemistry", 25, today)
         assertEquals(50f / 60f, storeB.backlogsMap.getValue(backlogB.id).recoveredHours, 0.001f)
 
-        BacklogRecoveryManager.toggleTaskCompletion(storeB, storeB.tasksMap.getValue(taskB.id), today)
+        BacklogRecoveryManager.toggleTaskCompletion(storeB, taskB.id, today)
         assertEquals(0f, storeB.backlogsMap.getValue(backlogB.id).recoveredHours, 0.001f)
         assertEquals(listOf(25), storeB.logsList.map { it.sessionMinutes })
 
-        BacklogRecoveryManager.toggleTaskCompletion(storeB, storeB.tasksMap.getValue(taskB.id), today)
+        BacklogRecoveryManager.toggleTaskCompletion(storeB, taskB.id, today)
         assertEquals(25f / 60f, storeB.backlogsMap.getValue(backlogB.id).recoveredHours, 0.001f)
         assertEquals(listOf(25), storeB.logsList.map { it.sessionMinutes })
     }
@@ -2069,7 +2069,7 @@ class SmartStudyLogicTest {
             initialBacklogs = listOf(existingBacklog)
         )
 
-        BacklogRecoveryManager.toggleTaskCompletion(store, normalTask, today)
+        BacklogRecoveryManager.toggleTaskCompletion(store, normalTask.id, today)
         BacklogRecoveryManager.recordStudySession(store, normalTask.id, "mathematics", 25, today)
 
         val updatedTask = store.tasksMap.getValue(normalTask.id)
@@ -2266,14 +2266,14 @@ class SmartStudyLogicTest {
         )
 
         // Delete Day 1 task -> backlog stays SCHEDULED and shifts scheduledRecoveryDate to Day 2
-        BacklogRecoveryManager.deleteTaskSafely(store, taskDay1)
+        BacklogRecoveryManager.deleteTaskSafely(store, taskDay1.id)
         val afterFirstDelete = store.backlogsMap.getValue(scheduledBacklog.id)
         assertEquals("SCHEDULED", afterFirstDelete.status)
         assertEquals("2026-03-13", afterFirstDelete.scheduledRecoveryDate)
 
         // Delete Day 2 task -> no active tasks left -> reverts to UNRESOLVED, scheduledRecoveryDate = null,
         // and historical StudyLogEntity is preserved with taskId = null!
-        BacklogRecoveryManager.deleteTaskSafely(store, taskDay2)
+        BacklogRecoveryManager.deleteTaskSafely(store, taskDay2.id)
         val afterSecondDelete = store.backlogsMap.getValue(scheduledBacklog.id)
         assertEquals("UNRESOLVED", afterSecondDelete.status)
         assertNull(afterSecondDelete.scheduledRecoveryDate)
@@ -2711,7 +2711,7 @@ class SmartStudyLogicTest {
         assertEquals(listOf(25, 35), store1.logsList.map { it.sessionMinutes })
 
         // Complete task -> must credit maxOf(35, 60) = 60m = 1.0f (NOT 35m, NOT 85m, NOT 95m)
-        BacklogRecoveryManager.toggleTaskCompletion(store1, store1.tasksMap.getValue(task1.id), today)
+        BacklogRecoveryManager.toggleTaskCompletion(store1, task1.id, today)
         val cleared = store1.backlogsMap.getValue(backlog1h.id)
         assertEquals(1.0f, cleared.recoveredHours, 0.001f)
         assertEquals("CLEARED", cleared.status)
@@ -2728,18 +2728,18 @@ class SmartStudyLogicTest {
         )
 
         BacklogRecoveryManager.recordStudySession(store2, task2.id, "physics", 35, today)
-        BacklogRecoveryManager.toggleTaskCompletion(store2, store2.tasksMap.getValue(task2.id), today)
+        BacklogRecoveryManager.toggleTaskCompletion(store2, task2.id, today)
         val partial = store2.backlogsMap.getValue(backlog2h.id)
         assertEquals(1.0f, partial.recoveredHours, 0.001f)
         assertEquals("PARTIALLY_RECOVERED", partial.status)
         assertNull(partial.scheduledRecoveryDate)
 
         // Repeated uncompletion/recompletion stays exact at 60m credited and 60m left to plan
-        BacklogRecoveryManager.toggleTaskCompletion(store2, store2.tasksMap.getValue(task2.id), today)
+        BacklogRecoveryManager.toggleTaskCompletion(store2, task2.id, today)
         assertEquals(0f, store2.backlogsMap.getValue(backlog2h.id).recoveredHours, 0.001f)
         assertEquals(listOf(25, 35), store2.logsList.map { it.sessionMinutes })
 
-        BacklogRecoveryManager.toggleTaskCompletion(store2, store2.tasksMap.getValue(task2.id), today)
+        BacklogRecoveryManager.toggleTaskCompletion(store2, task2.id, today)
         val recompleted = store2.backlogsMap.getValue(backlog2h.id)
         assertEquals(1.0f, recompleted.recoveredHours, 0.001f)
         assertEquals("PARTIALLY_RECOVERED", recompleted.status)
@@ -2811,12 +2811,12 @@ class SmartStudyLogicTest {
         )
 
         // Complete Task B -> credits +60m -> 90m (1.5h)
-        BacklogRecoveryManager.toggleTaskCompletion(store, taskB, today)
+        BacklogRecoveryManager.toggleTaskCompletion(store, taskB.id, today)
         assertEquals(1.5f, store.backlogsMap.getValue(backlog.id).recoveredHours, 0.001f)
         assertEquals(1, store.logsList.size) // no duplicate log created
 
         // Uncomplete Task B -> MUST preserve sameDayHistoricalLog AND only reverse Task B's 60m credit (leaving Task A's 0.5h)
-        BacklogRecoveryManager.toggleTaskCompletion(store, store.tasksMap.getValue(taskB.id), today)
+        BacklogRecoveryManager.toggleTaskCompletion(store, taskB.id, today)
         assertEquals("PENDING", store.tasksMap.getValue(taskB.id).status)
         assertEquals(1, store.logsList.size)
         assertEquals(60, store.logsList[0].sessionMinutes)
@@ -2825,7 +2825,7 @@ class SmartStudyLogicTest {
         assertEquals(today.toString(), store.backlogsMap.getValue(backlog.id).scheduledRecoveryDate)
 
         // Re-complete Task B -> restores 1.5h once without duplication
-        BacklogRecoveryManager.toggleTaskCompletion(store, store.tasksMap.getValue(taskB.id), today)
+        BacklogRecoveryManager.toggleTaskCompletion(store, taskB.id, today)
         assertEquals(1.5f, store.backlogsMap.getValue(backlog.id).recoveredHours, 0.001f)
         assertEquals(1, store.logsList.size)
 
@@ -2862,13 +2862,13 @@ class SmartStudyLogicTest {
             initialTasks = listOf(normalHistoricalTask, normalUnstudiedTask),
             initialLogs = listOf(yesterdayLog)
         )
-        BacklogRecoveryManager.toggleTaskCompletion(normalStore, normalHistoricalTask, today)
-        BacklogRecoveryManager.toggleTaskCompletion(normalStore, normalStore.tasksMap.getValue(normalHistoricalTask.id), today)
+        BacklogRecoveryManager.toggleTaskCompletion(normalStore, normalHistoricalTask.id, today)
+        BacklogRecoveryManager.toggleTaskCompletion(normalStore, normalHistoricalTask.id, today)
         assertEquals(1, normalStore.logsList.count { it.taskId == normalHistoricalTask.id })
 
-        BacklogRecoveryManager.toggleTaskCompletion(normalStore, normalUnstudiedTask, today)
+        BacklogRecoveryManager.toggleTaskCompletion(normalStore, normalUnstudiedTask.id, today)
         assertEquals(1, normalStore.logsList.count { it.taskId == normalUnstudiedTask.id })
-        BacklogRecoveryManager.toggleTaskCompletion(normalStore, normalStore.tasksMap.getValue(normalUnstudiedTask.id), today)
+        BacklogRecoveryManager.toggleTaskCompletion(normalStore, normalUnstudiedTask.id, today)
         assertEquals(0, normalStore.logsList.count { it.taskId == normalUnstudiedTask.id })
     }
 
@@ -2953,21 +2953,21 @@ class SmartStudyLogicTest {
         )
 
         // Complete 2026-03-11 -> earliest active shifts to 2026-03-13
-        BacklogRecoveryManager.toggleTaskCompletion(store, taskMar11, today)
+        BacklogRecoveryManager.toggleTaskCompletion(store, taskMar11.id, today)
         assertEquals("2026-03-13", store.backlogsMap.getValue(backlog.id).scheduledRecoveryDate)
         assertEquals("PARTIALLY_RECOVERED", store.backlogsMap.getValue(backlog.id).status)
 
         // Complete 2026-03-13 -> earliest active shifts to 2026-03-16
-        BacklogRecoveryManager.toggleTaskCompletion(store, taskMar13, today)
+        BacklogRecoveryManager.toggleTaskCompletion(store, taskMar13.id, today)
         assertEquals("2026-03-16", store.backlogsMap.getValue(backlog.id).scheduledRecoveryDate)
 
         // Uncomplete 2026-03-13 -> earliest active shifts back to 2026-03-13
-        BacklogRecoveryManager.toggleTaskCompletion(store, store.tasksMap.getValue(taskMar13.id), today)
+        BacklogRecoveryManager.toggleTaskCompletion(store, taskMar13.id, today)
         assertEquals("2026-03-13", store.backlogsMap.getValue(backlog.id).scheduledRecoveryDate)
 
         // Re-complete 2026-03-13 and complete 2026-03-16 -> no active tasks remain -> scheduledRecoveryDate clears to null
-        BacklogRecoveryManager.toggleTaskCompletion(store, store.tasksMap.getValue(taskMar13.id), today)
-        BacklogRecoveryManager.toggleTaskCompletion(store, store.tasksMap.getValue(taskMar16.id), today)
+        BacklogRecoveryManager.toggleTaskCompletion(store, taskMar13.id, today)
+        BacklogRecoveryManager.toggleTaskCompletion(store, taskMar16.id, today)
         val finalBacklog = store.backlogsMap.getValue(backlog.id)
         assertEquals("PARTIALLY_RECOVERED", finalBacklog.status)
         assertEquals(3.0f, finalBacklog.recoveredHours, 0.001f)
@@ -3344,7 +3344,7 @@ class SmartStudyLogicTest {
         )
 
         // 1. Complete unstudied 60m task -> creates 60m synthetic log with timestamp == completedAt, backlog = 1.5h
-        BacklogRecoveryManager.toggleTaskCompletion(store, task, today)
+        BacklogRecoveryManager.toggleTaskCompletion(store, task.id, today)
         val completedTask = store.tasksMap.getValue(task.id)
         assertNotNull(completedTask.completedAt)
         assertEquals(1, store.logsList.size)
@@ -3357,14 +3357,14 @@ class SmartStudyLogicTest {
 
         // 3. Uncomplete -> synthetic 60m log MUST still be deleted and backlog credit reversed by 60m (-1.0h -> 0.5h),
         //    even though estimatedMinutes is now 45 != 60!
-        BacklogRecoveryManager.toggleTaskCompletion(store, store.tasksMap.getValue(task.id), today)
+        BacklogRecoveryManager.toggleTaskCompletion(store, task.id, today)
         assertTrue("Synthetic 60m completion log must be deleted", store.logsList.isEmpty())
         assertNull(store.tasksMap.getValue(task.id).completedAt)
         assertEquals(0.5f, store.backlogsMap.getValue(backlog.id).recoveredHours, 0.001f)
         assertEquals("PARTIALLY_RECOVERED", store.backlogsMap.getValue(backlog.id).status)
 
         // 4. Re-complete -> now credits 45m (0.75h -> 1.25h) cleanly with zero duplicates
-        BacklogRecoveryManager.toggleTaskCompletion(store, store.tasksMap.getValue(task.id), today)
+        BacklogRecoveryManager.toggleTaskCompletion(store, task.id, today)
         assertEquals(1, store.logsList.size)
         assertEquals(45, store.logsList.single().sessionMinutes)
         assertEquals(1.25f, store.backlogsMap.getValue(backlog.id).recoveredHours, 0.001f)
@@ -3407,7 +3407,7 @@ class SmartStudyLogicTest {
         )
 
         // 1. Day 1: Complete unstudied 60m task -> synthetic 60m log (timestamp == completedAt), backlog = 1.5h, streak = 2
-        BacklogRecoveryManager.toggleTaskCompletion(store, task, day1)
+        BacklogRecoveryManager.toggleTaskCompletion(store, task.id, day1)
         val completedDay1 = store.tasksMap.getValue(task.id)
         val synthCompletedAt = completedDay1.completedAt!!
         assertEquals(1, store.logsList.size)
@@ -3425,7 +3425,7 @@ class SmartStudyLogicTest {
 
         // 3. Day 2 (after midnight): Uncomplete -> ONLY synthetic 60m log (timestamp == completedAt) is removed!
         //    Genuine 25m Pomodoro log MUST remain intact and unrelated 0.5h backlog credit preserved!
-        BacklogRecoveryManager.toggleTaskCompletion(store, store.tasksMap.getValue(task.id), day2)
+        BacklogRecoveryManager.toggleTaskCompletion(store, task.id, day2)
         assertEquals("PENDING", store.tasksMap.getValue(task.id).status)
         assertNull(store.tasksMap.getValue(task.id).completedAt)
         assertEquals(1, store.logsList.size)
@@ -3435,12 +3435,12 @@ class SmartStudyLogicTest {
 
         // 4. Re-complete and repeat uncomplete/re-complete -> no duplicate logs, exact 25m genuine credit + 0.5h unrelated
         repeat(2) {
-            BacklogRecoveryManager.toggleTaskCompletion(store, store.tasksMap.getValue(task.id), day2)
+            BacklogRecoveryManager.toggleTaskCompletion(store, task.id, day2)
             assertEquals(1, store.logsList.size)
             assertEquals(25, store.logsList.single().sessionMinutes)
             assertEquals(0.5f + 25f / 60f, store.backlogsMap.getValue(backlog.id).recoveredHours, 0.001f)
 
-            BacklogRecoveryManager.toggleTaskCompletion(store, store.tasksMap.getValue(task.id), day2)
+            BacklogRecoveryManager.toggleTaskCompletion(store, task.id, day2)
             assertEquals(1, store.logsList.size)
             assertEquals(0.5f, store.backlogsMap.getValue(backlog.id).recoveredHours, 0.001f)
         }
@@ -3470,14 +3470,14 @@ class SmartStudyLogicTest {
         )
 
         // Completing a task with existing genuine logs bumps completedAt away from now and inserts NO synthetic log
-        BacklogRecoveryManager.toggleTaskCompletion(store, task, day2)
+        BacklogRecoveryManager.toggleTaskCompletion(store, task.id, day2)
         val completed = store.tasksMap.getValue(task.id)
         assertNotNull(completed.completedAt)
         assertTrue(store.logsList.none { it.timestamp == completed.completedAt })
         assertEquals(2, store.logsList.size)
 
         // Uncompleting on Day 2+ preserves ALL genuine logs despite matching date/duration
-        BacklogRecoveryManager.toggleTaskCompletion(store, completed, day2.plusDays(1))
+        BacklogRecoveryManager.toggleTaskCompletion(store, completed.id, day2.plusDays(1))
         assertEquals(2, store.logsList.size)
         assertEquals(listOf(30, 60), store.logsList.map { it.sessionMinutes }.sorted())
     }
@@ -3602,6 +3602,48 @@ class SmartStudyLogicTest {
         assertEquals("chemistry", blankSubject.selectedSubjectId)
         assertEquals("ALL", blankSubject.selectedClassLevel)
     }
+
+    @Test
+    fun testToggleAndDeleteDeletedTasksAreStrictNoOpsWithoutPhantomLogsOrBacklogMutations() = runBlocking {
+        val today = LocalDate.of(2026, 3, 20)
+        val initialProfile = UserProfileEntity(
+            id = 1L,
+            streakCurrent = 2,
+            streakLongest = 5,
+            lastActiveDate = today.minusDays(1).toString()
+        )
+        val backlog = BacklogEntity(
+            id = "bl_deleted_task",
+            subjectId = "physics",
+            chapterName = "Optics",
+            topicTitle = "Lens Formula",
+            estimatedHoursToClear = 2.0f,
+            recoveredHours = 0.0f,
+            status = "SCHEDULED",
+            scheduledRecoveryDate = today.toString()
+        )
+        val store = FakeStudyTaskSyncStore(
+            initialProfile = initialProfile,
+            initialTasks = emptyList(),
+            initialBacklogs = listOf(backlog),
+            initialLogs = emptyList()
+        )
+
+        // Scenario 1: toggling a deleted normal task returns false with zero logs and untouched streak.
+        assertFalse(BacklogRecoveryManager.toggleTaskCompletion(store, taskId = 9001L, today = today))
+        assertTrue(store.logsList.isEmpty())
+        assertEquals(initialProfile, store.currentProfile)
+
+        // Scenario 2: toggling a deleted backlog task returns false with zero backlog mutation.
+        assertFalse(BacklogRecoveryManager.toggleTaskCompletion(store, taskId = 9002L, today = today))
+        assertTrue(store.logsList.isEmpty())
+        assertEquals(initialProfile, store.currentProfile)
+        assertEquals(backlog, store.backlogsMap.getValue(backlog.id))
+
+        // Scenario 4: deleting a missing task returns false without side effects.
+        assertFalse(BacklogRecoveryManager.deleteTaskSafely(store, taskId = 9003L))
+        assertTrue(store.logsList.isEmpty())
+        assertEquals(initialProfile, store.currentProfile)
+        assertEquals(backlog, store.backlogsMap.getValue(backlog.id))
+    }
 }
-
-
