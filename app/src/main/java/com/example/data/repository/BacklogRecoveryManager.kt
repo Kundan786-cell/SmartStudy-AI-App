@@ -1345,6 +1345,16 @@ object BacklogRecoveryManager {
                     val backlog = store.getBacklogById(backlogId)
                         ?: throw IllegalStateException("Backlog '$backlogId' no longer exists.")
 
+                    if (backlog.status == "CLEARED") {
+                        return@withBacklogTransaction SingleBacklogOutcome(
+                            createdCount = 0,
+                            rescheduledCount = 0,
+                            missedReconciledCount = 0,
+                            duplicateCount = 0,
+                            statusApplied = null
+                        )
+                    }
+
                     val existingTasks = store.getTasksForBacklog(backlogId).toMutableList()
                     var backlogCreated = 0
                     var backlogRescheduled = 0
@@ -1485,6 +1495,9 @@ object BacklogRecoveryManager {
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
+                if (t is VirtualMachineError || t is ThreadDeath || t is LinkageError) {
+                    throw t
+                }
                 failedCount += maxOf(items.size, 1)
                 errors.add(t.message ?: "Could not commit recovery tasks for backlog '$backlogId'.")
             }

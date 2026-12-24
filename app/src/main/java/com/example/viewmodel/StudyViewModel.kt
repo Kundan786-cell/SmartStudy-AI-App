@@ -326,6 +326,11 @@ data class TaskUpdateErrorNotice(
     val message: String
 )
 
+data class BacklogUpdateErrorNotice(
+    val eventId: Long,
+    val message: String
+)
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class StudyViewModel internal constructor(
     application: Application,
@@ -604,6 +609,11 @@ class StudyViewModel internal constructor(
     val taskUpdateErrorNotice: StateFlow<TaskUpdateErrorNotice?> = _taskUpdateErrorNotice.asStateFlow()
     private val taskMutationMutex = Mutex()
 
+    private val backlogUpdateErrorSeq = AtomicLong(0L)
+    private val _backlogUpdateErrorNotice = MutableStateFlow<BacklogUpdateErrorNotice?>(null)
+    val backlogUpdateErrorNotice: StateFlow<BacklogUpdateErrorNotice?> = _backlogUpdateErrorNotice.asStateFlow()
+    private val backlogMutationMutex = Mutex()
+
     private val pomodoroImportLock = Any()
     private val chatStateLock = Any()
     private val importAdmissionActive = AtomicBoolean(false)
@@ -837,6 +847,19 @@ class StudyViewModel internal constructor(
 
     fun acknowledgeTaskUpdateError(eventId: Long) {
         _taskUpdateErrorNotice.update { current ->
+            if (current?.eventId == eventId) null else current
+        }
+    }
+
+    private fun publishBacklogUpdateError(message: String) {
+        _backlogUpdateErrorNotice.value = BacklogUpdateErrorNotice(
+            eventId = backlogUpdateErrorSeq.incrementAndGet(),
+            message = message
+        )
+    }
+
+    fun acknowledgeBacklogUpdateError(eventId: Long) {
+        _backlogUpdateErrorNotice.update { current ->
             if (current?.eventId == eventId) null else current
         }
     }
@@ -3176,11 +3199,13 @@ class StudyViewModel internal constructor(
             showDiscardConfirmation = false
         )
 
-        saveBacklogJob = viewModelScope.launch {
+        val launchedJob = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             val thisJob = currentCoroutineContext()[Job]
             try {
                 val item = BacklogRecoveryManager.buildBacklogEntity(valid)
-                val result = repository.addBacklog(item, expectedGeneration = capturedGeneration)
+                val result = backlogMutationMutex.withLock {
+                    repository.addBacklog(item, expectedGeneration = capturedGeneration)
+                }
                 when (result) {
                     is MutationResult.Success -> {
                         if (_backlogDialogState.value?.sessionId == activeSessionId) {
@@ -3234,6 +3259,7 @@ class StudyViewModel internal constructor(
                 }
             }
         }
+        saveBacklogJob = launchedJob.takeIf { it.isActive }
     }
 
     private fun clearBacklogDialogState(cancelActiveJob: Boolean = true) {
@@ -3389,10 +3415,12 @@ class StudyViewModel internal constructor(
 
         val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
         val capturedGeneration = readySnapshot.generation
-        viewModelScope.launch {
+        viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 val item = BacklogRecoveryManager.buildBacklogEntity(validation)
-                val result = repository.addBacklog(item, expectedGeneration = capturedGeneration)
+                val result = backlogMutationMutex.withLock {
+                    repository.addBacklog(item, expectedGeneration = capturedGeneration)
+                }
                 if (result is MutationResult.Success) {
                     _backlogCommitResult.value = null
                 }
@@ -3401,45 +3429,67 @@ class StudyViewModel internal constructor(
                 throw ce
             } catch (t: Throwable) {
                 if (isFatalJvmError(t)) throw t
+                try {
+                    android.util.Log.w("StudyViewModel", "Failed to add backlog", t)
+                } catch (_: RuntimeException) {
+                    // Safe fallback when android.util.Log is unmocked in JVM tests
+                }
+                publishBacklogUpdateError("Couldn't save backlog. Please try again.")
             }
         }
     }
 
-    fun markBacklogCleared(backlog: BacklogEntity, expectedGeneration: Long) {
+    fun markBacklogCleared(backlogId: String, expectedGeneration: Long) {
         val readySnapshot = requireReadySnapshotForExpectedGeneration(expectedGeneration) ?: return
         val capturedGeneration = readySnapshot.generation
-        val backlogId = backlog.id
-        synchronized(clearBacklogLock) {
-            if (!inFlightClearBacklogIds.add(backlogId)) return
-        }
-        viewModelScope.launch {
+        viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            if (!isActive) return@launch
+            var registered = false
             try {
-                val result = repository.markBacklogCleared(
-                    backlogId = backlogId,
-                    expectedGeneration = capturedGeneration
-                )
-                when (result) {
-                    is MutationResult.Success -> {
-                        if (result.value is BacklogRecoveryManager.BacklogClearResult.Cleared) {
-                            val existingPlan = _generatedRecoveryPlan.value
-                            if (existingPlan != null && existingPlan.scheduledItems.any { it.backlogId == backlogId }) {
-                                _generatedRecoveryPlan.value = null
-                                _generatedRecoveryPlanGeneration = null
+                synchronized(clearBacklogLock) {
+                    if (!inFlightClearBacklogIds.add(backlogId)) return@launch
+                    registered = true
+                }
+                backlogMutationMutex.withLock {
+                    val result = repository.markBacklogCleared(
+                        backlogId = backlogId,
+                        expectedGeneration = capturedGeneration
+                    )
+                    when (result) {
+                        is MutationResult.Success -> {
+                            if (result.value is BacklogRecoveryManager.BacklogClearResult.Cleared) {
+                                val existingPlan = _generatedRecoveryPlan.value
+                                val referencesBacklog = existingPlan != null && (
+                                    existingPlan.scheduledItems.any { it.backlogId == backlogId } ||
+                                        existingPlan.missedTaskIdsByBacklog.containsKey(backlogId)
+                                    )
+                                if (referencesBacklog) {
+                                    _generatedRecoveryPlan.value = null
+                                    _generatedRecoveryPlanGeneration = null
+                                }
+                                recordMutationOutcome(result)
                             }
+                        }
+                        is MutationResult.Rejected -> {
                             recordMutationOutcome(result)
                         }
-                    }
-                    is MutationResult.Rejected -> {
-                        recordMutationOutcome(result)
                     }
                 }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
                 if (isFatalJvmError(t)) throw t
+                try {
+                    android.util.Log.w("StudyViewModel", "Failed to clear backlog", t)
+                } catch (_: RuntimeException) {
+                    // Safe fallback when android.util.Log is unmocked in JVM tests
+                }
+                publishBacklogUpdateError("Couldn't clear backlog. Please try again.")
             } finally {
-                synchronized(clearBacklogLock) {
-                    inFlightClearBacklogIds.remove(backlogId)
+                if (registered) {
+                    synchronized(clearBacklogLock) {
+                        inFlightClearBacklogIds.remove(backlogId)
+                    }
                 }
             }
         }
@@ -3483,6 +3533,16 @@ class StudyViewModel internal constructor(
                         publishMutationRejection(MutationResult.Rejected.ImportInProgress(planResult.phase))
                     }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (isFatalJvmError(t)) throw t
+                try {
+                    android.util.Log.w("StudyViewModel", "Failed to generate recovery plan", t)
+                } catch (_: RuntimeException) {
+                    // Safe fallback when android.util.Log is unmocked in JVM tests
+                }
+                publishBacklogUpdateError("Couldn't generate recovery plan. Please try again.")
             } finally {
                 setPlanLoading(false)
             }
@@ -3504,31 +3564,54 @@ class StudyViewModel internal constructor(
         val capturedGeneration = _generatedRecoveryPlanGeneration ?: return
         if (plan.scheduledItems.isEmpty() && plan.missedTaskIdsByBacklog.isEmpty()) return
 
-        viewModelScope.launch {
-            _isCommittingPlan.value = true
+        _isCommittingPlan.value = true
+        var entered = false
+        val launchedJob = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            entered = true
             try {
-                when (val mutationResult = repository.commitBacklogPlanToTasks(plan, capturedGeneration)) {
-                    is MutationResult.Success -> {
-                        _lastMutationRejection.value = null
-                        val result = mutationResult.value
-                        _backlogCommitResult.value = result
-                        val hasChanges = result.createdTasksCount > 0 ||
-                            result.rescheduledTasksCount > 0 ||
-                            result.reconciledMissedTasksCount > 0 ||
-                            result.skippedDuplicatesCount > 0
-                        if (!result.hasPartialFailure && hasChanges) {
-                            _generatedRecoveryPlan.value = null
-                            _generatedRecoveryPlanGeneration = null
-                        }
-                        if ((result.createdTasksCount > 0 || result.rescheduledTasksCount > 0) && !result.hasPartialFailure) {
-                            onCleanSuccess()
-                        }
+                backlogMutationMutex.withLock {
+                    if (_generatedRecoveryPlan.value !== plan ||
+                        _generatedRecoveryPlanGeneration != capturedGeneration
+                    ) {
+                        return@withLock
                     }
-                    is MutationResult.Rejected -> {
-                        publishMutationRejection(mutationResult)
+                    when (val mutationResult = repository.commitBacklogPlanToTasks(plan, capturedGeneration)) {
+                        is MutationResult.Success -> {
+                            _lastMutationRejection.value = null
+                            val result = mutationResult.value
+                            _backlogCommitResult.value = result
+                            if (!result.hasPartialFailure &&
+                                _generatedRecoveryPlan.value === plan &&
+                                _generatedRecoveryPlanGeneration == capturedGeneration
+                            ) {
+                                _generatedRecoveryPlan.value = null
+                                _generatedRecoveryPlanGeneration = null
+                            }
+                            if ((result.createdTasksCount > 0 || result.rescheduledTasksCount > 0) && !result.hasPartialFailure) {
+                                onCleanSuccess()
+                            }
+                        }
+                        is MutationResult.Rejected -> {
+                            publishMutationRejection(mutationResult)
+                        }
                     }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (isFatalJvmError(t)) throw t
+                try {
+                    android.util.Log.w("StudyViewModel", "Failed to apply recovery plan", t)
+                } catch (_: RuntimeException) {
+                    // Safe fallback when android.util.Log is unmocked in JVM tests
+                }
+                publishBacklogUpdateError("Couldn't apply recovery plan. Please try again.")
             } finally {
+                _isCommittingPlan.value = false
+            }
+        }
+        launchedJob.invokeOnCompletion {
+            if (!entered) {
                 _isCommittingPlan.value = false
             }
         }
@@ -4536,6 +4619,7 @@ class StudyViewModel internal constructor(
         _mutationRejectionNotice.value = null
         _chapterUpdateErrorNotice.value = null
         _taskUpdateErrorNotice.value = null
+        _backlogUpdateErrorNotice.value = null
         val today = LocalDate.now().toString()
         _todayDate.value = today
         updateSelectedDateState(today)

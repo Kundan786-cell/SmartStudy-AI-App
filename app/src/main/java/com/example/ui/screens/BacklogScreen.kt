@@ -58,7 +58,7 @@ fun BacklogScreen(
     onDismissPlan: () -> Unit,
     onDismissCommitFeedback: () -> Unit,
     onApplyPlan: () -> Unit,
-    onClearBacklog: (BacklogEntity) -> Unit,
+    onClearBacklog: (String) -> Unit,
     onOpenAddBacklogDialog: () -> Unit
 ) {
     val activeBacklogs = backlogs.filter { it.status != "CLEARED" }
@@ -445,7 +445,7 @@ fun BacklogScreen(
                                 horizontalArrangement = Arrangement.End
                             ) {
                                 OutlinedButton(
-                                    onClick = { onClearBacklog(backlog) },
+                                    onClick = { onClearBacklog(backlog.id) },
                                     shape = RoundedCornerShape(10.dp),
                                     modifier = Modifier
                                         .heightIn(min = 48.dp)

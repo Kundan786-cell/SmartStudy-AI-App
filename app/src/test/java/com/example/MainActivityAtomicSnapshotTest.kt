@@ -28,6 +28,7 @@ import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.StateRestorationTester
@@ -610,7 +611,7 @@ class MainActivityAtomicSnapshotTest {
                         vm.addBacklog("physics", "Electrostatics", "Gauss Law", "CRITICAL", "HARD", 2f, "MISSED_DEADLINE", passedGeneration)
                     },
                     "markBacklogCleared" to {
-                        vm.markBacklogCleared(gen1Backlog, passedGeneration)
+                        vm.markBacklogCleared(gen1Backlog.id, passedGeneration)
                     },
                     "setChapterConfidence" to {
                         vm.setChapterConfidence(gen1Chapter.id, 5, passedGeneration)
@@ -5599,6 +5600,117 @@ class MainActivityAtomicSnapshotTest {
             val remainingLogs = runBlocking { db.studyLogDao().getAllLogsSync() }
             assertEquals(1, remainingLogs.size)
             assertNull(remainingLogs.single().taskId)
+        } finally {
+            store.clear()
+        }
+    }
+
+    @Test
+    @Config(sdk = [36], application = Application::class, qualifiers = "w411dp-h891dp")
+    fun backlogScreen_mainActivityWiresIdBasedClearAndSnackbarErrorAck() {
+        val db = createDatabase()
+        val today = LocalDate.now().toString()
+        runBlocking {
+            db.userProfileDao().insertOrUpdate(
+                UserProfileEntity(
+                    id = 1L,
+                    displayName = "Aarav",
+                    grade = "12th",
+                    stream = "PCM",
+                    targetExams = "JEE",
+                    targetYear = 2027,
+                    dailyTargetHours = 6.0f,
+                    onboardingCompleted = true,
+                    lastActiveDate = today
+                )
+            )
+            db.subjectDao().insertAll(
+                listOf(SubjectEntity("physics", "Physics", "#3B82F6", "bolt", 1, 0, 5))
+            )
+            db.backlogDao().insertAll(
+                listOf(
+                    BacklogEntity(
+                        id = "bl_wire_1",
+                        subjectId = "physics",
+                        chapterName = "Mechanics",
+                        topicTitle = "Wire Clear Success",
+                        urgency = "HIGH",
+                        difficulty = "MODERATE",
+                        estimatedHoursToClear = 2.0f,
+                        recoveredHours = 0f,
+                        status = "UNRESOLVED",
+                        createdReason = "MANUAL_ENTRY",
+                        createdAt = 1000L
+                    ),
+                    BacklogEntity(
+                        id = "bl_wire_2",
+                        subjectId = "physics",
+                        chapterName = "Optics",
+                        topicTitle = "Wire Clear Error",
+                        urgency = "CRITICAL",
+                        difficulty = "HARD",
+                        estimatedHoursToClear = 3.0f,
+                        recoveredHours = 0f,
+                        status = "UNRESOLVED",
+                        createdReason = "MANUAL_ENTRY",
+                        createdAt = 2000L
+                    )
+                )
+            )
+        }
+        val (vm, store) = createViewModel(repository = StudyRepository(db))
+
+        try {
+            composeTestRule.setContent {
+                MyApplicationTheme {
+                    SmartStudyApp(viewModel = vm)
+                }
+            }
+
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("nav_backlogs").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("nav_backlogs").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("backlog_screen").fetchSemanticsNodes().isNotEmpty()
+            }
+            val backlogList = hasAnyAncestor(hasTestTag("backlog_screen")) and hasScrollAction()
+            composeTestRule.onNode(backlogList)
+                .performScrollToNode(hasTestTag("backlog_item_bl_wire_1"))
+            composeTestRule.onNode(backlogList).performTouchInput { swipeUp(startY = height * 0.7f, endY = height * 0.25f) }
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("clear_backlog_button_bl_wire_1").assertIsDisplayed().performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                runBlocking { db.backlogDao().getBacklogById("bl_wire_1")?.status == "CLEARED" }
+            }
+            assertNull(vm.lastMutationRejection.value)
+            assertNull(vm.backlogUpdateErrorNotice.value)
+
+            // 2. Non-fatal SQLite ABORT error surfaces Snackbar and Dismiss acknowledges eventId.
+            db.openHelper.writableDatabase.execSQL(
+                "CREATE TRIGGER fail_backlog_wire_update BEFORE UPDATE ON backlogs BEGIN SELECT RAISE(ABORT, 'disk_full_backlog'); END"
+            )
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeTestRule.onAllNodesWithTag("backlog_item_bl_wire_2").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNode(backlogList)
+                .performScrollToNode(hasTestTag("backlog_item_bl_wire_2"))
+            composeTestRule.onNodeWithTag("clear_backlog_button_bl_wire_2").assertIsDisplayed().performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.backlogUpdateErrorNotice.value != null &&
+                    composeTestRule.onAllNodesWithText("Couldn't clear backlog. Please try again.").fetchSemanticsNodes().isNotEmpty()
+            }
+            assertEquals("UNRESOLVED", runBlocking { db.backlogDao().getBacklogById("bl_wire_2")?.status })
+            composeTestRule.onNodeWithText("Dismiss").performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.backlogUpdateErrorNotice.value == null
+            }
         } finally {
             store.clear()
         }

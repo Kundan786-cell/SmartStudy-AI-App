@@ -146,6 +146,7 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
     val mutationRejectionNotice by viewModel.mutationRejectionNotice.collectAsStateWithLifecycle()
     val chapterUpdateErrorNotice by viewModel.chapterUpdateErrorNotice.collectAsStateWithLifecycle()
     val taskUpdateErrorNotice by viewModel.taskUpdateErrorNotice.collectAsStateWithLifecycle()
+    val backlogUpdateErrorNotice by viewModel.backlogUpdateErrorNotice.collectAsStateWithLifecycle()
     val isImportModalOrTransitionActive = isImportOwningModalUi(
         importUiState = importUiState,
         isImportInProgress = uiState.isImportInProgress
@@ -244,6 +245,17 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
             duration = SnackbarDuration.Short
         )
         viewModel.acknowledgeTaskUpdateError(notice.eventId)
+    }
+
+    LaunchedEffect(backlogUpdateErrorNotice?.eventId) {
+        val notice = backlogUpdateErrorNotice ?: return@LaunchedEffect
+        snackbarHostState.currentSnackbarData?.dismiss()
+        snackbarHostState.showSnackbar(
+            message = notice.message,
+            actionLabel = appContext.getString(R.string.snackbar_action_dismiss),
+            duration = SnackbarDuration.Short
+        )
+        viewModel.acknowledgeBacklogUpdateError(notice.eventId)
     }
 
     // Suppress Pomodoro dialog cleanly whenever Import owns modal or transition UI (without cancelling paused timer state).
@@ -789,9 +801,9 @@ fun SmartStudyApp(viewModel: StudyViewModel = viewModel()) {
                             currentScreen = ScreenTab.PLANNER
                         }
                     },
-                    onClearBacklog = { backlog ->
+                    onClearBacklog = { backlogId ->
                         dispatchWithDisplayedGeneration(displayedGeneration) { gen ->
-                            viewModel.markBacklogCleared(backlog, expectedGeneration = gen)
+                            viewModel.markBacklogCleared(backlogId, expectedGeneration = gen)
                         }
                     },
                     onOpenAddBacklogDialog = {

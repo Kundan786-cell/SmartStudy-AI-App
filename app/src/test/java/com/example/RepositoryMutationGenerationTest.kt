@@ -28,7 +28,9 @@ import com.example.data.model.SubjectEntity
 import com.example.data.model.TaskEntity
 import com.example.data.model.UserProfileEntity
 import com.example.data.model.VersionedSnapshotState
+import com.example.data.repository.BacklogCommitStore
 import com.example.data.repository.BacklogPlanItem
+import com.example.data.repository.BacklogRecoveryManager
 import com.example.data.repository.BacklogRecoveryPlanResult
 import com.example.data.repository.StudyRepository
 import com.example.data.repository.TaskValidationResult
@@ -1312,6 +1314,230 @@ class RepositoryMutationGenerationTest {
         assertEquals(beforeLogs, db.studyLogDao().getAllLogsSync())
         assertEquals(beforeProfile, db.userProfileDao().getProfile())
         assertEquals(beforeBacklogs, db.backlogDao().getAllBacklogsSync())
+    }
+
+    @Test
+    fun commitPlan_propagatesCancellationAndFatalErrorsWhileIsolatingNonFatalFailures() = runBlocking {
+        val today = LocalDate.of(2026, 3, 21)
+        val tomorrow = today.plusDays(1)
+        val itemCancel = BacklogPlanItem(
+            backlogId = "bl_cancel",
+            dayOffset = 1,
+            dateString = tomorrow.toString(),
+            subjectId = "physics",
+            topicTitle = "Cancel Target",
+            allocatedMinutes = 45,
+            startTime = "09:00",
+            recommendedSlot = "Morning",
+            priority = "HIGH"
+        )
+        val itemSibling = BacklogPlanItem(
+            backlogId = "bl_sibling",
+            dayOffset = 1,
+            dateString = tomorrow.toString(),
+            subjectId = "chemistry",
+            topicTitle = "Sibling Target",
+            allocatedMinutes = 45,
+            startTime = "10:00",
+            recommendedSlot = "Morning",
+            priority = "MEDIUM"
+        )
+
+        fun throwingStore(failureProvider: () -> Throwable): BacklogCommitStore = object : BacklogCommitStore {
+            override suspend fun <T> withBacklogTransaction(block: suspend () -> T): T = block()
+            override suspend fun getBacklogById(backlogId: String): BacklogEntity? {
+                throw failureProvider()
+            }
+            override suspend fun getTasksForBacklog(backlogId: String): List<TaskEntity> = emptyList()
+            override suspend fun getTaskById(taskId: Long): TaskEntity? = null
+            override suspend fun updateTask(task: TaskEntity) {}
+            override suspend fun getLogsForTask(taskId: Long): List<StudyLogEntity> = emptyList()
+            override suspend fun insertTask(task: TaskEntity): Long = 1L
+            override suspend fun updateBacklog(backlog: BacklogEntity) {}
+        }
+
+        // (a) CancellationException inside per-backlog tx must escape commitPlan and never become a partial failure.
+        val enteredTx = CompletableDeferred<Unit>()
+        var cancelResultReturned = false
+        var caughtCancel: Throwable? = null
+        try {
+            BacklogRecoveryManager.commitPlan(
+                planItems = listOf(itemCancel, itemSibling),
+                store = throwingStore {
+                    enteredTx.complete(Unit)
+                    CancellationException("deterministic_commit_cancel")
+                },
+                referenceDate = today
+            )
+            cancelResultReturned = true
+        } catch (t: Throwable) {
+            caughtCancel = t
+        }
+        assertTrue(enteredTx.isCompleted)
+        assertFalse("CancellationException must not return BacklogCommitResult", cancelResultReturned)
+        assertTrue("Expected CancellationException, got $caughtCancel", caughtCancel is CancellationException)
+
+        // (b) Fatal JVM errors must escape commitPlan directly.
+        val fatalErrors: List<Throwable> = listOf(
+            OutOfMemoryError("fatal_oom"),
+            ThreadDeath(),
+            LinkageError("fatal_linkage")
+        )
+        for (fatal in fatalErrors) {
+            var caughtFatal: Throwable? = null
+            try {
+                BacklogRecoveryManager.commitPlan(
+                    planItems = listOf(itemCancel),
+                    store = throwingStore { fatal },
+                    referenceDate = today
+                )
+            } catch (t: Throwable) {
+                caughtFatal = t
+            }
+            assertTrue("Expected ${fatal::class.java.simpleName} to escape, got $caughtFatal", caughtFatal === fatal)
+        }
+
+        // (c) Non-fatal SQLite ABORT error rolls back only failing backlog while sibling commits cleanly.
+        val db = createDatabase(queryExecutorThreads = 4)
+        seedBaselineData(db, tag = "CommitPlanAbort")
+        val blFail = BacklogEntity(
+            id = "bl_fail_abort",
+            subjectId = "physics",
+            chapterName = "Optics",
+            topicTitle = "Abort Target",
+            status = "UNRESOLVED"
+        )
+        val blOk = BacklogEntity(
+            id = "bl_ok_abort",
+            subjectId = "chemistry",
+            chapterName = "Equilibrium",
+            topicTitle = "Healthy Sibling",
+            status = "UNRESOLVED"
+        )
+        db.backlogDao().insertAll(listOf(blFail, blOk))
+        db.openHelper.writableDatabase.execSQL(
+            """
+            CREATE TRIGGER fail_commit_task_insert
+            BEFORE INSERT ON tasks
+            WHEN NEW.backlogReferenceId = 'bl_fail_abort'
+            BEGIN
+                SELECT RAISE(ABORT, 'disk_full_commit');
+            END
+            """.trimIndent()
+        )
+        val repository = StudyRepository(db, Dispatchers.IO)
+        val mixedPlan = BacklogRecoveryPlanResult(
+            scheduledItems = listOf(
+                itemCancel.copy(backlogId = blFail.id),
+                itemSibling.copy(backlogId = blOk.id)
+            ),
+            planningDate = today.toString()
+        )
+        val commitOutcome = repository.commitBacklogPlanToTasks(mixedPlan, expectedGeneration = 0L)
+        assertTrue(commitOutcome is MutationResult.Success)
+        val result = (commitOutcome as MutationResult.Success).value
+        assertTrue(result.hasPartialFailure)
+        assertEquals(1, result.failedItemsCount)
+        assertEquals(1, result.errorMessages.size)
+        assertEquals(1, result.createdTasksCount)
+        assertTrue(db.taskDao().getTasksForBacklogSync(blFail.id).isEmpty())
+        assertEquals("UNRESOLVED", db.backlogDao().getBacklogById(blFail.id)!!.status)
+        assertEquals(1, db.taskDao().getTasksForBacklogSync(blOk.id).size)
+        assertEquals("SCHEDULED", db.backlogDao().getBacklogById(blOk.id)!!.status)
+    }
+
+    @Test
+    fun commitPlan_skipsClearedBacklogWithZeroWritesAndZeroFailures() = runBlocking {
+        val db = createDatabase(queryExecutorThreads = 4)
+        seedBaselineData(db, tag = "ClearedSkip")
+        val today = LocalDate.of(2026, 3, 21)
+        val yesterday = today.minusDays(1)
+        val tomorrow = today.plusDays(1)
+
+        val clearedBacklog = BacklogEntity(
+            id = "bl_already_cleared",
+            subjectId = "physics",
+            chapterName = "Waves",
+            topicTitle = "Already Cleared Topic",
+            estimatedHoursToClear = 3.0f,
+            recoveredHours = 3.0f,
+            status = "CLEARED"
+        )
+        db.backlogDao().insertAll(listOf(clearedBacklog))
+        val overdueTaskId = db.taskDao().insertTask(
+            TaskEntity(
+                subjectId = "physics",
+                title = "Overdue Untouched",
+                status = "PENDING",
+                scheduledDate = yesterday.toString(),
+                scheduledStartTime = "08:00",
+                estimatedMinutes = 30,
+                actualMinutesSpent = 0,
+                isBacklog = true,
+                backlogReferenceId = clearedBacklog.id
+            )
+        )
+        val partialTaskId = db.taskDao().insertTask(
+            TaskEntity(
+                subjectId = "physics",
+                title = "Partial In Progress",
+                status = "IN_PROGRESS",
+                scheduledDate = yesterday.toString(),
+                scheduledStartTime = "09:00",
+                estimatedMinutes = 60,
+                actualMinutesSpent = 20,
+                isBacklog = true,
+                backlogReferenceId = clearedBacklog.id
+            )
+        )
+
+        val stalePlan = BacklogRecoveryPlanResult(
+            scheduledItems = listOf(
+                BacklogPlanItem(
+                    backlogId = clearedBacklog.id,
+                    dayOffset = 1,
+                    dateString = tomorrow.toString(),
+                    subjectId = "physics",
+                    topicTitle = "Partial In Progress",
+                    allocatedMinutes = 40,
+                    startTime = "17:00",
+                    recommendedSlot = "Evening",
+                    priority = "HIGH",
+                    rescheduleTaskId = partialTaskId
+                ),
+                BacklogPlanItem(
+                    backlogId = clearedBacklog.id,
+                    dayOffset = 1,
+                    dateString = tomorrow.toString(),
+                    subjectId = "physics",
+                    topicTitle = "New Task Should Skip",
+                    allocatedMinutes = 45,
+                    startTime = "18:00",
+                    recommendedSlot = "Evening",
+                    priority = "HIGH"
+                )
+            ),
+            missedTaskIdsByBacklog = mapOf(clearedBacklog.id to listOf(overdueTaskId)),
+            planningDate = today.toString()
+        )
+
+        val repository = StudyRepository(db, Dispatchers.IO)
+        val mutationResult = repository.commitBacklogPlanToTasks(stalePlan, expectedGeneration = 0L)
+        assertTrue(mutationResult is MutationResult.Success)
+        val commit = (mutationResult as MutationResult.Success).value
+        assertEquals(0, commit.createdTasksCount)
+        assertEquals(0, commit.rescheduledTasksCount)
+        assertEquals(0, commit.reconciledMissedTasksCount)
+        assertEquals(0, commit.skippedDuplicatesCount)
+        assertEquals(0, commit.failedItemsCount)
+        assertFalse(commit.hasPartialFailure)
+        assertTrue(commit.errorMessages.isEmpty())
+
+        assertEquals(2, db.taskDao().getTasksForBacklogSync(clearedBacklog.id).size)
+        assertEquals("PENDING", db.taskDao().getTaskById(overdueTaskId)!!.status)
+        assertEquals(yesterday.toString(), db.taskDao().getTaskById(partialTaskId)!!.scheduledDate)
+        assertEquals("09:00", db.taskDao().getTaskById(partialTaskId)!!.scheduledStartTime)
+        assertEquals("CLEARED", db.backlogDao().getBacklogById(clearedBacklog.id)!!.status)
     }
 }
 

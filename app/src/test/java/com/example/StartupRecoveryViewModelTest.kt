@@ -4244,13 +4244,13 @@ class StartupRecoveryViewModelTest {
                 }
             }
 
-            vm.markBacklogCleared(initialBacklog, expectedGeneration = 0L)
+            vm.markBacklogCleared(initialBacklog.id, expectedGeneration = 0L)
             mainDispatcher.scheduler.runCurrent()
             withTimeout(5_000L) { enteredClear.await() }
 
             // Duplicate tap while clear is in flight must be ignored.
-            vm.markBacklogCleared(initialBacklog, expectedGeneration = 0L)
-            vm.markBacklogCleared(initialBacklog, expectedGeneration = 0L)
+            vm.markBacklogCleared(initialBacklog.id, expectedGeneration = 0L)
+            vm.markBacklogCleared(initialBacklog.id, expectedGeneration = 0L)
             mainDispatcher.scheduler.runCurrent()
             assertEquals(1, clearDispatches.get())
 
@@ -4286,7 +4286,7 @@ class StartupRecoveryViewModelTest {
             // Seed a rejection state so we can prove NotFound does NOT clear it.
             val seedImport = coordinator.beginImport() as ImportBeginResult.Acquired
             try {
-                vm.markBacklogCleared(deletedTarget, expectedGeneration = 0L)
+                vm.markBacklogCleared(deletedTarget.id, expectedGeneration = 0L)
                 pumpUntil(mainDispatcher, ioDispatcher) { vm.lastMutationRejection.value != null }
             } finally {
                 coordinator.endImportAfterFailureOrCancellation(seedImport.session)
@@ -4316,7 +4316,7 @@ class StartupRecoveryViewModelTest {
             // (including its when-branch and finally cleanup) have completed.
             val jobsBeforeClear = vm.viewModelScope.coroutineContext[Job]!!.children.toSet()
             val dispatchesBeforeVmClear = ioDispatcher.totalDispatches
-            vm.markBacklogCleared(deletedTarget, expectedGeneration = 0L)
+            vm.markBacklogCleared(deletedTarget.id, expectedGeneration = 0L)
             val launchedClearJobs = vm.viewModelScope.coroutineContext[Job]!!.children
                 .filterNot { it in jobsBeforeClear }
                 .toList()
@@ -7877,6 +7877,812 @@ class StartupRecoveryViewModelTest {
             collectJob2?.cancelAndJoin()
             store1.clear()
             store2.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun backlogApplyAndClear_doubleTapQueuedInvalidationMissedOnlyAndZeroChangeClear(): Unit = runBlocking {
+        val db = createDatabase()
+        val today = LocalDate.now()
+        val yesterday = today.minusDays(1)
+        seedUnreconciledDataset(db, tag = "BacklogApplyRace", today = today)
+
+        val bl1 = BacklogEntity(
+            id = "bl_race_1",
+            subjectId = "physics",
+            chapterName = "Mechanics",
+            topicTitle = "Race Target 1",
+            estimatedHoursToClear = 2.0f,
+            status = "UNRESOLVED",
+            createdAt = 1000L
+        )
+        val blMissedOnly = BacklogEntity(
+            id = "bl_missed_only",
+            subjectId = "chemistry",
+            chapterName = "Kinetics",
+            topicTitle = "Missed Only Target",
+            estimatedHoursToClear = 1.0f,
+            status = "SCHEDULED",
+            scheduledRecoveryDate = yesterday.toString(),
+            createdAt = 2000L
+        )
+        val blCleared = BacklogEntity(
+            id = "bl_cleared_plan",
+            subjectId = "physics",
+            chapterName = "Waves",
+            topicTitle = "Already Cleared",
+            estimatedHoursToClear = 1.0f,
+            recoveredHours = 1.0f,
+            status = "CLEARED",
+            createdAt = 3000L
+        )
+        db.backlogDao().insertAll(listOf(bl1, blMissedOnly, blCleared))
+        val overdueTaskId = db.taskDao().insertTask(
+            TaskEntity(
+                subjectId = "chemistry",
+                title = "Missed Only Overdue",
+                status = "PENDING",
+                scheduledDate = yesterday.toString(),
+                estimatedMinutes = 60,
+                actualMinutesSpent = 0,
+                isBacklog = true,
+                backlogReferenceId = blMissedOnly.id
+            )
+        )
+
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+        var blockerJob: Job? = null
+        var blockerRelease: CompletableDeferred<Unit>? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            awaitMainUntil {
+                vm.uiSnapshotState.value.snapshot?.backlogs?.any { it.id == blCleared.id } == true
+            }
+
+            // 1. Double-tap applyRecoveryPlan before Main advances sets isCommittingPlan synchronously and commits once.
+            vm.generateBacklogRecoveryPlan(expectedGeneration = 0L)
+            awaitMainUntil { vm.generatedRecoveryPlan.value != null && !vm.isAiLoading.value }
+
+            val jobsBeforeDoubleTap = vm.viewModelScope.coroutineContext[Job]!!.children.toSet()
+            val cleanCalls = AtomicInteger(0)
+            vm.applyRecoveryPlan { cleanCalls.incrementAndGet() }
+            assertTrue("Expected synchronous isCommittingPlan = true", vm.isCommittingPlan.value)
+            vm.applyRecoveryPlan { cleanCalls.incrementAndGet() }
+            val spawnedApplyJobs = vm.viewModelScope.coroutineContext[Job]!!.children.filterNot { it in jobsBeforeDoubleTap }.toList()
+            assertEquals("Double-tap applyRecoveryPlan must launch exactly one job", 1, spawnedApplyJobs.size)
+            awaitMainUntil { !vm.isCommittingPlan.value }
+            assertEquals(1, cleanCalls.get())
+            assertNull(vm.generatedRecoveryPlan.value)
+            assertNull(vm.backlogUpdateErrorNotice.value)
+
+            // 2. Re-generate plan and verify markBacklogCleared on missedTaskIdsByBacklog-only backlog invalidates it.
+            val missedOnlyPlan = com.example.data.repository.BacklogRecoveryPlanResult(
+                scheduledItems = emptyList(),
+                missedTaskIdsByBacklog = mapOf(blMissedOnly.id to listOf(overdueTaskId)),
+                planningDate = today.toString()
+            )
+            val planField = StudyViewModel::class.java.getDeclaredField("_generatedRecoveryPlan").apply { isAccessible = true }
+            val planGenField = StudyViewModel::class.java.getDeclaredField("_generatedRecoveryPlanGeneration").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            (planField.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<com.example.data.repository.BacklogRecoveryPlanResult?>).value = missedOnlyPlan
+            planGenField.set(vm, 0L)
+
+            vm.markBacklogCleared(blMissedOnly.id, expectedGeneration = 0L)
+            awaitMainUntil { vm.generatedRecoveryPlan.value == null }
+            assertEquals("CLEARED", db.backlogDao().getBacklogById(blMissedOnly.id)?.status)
+            assertNull("Expected plan referencing missedTaskIdsByBacklog to be invalidated", vm.generatedRecoveryPlan.value)
+
+            // 3. Queue markBacklogCleared then applyRecoveryPlan behind a DB blocker -> clear wins FIFO, apply skips stale plan.
+            val blRace2 = BacklogEntity(
+                id = "bl_race_2",
+                subjectId = "physics",
+                chapterName = "Optics",
+                topicTitle = "Queued Clear Wins",
+                estimatedHoursToClear = 2.0f,
+                status = "UNRESOLVED",
+                createdAt = 4000L
+            )
+            db.backlogDao().insertAll(listOf(blRace2))
+            awaitMainUntil { vm.uiSnapshotState.value.snapshot?.backlogs?.any { it.id == blRace2.id } == true }
+            vm.generateBacklogRecoveryPlan(expectedGeneration = 0L)
+            awaitMainUntil { vm.generatedRecoveryPlan.value != null && !vm.isAiLoading.value }
+
+            val enteredBlocker = CompletableDeferred<Unit>()
+            val releaseBlocker = CompletableDeferred<Unit>().also { blockerRelease = it }
+            blockerJob = launch(Dispatchers.IO) {
+                db.withTransaction {
+                    enteredBlocker.complete(Unit)
+                    releaseBlocker.await()
+                }
+            }
+            withTimeout(5_000L) { enteredBlocker.await() }
+
+            val staleApplyCleanCalls = AtomicInteger(0)
+            vm.markBacklogCleared(blRace2.id, expectedGeneration = 0L)
+            vm.applyRecoveryPlan { staleApplyCleanCalls.incrementAndGet() }
+            assertTrue(vm.isCommittingPlan.value)
+            releaseBlocker.complete(Unit)
+            blockerJob.join()
+            blockerJob = null
+
+            awaitMainUntil { !vm.isCommittingPlan.value && vm.generatedRecoveryPlan.value == null }
+            assertEquals("CLEARED", db.backlogDao().getBacklogById(blRace2.id)!!.status)
+            assertTrue("Stale queued apply must insert zero tasks for bl_race_2", db.taskDao().getTasksForBacklogSync(blRace2.id).isEmpty())
+            assertEquals(0, staleApplyCleanCalls.get())
+
+            // 4. Dismiss plan while applyRecoveryPlan is queued behind addBacklog -> dismissed plan must not commit.
+            val blRace3 = BacklogEntity(
+                id = "bl_race_3",
+                subjectId = "physics",
+                chapterName = "Thermal",
+                topicTitle = "Dismissed While Queued",
+                estimatedHoursToClear = 2.0f,
+                status = "UNRESOLVED",
+                createdAt = 5000L
+            )
+            db.backlogDao().insertAll(listOf(blRace3))
+            awaitMainUntil { vm.uiSnapshotState.value.snapshot?.backlogs?.any { it.id == blRace3.id } == true }
+            vm.generateBacklogRecoveryPlan(expectedGeneration = 0L)
+            awaitMainUntil { vm.generatedRecoveryPlan.value != null && !vm.isAiLoading.value }
+
+            val enteredDismissBlocker = CompletableDeferred<Unit>()
+            val releaseDismissBlocker = CompletableDeferred<Unit>().also { blockerRelease = it }
+            blockerJob = launch(Dispatchers.IO) {
+                db.withTransaction {
+                    enteredDismissBlocker.complete(Unit)
+                    releaseDismissBlocker.await()
+                }
+            }
+            withTimeout(5_000L) { enteredDismissBlocker.await() }
+
+            val dismissedApplyCleanCalls = AtomicInteger(0)
+            vm.addBacklog("physics", "Atoms", "Queued Ahead Of Apply", "HIGH", "MODERATE", 1.5f, "MANUAL_ENTRY", 0L)
+            vm.applyRecoveryPlan { dismissedApplyCleanCalls.incrementAndGet() }
+            vm.dismissRecoveryPlan()
+            releaseDismissBlocker.complete(Unit)
+            blockerJob.join()
+            blockerJob = null
+
+            awaitMainUntil { !vm.isCommittingPlan.value }
+            assertTrue(db.taskDao().getTasksForBacklogSync(blRace3.id).isEmpty())
+            assertEquals(0, dismissedApplyCleanCalls.get())
+
+            // 5. All-zero successful commit (plan references only already-CLEARED backlog) clears stale plan without navigation.
+            val allClearedPlan = com.example.data.repository.BacklogRecoveryPlanResult(
+                scheduledItems = listOf(
+                    com.example.data.repository.BacklogPlanItem(
+                        backlogId = blCleared.id,
+                        dayOffset = 1,
+                        dateString = today.plusDays(1).toString(),
+                        subjectId = "physics",
+                        topicTitle = "Already Cleared",
+                        allocatedMinutes = 45,
+                        startTime = "18:00",
+                        recommendedSlot = "Evening",
+                        priority = "HIGH"
+                    )
+                ),
+                planningDate = today.toString()
+            )
+            @Suppress("UNCHECKED_CAST")
+            (planField.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<com.example.data.repository.BacklogRecoveryPlanResult?>).value = allClearedPlan
+            planGenField.set(vm, 0L)
+
+            val zeroChangeCleanCalls = AtomicInteger(0)
+            vm.applyRecoveryPlan { zeroChangeCleanCalls.incrementAndGet() }
+            awaitMainUntil { !vm.isCommittingPlan.value }
+            assertNull("All-zero non-failure commit must clear stale plan", vm.generatedRecoveryPlan.value)
+            assertEquals(0, zeroChangeCleanCalls.get())
+            assertNotNull(vm.backlogCommitResult.value)
+            assertFalse(vm.backlogCommitResult.value!!.hasPartialFailure)
+            assertEquals(0, vm.backlogCommitResult.value!!.createdTasksCount)
+            assertTrue(db.taskDao().getTasksForBacklogSync(blCleared.id).isEmpty())
+        } finally {
+            blockerRelease?.complete(Unit)
+            blockerJob?.cancelAndJoin()
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun backlogDialogSave_serializesFifoAndKeepsInlineErrorWithoutSnackbar(): Unit = runBlocking {
+        val db = createDatabase()
+        val today = LocalDate.now()
+        seedUnreconciledDataset(db, tag = "BacklogDialogFifo", today = today)
+        val blQueued = BacklogEntity(
+            id = "bl_fifo_clear",
+            subjectId = "physics",
+            chapterName = "Mechanics",
+            topicTitle = "FIFO Clear First",
+            estimatedHoursToClear = 2.0f,
+            status = "UNRESOLVED",
+            createdAt = 1000L
+        )
+        db.backlogDao().insertAll(listOf(blQueued))
+
+        val ioDispatcher = TrackingIoDispatcher()
+        val repository = StudyRepository(db, ioDispatcher)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+        var blockerJob: Job? = null
+        var blockerRelease: CompletableDeferred<Unit>? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            awaitMainUntil {
+                vm.uiSnapshotState.value.snapshot?.backlogs?.any { it.id == blQueued.id } == true
+            }
+
+            // 1. Dialog save queues FIFO behind markBacklogCleared on backlogMutationMutex.
+            val enteredBlocker = CompletableDeferred<Unit>()
+            val releaseBlocker = CompletableDeferred<Unit>().also { blockerRelease = it }
+            blockerJob = launch(Dispatchers.IO) {
+                db.withTransaction {
+                    enteredBlocker.complete(Unit)
+                    releaseBlocker.await()
+                }
+            }
+            withTimeout(5_000L) { enteredBlocker.await() }
+
+            vm.openAddBacklogDialog(expectedGeneration = 0L)
+            vm.updateBacklogDraftSubject("physics")
+            vm.updateBacklogDraftChapter("Electrodynamics")
+            vm.updateBacklogDraftTopic("Maxwell Equations")
+            vm.updateBacklogDraftUrgency("HIGH")
+            vm.updateBacklogDraftDifficulty("HARD")
+            vm.updateBacklogDraftEstimatedHours(2.5f)
+            vm.updateBacklogDraftReason("MANUAL_ENTRY")
+
+            val dispatchesBeforeQueue = ioDispatcher.totalDispatches
+            vm.markBacklogCleared(blQueued.id, expectedGeneration = 0L)
+            vm.submitBacklogDialog()
+            assertNotNull("Expected active saveBacklogJob queued behind clear", vm.saveBacklogJob)
+            // Only markBacklogCleared should have dispatched to IO while mutex is held.
+            assertEquals(1, ioDispatcher.totalDispatches - dispatchesBeforeQueue)
+
+            releaseBlocker.complete(Unit)
+            blockerJob.join()
+            blockerJob = null
+
+            awaitMainUntil {
+                vm.backlogDialogState.value == null &&
+                    vm.uiSnapshotState.value.snapshot?.backlogs?.any {
+                        it.id == blQueued.id && it.status == "CLEARED"
+                    } == true
+            }
+            assertEquals("CLEARED", db.backlogDao().getBacklogById(blQueued.id)?.status)
+            assertTrue(db.backlogDao().getAllBacklogsSync().any { it.topicTitle == "Maxwell Equations" })
+            assertNull(vm.backlogUpdateErrorNotice.value)
+
+            // 2. Dialog DB failure retains draft & inline persistenceError and emits NO BacklogUpdateErrorNotice.
+            db.openHelper.writableDatabase.execSQL(
+                "CREATE TRIGGER fail_backlog_dialog_insert BEFORE INSERT ON backlogs BEGIN SELECT RAISE(ABORT, 'disk_full_insert'); END"
+            )
+            vm.openAddBacklogDialog(expectedGeneration = 0L)
+            vm.updateBacklogDraftSubject("physics")
+            vm.updateBacklogDraftChapter("Magnetism")
+            vm.updateBacklogDraftTopic("Biot Savart")
+            vm.updateBacklogDraftUrgency("CRITICAL")
+            vm.updateBacklogDraftDifficulty("HARD")
+            vm.updateBacklogDraftEstimatedHours(3.0f)
+            vm.updateBacklogDraftReason("MANUAL_ENTRY")
+            vm.submitBacklogDialog()
+
+            awaitMainUntil {
+                val s = vm.backlogDialogState.value
+                s != null && !s.isSaving && s.persistenceError != null
+            }
+            val failedDialog = vm.backlogDialogState.value!!
+            assertEquals("Biot Savart", failedDialog.draft.topic)
+            assertTrue(failedDialog.persistenceError!!.contains("disk_full_insert"))
+            assertNull("Dialog failure must NOT emit BacklogUpdateErrorNotice", vm.backlogUpdateErrorNotice.value)
+        } finally {
+            blockerRelease?.complete(Unit)
+            blockerJob?.cancelAndJoin()
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun backlogClearAndMutations_cleanupOnCancelSurfaceErrorsAckAndClearOnImport(): Unit = runBlocking {
+        val db = createDatabase()
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        val today = LocalDate.now()
+        seedUnreconciledDataset(db, tag = "BacklogErrorsCancel", today = today)
+        val blTarget = BacklogEntity(
+            id = "bl_err_1",
+            subjectId = "physics",
+            chapterName = "Optics",
+            topicTitle = "Error Target",
+            estimatedHoursToClear = 2.0f,
+            status = "UNRESOLVED",
+            createdAt = 1000L
+        )
+        db.backlogDao().insertAll(listOf(blTarget))
+
+        val repository = StudyRepository(db, Dispatchers.IO)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+        var blockerJob: Job? = null
+        var blockerRelease: CompletableDeferred<Unit>? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            awaitMainUntil {
+                vm.uiSnapshotState.value.snapshot?.backlogs?.any { it.id == blTarget.id } == true
+            }
+
+            // 1. Cancel active markBacklogCleared job while suspended -> must NOT leak inFlightClearBacklogIds or emit notice.
+            val enteredCancelBlocker = CompletableDeferred<Unit>()
+            val releaseCancelBlocker = CompletableDeferred<Unit>().also { blockerRelease = it }
+            blockerJob = launch(Dispatchers.IO) {
+                db.withTransaction {
+                    enteredCancelBlocker.complete(Unit)
+                    releaseCancelBlocker.await()
+                }
+            }
+            withTimeout(5_000L) { enteredCancelBlocker.await() }
+
+            val jobsBefore = vm.viewModelScope.coroutineContext[Job]!!.children.toSet()
+            vm.markBacklogCleared(blTarget.id, expectedGeneration = 0L)
+            val clearJob = vm.viewModelScope.coroutineContext[Job]!!.children.single { it !in jobsBefore }
+            clearJob.cancel()
+            releaseCancelBlocker.complete(Unit)
+            blockerJob.join()
+            blockerJob = null
+            awaitMainUntil { clearJob.isCompleted }
+
+            assertTrue(clearJob.isCancelled)
+            assertNull(vm.backlogUpdateErrorNotice.value)
+            assertEquals("UNRESOLVED", db.backlogDao().getBacklogById(blTarget.id)!!.status)
+
+            // Follow-up clear on SAME id proves inFlightClearBacklogIds did not leak.
+            vm.markBacklogCleared(blTarget.id, expectedGeneration = 0L)
+            awaitMainUntil {
+                vm.uiSnapshotState.value.snapshot?.backlogs?.any {
+                    it.id == blTarget.id && it.status == "CLEARED"
+                } == true
+            }
+            assertEquals("CLEARED", db.backlogDao().getBacklogById(blTarget.id)?.status)
+
+            // 2. SQLite ABORT failures on addBacklog and markBacklogCleared emit unique monotonic eventIds.
+            val blErr2 = BacklogEntity(
+                id = "bl_err_2",
+                subjectId = "physics",
+                chapterName = "Waves",
+                topicTitle = "Abort Clear Target",
+                estimatedHoursToClear = 2.0f,
+                status = "UNRESOLVED",
+                createdAt = 2000L
+            )
+            db.backlogDao().insertAll(listOf(blErr2))
+            awaitMainUntil { vm.uiSnapshotState.value.snapshot?.backlogs?.any { it.id == blErr2.id } == true }
+
+            db.openHelper.writableDatabase.execSQL(
+                "CREATE TRIGGER fail_bl_insert BEFORE INSERT ON backlogs BEGIN SELECT RAISE(ABORT, 'disk_full_add'); END"
+            )
+            vm.addBacklog("physics", "Mechanics", "Should Fail", "HIGH", "MODERATE", 1.5f, "MANUAL_ENTRY", 0L)
+            awaitMainUntil { vm.backlogUpdateErrorNotice.value != null }
+            val addNotice = vm.backlogUpdateErrorNotice.value!!
+            assertEquals("Couldn't save backlog. Please try again.", addNotice.message)
+
+            // Stale ack must NOT dismiss current notice.
+            vm.acknowledgeBacklogUpdateError(addNotice.eventId - 1L)
+            assertNotNull(vm.backlogUpdateErrorNotice.value)
+            vm.acknowledgeBacklogUpdateError(addNotice.eventId)
+            assertNull(vm.backlogUpdateErrorNotice.value)
+            db.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_bl_insert")
+
+            db.openHelper.writableDatabase.execSQL(
+                "CREATE TRIGGER fail_bl_update BEFORE UPDATE ON backlogs BEGIN SELECT RAISE(ABORT, 'disk_full_clear'); END"
+            )
+            vm.markBacklogCleared(blErr2.id, expectedGeneration = 0L)
+            awaitMainUntil { vm.backlogUpdateErrorNotice.value != null }
+            val clearNotice = vm.backlogUpdateErrorNotice.value!!
+            assertTrue(clearNotice.eventId > addNotice.eventId)
+            assertEquals("Couldn't clear backlog. Please try again.", clearNotice.message)
+
+            // clearTransientUiStateAfterImport() must clear backlogUpdateErrorNotice.
+            val clearTransientMethod = StudyViewModel::class.java.getDeclaredMethod(
+                "clearTransientUiStateAfterImport",
+                java.lang.Long::class.java
+            ).apply { isAccessible = true }
+            clearTransientMethod.invoke(vm, 1L)
+            assertNull(vm.backlogUpdateErrorNotice.value)
+            db.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_bl_update")
+
+            // 3. Cancelled scope does not leak inFlightClearBacklogIds or throw or emit notice.
+            val cancelledStore = ViewModelStore()
+            val cancelledVm = createViewModel(cancelledStore, repository, autoInitialize = false)
+            cancelledStore.clear()
+            cancelledVm.markBacklogCleared(blErr2.id, expectedGeneration = 0L)
+            assertNull(cancelledVm.backlogUpdateErrorNotice.value)
+            val inFlightField = StudyViewModel::class.java.getDeclaredField("inFlightClearBacklogIds").apply { isAccessible = true }
+            assertTrue((inFlightField.get(cancelledVm) as Set<*>).isEmpty())
+
+            // 4. Non-fatal error in generateBacklogRecoveryPlan resets isAiLoading and emits BacklogUpdateErrorNotice.
+            val failReadDb = createDatabase()
+            seedUnreconciledDataset(failReadDb, tag = "PlanFailRead", today = today)
+            val failReadStore = ViewModelStore()
+            val failReadVm = createViewModel(failReadStore, StudyRepository(failReadDb, Dispatchers.IO), autoInitialize = false)
+            val failCollectJob = launch(start = CoroutineStart.UNDISPATCHED) { failReadVm.uiSnapshotState.collect {} }
+            try {
+                awaitMainUntil {
+                    failReadVm.versionedSnapshotState.value is VersionedSnapshotState.Ready
+                }
+                failReadDb.openHelper.writableDatabase.execSQL("DROP TABLE user_profile")
+                failReadVm.generateBacklogRecoveryPlan(expectedGeneration = 0L)
+                awaitMainUntil {
+                    failReadVm.backlogUpdateErrorNotice.value != null && !failReadVm.isAiLoading.value
+                }
+                assertEquals("Couldn't generate recovery plan. Please try again.", failReadVm.backlogUpdateErrorNotice.value!!.message)
+            } finally {
+                failCollectJob.cancelAndJoin()
+                failReadStore.clear()
+                failReadDb.close()
+            }
+
+            // 5. Closed DB inside commitPlan's per-backlog transaction is isolated as partial failure (retains plan, skips onCleanSuccess, emits no BacklogUpdateErrorNotice).
+            val failApplyDb = createDatabase()
+            seedUnreconciledDataset(failApplyDb, tag = "PlanFailApply", today = today)
+            failApplyDb.backlogDao().insertAll(
+                listOf(
+                    BacklogEntity(
+                        id = "bl_fail_apply",
+                        subjectId = "physics",
+                        chapterName = "Modern",
+                        topicTitle = "Apply Error Target",
+                        estimatedHoursToClear = 2.0f,
+                        status = "UNRESOLVED",
+                        createdAt = 1000L
+                    )
+                )
+            )
+            val failApplyStore = ViewModelStore()
+            val failApplyVm = createViewModel(failApplyStore, StudyRepository(failApplyDb, Dispatchers.IO), autoInitialize = false)
+            val failApplyCollectJob = launch(start = CoroutineStart.UNDISPATCHED) { failApplyVm.uiSnapshotState.collect {} }
+            try {
+                awaitMainUntil {
+                    failApplyVm.versionedSnapshotState.value is VersionedSnapshotState.Ready &&
+                        failApplyVm.uiSnapshotState.value.snapshot?.backlogs?.any { it.id == "bl_fail_apply" } == true
+                }
+                failApplyVm.generateBacklogRecoveryPlan(expectedGeneration = 0L)
+                awaitMainUntil { failApplyVm.generatedRecoveryPlan.value != null && !failApplyVm.isAiLoading.value }
+                // Closed DB inside store.withBacklogTransaction is isolated as partial failure by commitPlan; plan stays retained for retry.
+                failApplyDb.close()
+                val failApplyCleanCalls = AtomicInteger(0)
+                failApplyVm.applyRecoveryPlan { failApplyCleanCalls.incrementAndGet() }
+                awaitMainUntil {
+                    failApplyVm.backlogCommitResult.value != null && !failApplyVm.isCommittingPlan.value
+                }
+                assertEquals(0, failApplyCleanCalls.get())
+                assertTrue(failApplyVm.backlogCommitResult.value!!.hasPartialFailure)
+                assertNotNull("Partial failure must retain recovery plan for retry", failApplyVm.generatedRecoveryPlan.value)
+                assertNull("Per-backlog partial failure must not emit BacklogUpdateErrorNotice", failApplyVm.backlogUpdateErrorNotice.value)
+            } finally {
+                failApplyCollectJob.cancelAndJoin()
+                failApplyStore.clear()
+            }
+
+            // 6. CancellationException inside queued applyRecoveryPlan propagates cleanly, resets isCommittingPlan, skips navigation & notice.
+            val blCancelApply = BacklogEntity(
+                id = "bl_cancel_apply",
+                subjectId = "physics",
+                chapterName = "Waves",
+                topicTitle = "Cancel Apply Target",
+                estimatedHoursToClear = 2.0f,
+                status = "UNRESOLVED",
+                createdAt = 3000L
+            )
+            db.backlogDao().insertAll(listOf(blCancelApply))
+            awaitMainUntil { vm.uiSnapshotState.value.snapshot?.backlogs?.any { it.id == blCancelApply.id } == true }
+            vm.generateBacklogRecoveryPlan(expectedGeneration = 0L)
+            awaitMainUntil { vm.generatedRecoveryPlan.value != null && !vm.isAiLoading.value }
+
+            val enteredApplyBlocker = CompletableDeferred<Unit>()
+            val releaseApplyBlocker = CompletableDeferred<Unit>().also { blockerRelease = it }
+            blockerJob = launch(Dispatchers.IO) {
+                db.withTransaction {
+                    enteredApplyBlocker.complete(Unit)
+                    releaseApplyBlocker.await()
+                }
+            }
+            withTimeout(5_000L) { enteredApplyBlocker.await() }
+
+            val jobsBeforeApplyCancel = vm.viewModelScope.coroutineContext[Job]!!.children.toSet()
+            val cancelledApplyCleanCalls = AtomicInteger(0)
+            vm.applyRecoveryPlan { cancelledApplyCleanCalls.incrementAndGet() }
+            assertTrue(vm.isCommittingPlan.value)
+            val applyJob = vm.viewModelScope.coroutineContext[Job]!!.children.single { it !in jobsBeforeApplyCancel }
+            applyJob.cancel()
+            releaseApplyBlocker.complete(Unit)
+            blockerJob.join()
+            blockerJob = null
+            awaitMainUntil { applyJob.isCompleted && !vm.isCommittingPlan.value }
+
+            assertTrue(applyJob.isCancelled)
+            assertEquals(0, cancelledApplyCleanCalls.get())
+            assertNull(vm.backlogUpdateErrorNotice.value)
+            assertTrue(db.taskDao().getTasksForBacklogSync(blCancelApply.id).isEmpty())
+
+            // Ensure coordinator remains healthy and free.
+            val importSession = (coordinator.beginImport() as ImportBeginResult.Acquired).session
+            coordinator.endImportAfterFailureOrCancellation(importSession)
+        } finally {
+            blockerRelease?.complete(Unit)
+            blockerJob?.cancelAndJoin()
+            collectJob?.cancelAndJoin()
+            store.clear()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun applyRecoveryPlan_outerCatchPublishesNoticeAndPropagatesCancellationAndFatalErrors(): Unit = runBlocking {
+        val db = createDatabase()
+        val coordinator = DatabaseCoordinatorRegistry.forDatabase(db)
+        val today = LocalDate.now()
+        seedUnreconciledDataset(db, tag = "ApplyOuterCatch", today = today)
+
+        val backlog = BacklogEntity(
+            id = "bl_outer_catch",
+            subjectId = "physics",
+            chapterName = "Optics",
+            topicTitle = "Outer Catch Target",
+            estimatedHoursToClear = 2.0f,
+            status = "UNRESOLVED",
+            createdAt = 1000L
+        )
+        db.backlogDao().insertAll(listOf(backlog))
+
+        val sampleItem = com.example.data.repository.BacklogPlanItem(
+            backlogId = backlog.id,
+            dayOffset = 1,
+            dateString = today.plusDays(1).toString(),
+            subjectId = "physics",
+            topicTitle = "Outer Catch Target",
+            allocatedMinutes = 45,
+            startTime = "18:00",
+            recommendedSlot = "Evening",
+            priority = "HIGH"
+        )
+
+        class ThrowingCommitPlanList(
+            private val item: com.example.data.repository.BacklogPlanItem,
+            private val throwCount: AtomicInteger,
+            private val failureProvider: () -> Throwable
+        ) : AbstractList<com.example.data.repository.BacklogPlanItem>() {
+            override val size: Int = 1
+            override fun get(index: Int): com.example.data.repository.BacklogPlanItem =
+                if (index == 0) item else throw IndexOutOfBoundsException("index=$index")
+
+            // Called at BacklogRecoveryManager.commitPlan line 1335 (planItems.groupBy),
+            // strictly outside the per-backlog try/catch boundary.
+            override fun iterator(): Iterator<com.example.data.repository.BacklogPlanItem> {
+                throwCount.incrementAndGet()
+                throw failureProvider()
+            }
+        }
+
+        val repository = StudyRepository(db, Dispatchers.IO)
+        val (signalingMain, awaitMainUntil) = createSignalingMain()
+        Dispatchers.setMain(signalingMain)
+        val store = ViewModelStore()
+        var collectJob: Job? = null
+
+        try {
+            val vm = createViewModel(store, repository, autoInitialize = false)
+            collectJob = launch(start = CoroutineStart.UNDISPATCHED) { vm.uiSnapshotState.collect {} }
+            awaitMainUntil {
+                vm.versionedSnapshotState.value is VersionedSnapshotState.Ready &&
+                    vm.uiSnapshotState.value.snapshot?.backlogs?.any { it.id == backlog.id } == true
+            }
+
+            val planField = StudyViewModel::class.java.getDeclaredField("_generatedRecoveryPlan").apply { isAccessible = true }
+            val planGenField = StudyViewModel::class.java.getDeclaredField("_generatedRecoveryPlanGeneration").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            val planFlow = planField.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<com.example.data.repository.BacklogRecoveryPlanResult?>
+
+            fun stagePlan(plan: com.example.data.repository.BacklogRecoveryPlanResult) {
+                planFlow.value = null
+                planFlow.value = plan
+                planGenField.set(vm, 0L)
+            }
+
+            // 1. Non-fatal exception escaping commitPlan reaches applyRecoveryPlan's outer catch.
+            val nonFatalThrows1 = AtomicInteger(0)
+            val nonFatalPlan1 = com.example.data.repository.BacklogRecoveryPlanResult(
+                scheduledItems = ThrowingCommitPlanList(sampleItem, nonFatalThrows1) {
+                    IllegalStateException("injected_outer_non_fatal_1")
+                },
+                planningDate = today.toString()
+            )
+            stagePlan(nonFatalPlan1)
+
+            val jobsBefore1 = vm.viewModelScope.coroutineContext[Job]!!.children.toSet()
+            val cleanCalls1 = AtomicInteger(0)
+            vm.applyRecoveryPlan { cleanCalls1.incrementAndGet() }
+            assertTrue("Expected synchronous isCommittingPlan = true", vm.isCommittingPlan.value)
+            val applyJob1 = vm.viewModelScope.coroutineContext[Job]!!.children.single { it !in jobsBefore1 }
+            awaitMainUntil { applyJob1.isCompleted && !vm.isCommittingPlan.value }
+
+            assertEquals("Expected exception thrown once inside commitPlan", 1, nonFatalThrows1.get())
+            assertTrue(applyJob1.isCompleted)
+            assertFalse(applyJob1.isCancelled)
+            assertFalse(vm.isCommittingPlan.value)
+            assertEquals(0, cleanCalls1.get())
+            assertNull(vm.backlogCommitResult.value)
+            assertTrue("Expected plan retained after outer non-fatal failure", vm.generatedRecoveryPlan.value === nonFatalPlan1)
+
+            val notice1 = vm.backlogUpdateErrorNotice.value
+            assertNotNull("Expected BacklogUpdateErrorNotice from applyRecoveryPlan outer catch", notice1)
+            assertTrue("Expected positive eventId", notice1!!.eventId > 0L)
+            assertEquals("Couldn't apply recovery plan. Please try again.", notice1.message)
+
+            // Stale ack must not clear active notice; matching ack must clear it.
+            vm.acknowledgeBacklogUpdateError(notice1.eventId - 1L)
+            assertNotNull(vm.backlogUpdateErrorNotice.value)
+            vm.acknowledgeBacklogUpdateError(notice1.eventId)
+            assertNull(vm.backlogUpdateErrorNotice.value)
+
+            // Second consecutive non-fatal failure must advance eventId monotonically.
+            val nonFatalThrows2 = AtomicInteger(0)
+            val nonFatalPlan2 = com.example.data.repository.BacklogRecoveryPlanResult(
+                scheduledItems = ThrowingCommitPlanList(sampleItem, nonFatalThrows2) {
+                    IllegalStateException("injected_outer_non_fatal_2")
+                },
+                planningDate = today.toString()
+            )
+            stagePlan(nonFatalPlan2)
+
+            val jobsBefore2 = vm.viewModelScope.coroutineContext[Job]!!.children.toSet()
+            val cleanCalls2 = AtomicInteger(0)
+            vm.applyRecoveryPlan { cleanCalls2.incrementAndGet() }
+            val applyJob2 = vm.viewModelScope.coroutineContext[Job]!!.children.single { it !in jobsBefore2 }
+            awaitMainUntil { applyJob2.isCompleted && !vm.isCommittingPlan.value }
+
+            assertEquals(1, nonFatalThrows2.get())
+            assertEquals(0, cleanCalls2.get())
+            val notice2 = vm.backlogUpdateErrorNotice.value
+            assertNotNull(notice2)
+            assertTrue("Expected strictly increasing eventId", notice2!!.eventId > notice1.eventId)
+            assertEquals("Couldn't apply recovery plan. Please try again.", notice2.message)
+            vm.acknowledgeBacklogUpdateError(notice2.eventId)
+            assertNull(vm.backlogUpdateErrorNotice.value)
+
+            // 2. CancellationException escaping commitPlan propagates without emitting BacklogUpdateErrorNotice.
+            val cancelThrows = AtomicInteger(0)
+            val cancelPlan = com.example.data.repository.BacklogRecoveryPlanResult(
+                scheduledItems = ThrowingCommitPlanList(sampleItem, cancelThrows) {
+                    kotlinx.coroutines.CancellationException("injected_outer_cancel")
+                },
+                planningDate = today.toString()
+            )
+            stagePlan(cancelPlan)
+
+            val jobsBeforeCancel = vm.viewModelScope.coroutineContext[Job]!!.children.toSet()
+            val cancelCleanCalls = AtomicInteger(0)
+            vm.applyRecoveryPlan { cancelCleanCalls.incrementAndGet() }
+            assertTrue(vm.isCommittingPlan.value)
+            val cancelJob = vm.viewModelScope.coroutineContext[Job]!!.children.single { it !in jobsBeforeCancel }
+            val cancelCauseDeferred = CompletableDeferred<Throwable?>()
+            cancelJob.invokeOnCompletion { cause -> cancelCauseDeferred.complete(cause) }
+            awaitMainUntil { cancelCauseDeferred.isCompleted && !vm.isCommittingPlan.value }
+
+            assertEquals(1, cancelThrows.get())
+            assertTrue(cancelJob.isCancelled)
+            assertTrue(
+                "Expected CancellationException cause, got ${cancelCauseDeferred.await()}",
+                cancelCauseDeferred.await() is kotlinx.coroutines.CancellationException
+            )
+            assertFalse(vm.isCommittingPlan.value)
+            assertEquals(0, cancelCleanCalls.get())
+            assertNull(vm.backlogCommitResult.value)
+            assertNull("Cancellation must not emit BacklogUpdateErrorNotice", vm.backlogUpdateErrorNotice.value)
+            assertTrue(vm.generatedRecoveryPlan.value === cancelPlan)
+
+            // 3. Fatal JVM errors escaping commitPlan are rethrown and never converted to BacklogUpdateErrorNotice.
+            // Use a dedicated ViewModel with a scoped CoroutineExceptionHandler on its viewModelScope so
+            // rethrown fatal errors are captured directly without leaking into kotlinx.coroutines.test's
+            // global ExceptionCollector during full-suite execution.
+            val fatalErrors: List<Throwable> = listOf(
+                OutOfMemoryError("fatal_outer_oom"),
+                ThreadDeath(),
+                LinkageError("fatal_outer_linkage")
+            )
+            val fatalStore = ViewModelStore()
+            val fatalVm = createViewModel(fatalStore, repository, autoInitialize = false)
+            val fatalCollectJob = launch(start = CoroutineStart.UNDISPATCHED) { fatalVm.uiSnapshotState.collect {} }
+            val scope = fatalVm.viewModelScope
+            val scopeContextField = scope.javaClass.getDeclaredField("coroutineContext").apply { isAccessible = true }
+            val originalScopeContext = scopeContextField.get(scope) as CoroutineContext
+            val currentUncaughtTarget = AtomicReference<CompletableDeferred<Throwable>?>(null)
+            val scopedFatalHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, throwable ->
+                currentUncaughtTarget.get()?.complete(throwable)
+            }
+            scopeContextField.set(scope, originalScopeContext + scopedFatalHandler)
+            try {
+                awaitMainUntil {
+                    fatalVm.versionedSnapshotState.value is VersionedSnapshotState.Ready &&
+                        fatalVm.uiSnapshotState.value.snapshot?.backlogs?.any { it.id == backlog.id } == true
+                }
+                @Suppress("UNCHECKED_CAST")
+                val fatalPlanFlow = planField.get(fatalVm) as kotlinx.coroutines.flow.MutableStateFlow<com.example.data.repository.BacklogRecoveryPlanResult?>
+
+                for (fatal in fatalErrors) {
+                    val uncaughtDeferred = CompletableDeferred<Throwable>()
+                    currentUncaughtTarget.set(uncaughtDeferred)
+
+                    val fatalThrows = AtomicInteger(0)
+                    val fatalPlan = com.example.data.repository.BacklogRecoveryPlanResult(
+                        scheduledItems = ThrowingCommitPlanList(sampleItem, fatalThrows) { fatal },
+                        planningDate = today.toString()
+                    )
+                    fatalPlanFlow.value = null
+                    fatalPlanFlow.value = fatalPlan
+                    planGenField.set(fatalVm, 0L)
+
+                    val jobsBeforeFatal = fatalVm.viewModelScope.coroutineContext[Job]!!.children.toSet()
+                    val fatalCleanCalls = AtomicInteger(0)
+                    fatalVm.applyRecoveryPlan { fatalCleanCalls.incrementAndGet() }
+                    val fatalJob = fatalVm.viewModelScope.coroutineContext[Job]!!.children.single { it !in jobsBeforeFatal }
+                    val fatalCauseDeferred = CompletableDeferred<Throwable?>()
+                    fatalJob.invokeOnCompletion { cause -> fatalCauseDeferred.complete(cause) }
+                    awaitMainUntil { fatalCauseDeferred.isCompleted && !fatalVm.isCommittingPlan.value }
+
+                    assertEquals(1, fatalThrows.get())
+                    val jobCause = fatalCauseDeferred.await()
+                    assertTrue(
+                        "Expected ${fatal::class.java.simpleName} job cause, got $jobCause",
+                        jobCause === fatal ||
+                            (jobCause != null && jobCause::class.java == fatal::class.java && jobCause.message == fatal.message)
+                    )
+                    val uncaught = if (uncaughtDeferred.isCompleted) uncaughtDeferred.await() else null
+                    assertTrue(
+                        "Expected scoped CoroutineExceptionHandler to receive ${fatal::class.java.simpleName}, got $uncaught",
+                        uncaught === fatal ||
+                            (uncaught != null && uncaught::class.java == fatal::class.java && uncaught.message == fatal.message)
+                    )
+                    assertFalse(fatalVm.isCommittingPlan.value)
+                    assertEquals(0, fatalCleanCalls.get())
+                    assertNull(fatalVm.backlogCommitResult.value)
+                    assertNull(
+                        "${fatal::class.java.simpleName} must not emit BacklogUpdateErrorNotice",
+                        fatalVm.backlogUpdateErrorNotice.value
+                    )
+                    assertTrue(fatalVm.generatedRecoveryPlan.value === fatalPlan)
+                }
+            } finally {
+                currentUncaughtTarget.set(null)
+                scopeContextField.set(scope, originalScopeContext)
+                fatalCollectJob.cancelAndJoin()
+                fatalStore.clear()
+            }
+
+            // Coordinator mutex must remain unlocked and healthy after all outer-catch exceptions.
+            val importSession = (coordinator.beginImport() as ImportBeginResult.Acquired).session
+            coordinator.endImportAfterFailureOrCancellation(importSession)
+        } finally {
+            collectJob?.cancelAndJoin()
+            store.clear()
             Dispatchers.resetMain()
         }
     }
