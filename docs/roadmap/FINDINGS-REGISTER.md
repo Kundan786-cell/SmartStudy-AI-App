@@ -1,0 +1,20 @@
+# Findings Register — SmartStudy AI Android
+
+Consolidated from `SMARTSTUDY-ANDROID-ROADMAP-ALIGNMENT-AUDIT-01` and closed milestone records. Closed milestones are **not** reopened; all retained and deferred findings are preserved intact.
+
+| ID | Severity | Affected Area | Status | Evidence / Notes | Blocks Next Milestone? |
+|---|---|---|---|---|---|
+| `RM-01` | **P1** | Master Roadmap v1.0 / Task Register | **Open — Planning Blocker** | Original task-level roadmap not found in `/app/applet`, `/tmp`, `/.aistudio`, Git (absent), or accessible session context (`SOURCE TEXT INCOMPLETE — OWNER COPY REQUIRED`). | **Yes** (blocks roadmap-driven execution) |
+| `QA-01` | **P2** | Cross-phase / Phase 3A–3B / Phase 10 | **Open — Verification Gap** | Physical-device and emulator QA **`NOT PERFORMED`**. | **Yes** (for Consolidated Phase 3 Final Audit / Release); No for design reviews |
+| `AI-01` | **INFO** | Phase 6 — AI Mentor (`GeminiClient.kt`, `app/build.gradle.kts`, `.env.example`) | **Intentional AI Containment** | Client-side `GEMINI_API_KEY` removed; Secrets Gradle Plugin disabled (`app/build.gradle.kts:81–82`); `GeminiClient.kt:11–23` returns `TemporarilyUnavailable` / `isAvailable() = false` / `Result.failure(AiMentorUnavailableException())`. | No (scoped to Phase 6) |
+| `REL-01` | **INFO** | Phase 10/11 — Release Build Config | **Open — Release Gap** | `isMinifyEnabled = false` on `release` (`app/build.gradle.kts:45`); `versionCode = 1`, `versionName = "1.0"`; no release keystore file on disk. | No (scoped to Phase 10/11) |
+| `P2-01` | P2 | `StartupRecoveryViewModelTest.kt` / `applyRecoveryPlan` outer catch | **Resolved (owner-accepted)** | Test-only follow-up (`StartupRecoveryViewModelTest.kt:8437+`, SHA-256 `71518d6b5c0c9e66a60ad7bdab23107bbc17ea5e742ecadba6d09a11af6a35ea`) corrected comments at lines `8266` and `8343` and directly tested non-fatal errors, `CancellationException`, and fatal JVM errors escaping `commitPlan`. | No |
+| `P3-01` | P3 | `StartupRecoveryViewModelTest.kt` | **Retained / Deferred** | Optional assertion strengthening in `backlogApplyAndClear` steps 3–4, `backlogClearAndMutations` step 6, and pre-entry cancelled-scope check on `applyRecoveryPlan`. | No |
+| `P3-02` | P3 | `RepositoryMutationGenerationTest.kt:894, 925, 939` | **Retained / Deferred** | Pre-existing `kotlinx.coroutines.delay(5L)` polling in stale-generation test outside Phase 3B.6.3 edits. | No |
+| `P3-03` | P3 | `RepositoryMutationGenerationTest.kt:1360–1379` | **Retained / Deferred** | Optional explicit assertion that `bl_sibling` is not queried after `CancellationException` (safe by inspection since `throw ce` exits loop). | No |
+| `INFO-01` | INFO | `.build-outputs/app-debug.apk` | **Retained** | Platform artifact copy observed outside `app/build/` matching debug APK size (`24,928,551` bytes) and SHA-256 in Phase 3B.6.3 audit. | No |
+| `INFO-02` | INFO | Build logs / APK vs. XML timestamps | **Retained** | Historical Gradle console stdout not stored in `/app/applet`; APK mtime (`2026-12-24 09:26:37 UTC`) precedes later test XML mtimes (`10:28:39Z–10:30:39Z`), consistent with incremental `UP-TO-DATE` reuse after test-only edits. | No |
+| `INFO-03` | INFO | Version control | **Retained** | No `.git` directory exists in `/app/applet`; scope verification relies on `/tmp/phase3b63_*.sha256` manifests. | No |
+| `INFO-04` | INFO | `StudyViewModel.kt:3552–3555` (`dismissRecoveryPlan`) | **Retained** | Does not acquire `backlogMutationMutex`; post-commit identity check prevents clearing a replacement plan, while `_backlogCommitResult` and `onCleanSuccess()` still reflect an already-committed DB write. | No |
+| `INFO-05` | INFO | Runtime QA | **Retained** | Physical-device and emulator QA **`NOT PERFORMED`** (tracked under `QA-01`). | No (tracked under `QA-01`) |
+| Prior `3B.5.4` & `3B.6.2` findings | Retained | Closed milestones | **Retained / Not Reopened** | Preserved as closed historical records from prior Phase 3B.5.4 and Phase 3B.6.2 closures. | No |
